@@ -4,8 +4,8 @@
 #   fluxor install loam
 #   fluxor exec loam -- --admin node:7443 --capability ops.cap ls tenant
 #
-# The node's certificate must chain to a CA the host trusts (the bundle
-# `FLUXOR_CA_BUNDLE` names, when set) and name the host the applet dials. The node accepts the applet by the OPERATOR's certificate, which
+# The node's certificate must chain to a CA the host trusts (or one
+# `fluxor exec --ca <pem>` adds for a run) and name the host the applet dials. The node accepts the applet by the OPERATOR's certificate, which
 # each run brings — `fluxor exec` gives `$HOME/.config/loam/client.der` and
 # `client.key.der` (or `--identity CERT,KEY`) to the client `tls` below. The
 # package carries no credential, so one published applet serves every

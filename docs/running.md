@@ -288,8 +288,8 @@ $L rm tenant /docs/report.txt
 ```
 
 The node's certificate is checked against the host's trusted CAs, or
-those in the bundle `FLUXOR_CA_BUNDLE` names, and must name the host
-dialled.
+those `--ca <pem>` adds for a run (`fluxor exec` and `fluxor run`), and
+must name the host dialled.
 
 The applet states them on a write and changes them afterwards, and
 `lookup` prints them:

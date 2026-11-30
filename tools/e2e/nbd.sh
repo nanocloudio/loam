@@ -101,14 +101,14 @@ applet_env() {
   export FLUXOR_STORE="${FLUXOR_STORE:-${XDG_DATA_HOME:-$HOME/.local/share}/fluxor/store}"
   export FLUXOR_INSTALL_ROOT="${FLUXOR_INSTALL_ROOT:-$ROOT/../fluxor}"
   export HOME="$W/home" XDG_DATA_HOME="$W/home/data" XDG_STATE_HOME="$W/home/state"
-  export FLUXOR_APPLETS="$W/home/applets.toml" FLUXOR_CA_BUNDLE="$W/pki/ca.pem"
+  export FLUXOR_APPLETS="$W/home/applets.toml"
 }
 mkdir -p "$W/home/.config/loam"
 cp "$W/pki/client.der" "$W/pki/client.key.der" "$W/home/.config/loam/"
 (applet_env && cd "$ROOT" && fluxor install packaging/applet/loam/workload.toml) >"$W/install.log" 2>&1 ||
   fail "installing the applet"
 loam() {
-  (applet_env && timeout 120 fluxor exec loam -- --admin "localhost:$ADMIN" --capability "$W/ops.cap" "$@") \
+  (applet_env && timeout 120 fluxor exec --ca "$W/pki/ca.pem" loam -- --admin "localhost:$ADMIN" --capability "$W/ops.cap" "$@") \
     >"$W/out" 2>&1 || {
     cat "$W/out" >&2
     fail "loam $*"
@@ -121,7 +121,7 @@ loam volume create tenant /vols/v0 "$SIZE" 32768
 pass "the volume is created"
 
 device() { # <name> <port> <capability> — run a device; its pid in GRAPH_PID
-  FLUXOR_CA_BUNDLE="$W/pki/ca.pem" graph_start "$W/$1.log" loam-nbd --param port="$2" \
+  graph_start "$W/$1.log" loam-nbd --ca "$W/pki/ca.pem" --param port="$2" \
     --param admin="localhost:$ADMIN" --param capability="$3" --param root=tenant \
     --param path=/vols/v0 --param cert="$W/pki/client.der" --param key="$W/pki/client.key.der" \
     --param block_size=4096 --param lease_ttl_ms=$LEASE_MS

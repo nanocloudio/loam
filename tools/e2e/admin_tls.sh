@@ -69,14 +69,14 @@ applet_env() { # <home>
   export FLUXOR_STORE="${FLUXOR_STORE:-${XDG_DATA_HOME:-$HOME/.local/share}/fluxor/store}"
   export FLUXOR_INSTALL_ROOT="${FLUXOR_INSTALL_ROOT:-$ROOT/../fluxor}"
   export HOME="$1" XDG_DATA_HOME="$1/data" XDG_STATE_HOME="$1/state"
-  export FLUXOR_APPLETS="$1/applets.toml" FLUXOR_CA_BUNDLE="$W/pki/ca.pem"
+  export FLUXOR_APPLETS="$1/applets.toml"
 }
 loam_as() { # <home> <capability> <port> <args…> — the applet's exit code
   local home="$1" cap="$2" port="$3"
   shift 3
   (
     applet_env "$home"
-    timeout 120 fluxor exec loam -- --admin "localhost:$port" --capability "$cap" "$@"
+    timeout 120 fluxor exec --ca "$W/pki/ca.pem" loam -- --admin "localhost:$port" --capability "$cap" "$@"
   ) >"$W/out" 2>&1
 }
 loam() { loam_as "$W/home" "$W/ops.cap" "$PORT" "$@"; }

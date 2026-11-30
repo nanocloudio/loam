@@ -6,7 +6,7 @@
 # certificate and its key are the operator's, given by `fluxor exec` from
 # `$HOME/.config/loam/` (or `--identity CERT,KEY`) on each run; the package
 # holds none. The node's certificate is verified against the
-# host's trusted CAs; `FLUXOR_CA_BUNDLE` names another bundle for a run.
+# host's trusted CAs; `fluxor exec --ca <pem>` adds anchors for a run.
 [workload]
 name = "loam"
 version = "0.1.0"

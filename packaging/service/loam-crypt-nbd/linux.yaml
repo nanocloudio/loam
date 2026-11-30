@@ -18,7 +18,7 @@
 # Loam never sees a key or a plaintext byte.
 #
 # The node's certificate is checked against the host's trusted CAs
-# (`FLUXOR_CA_BUNDLE` names another bundle). Linux attaches the export
+# (`fluxor run --ca <pem>` adds anchors for a run). Linux attaches the export
 # with `nbd-client <host> <port> /dev/nbd0` and puts its own filesystem
 # on it. `crypt_key` labels the volume's master key in the graph's key
 # vault, which persists it sealed, under a key derived from the host's
