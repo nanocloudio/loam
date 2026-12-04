@@ -36,11 +36,6 @@
 // not fit the bounded per-record budget every record here is held to.
 // That list stays with the replicating provider that issued it.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 use core::convert::TryInto;
 
 pub const OP_PROPOSE: u8 = 0x10;

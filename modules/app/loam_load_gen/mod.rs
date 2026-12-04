@@ -1,8 +1,4 @@
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts the shared bodies and cores from modules/common whole; each shim drives a subset"
-)]
 
 // Metadata-plane load generator.
 //
@@ -35,22 +31,18 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
-#[allow(
-    dead_code,
-    reason = "shared PIC body; each module shim drives a subset"
-)]
 #[path = "../../common/replicated/load_helpers.rs"]
-mod load_helpers;
+pub mod load_helpers;
 use load_helpers::{copy_tag, write_hex_u32};
 
 #[path = "../../common/mechanics/loam_limits.rs"]
-mod limits;
+pub mod limits;
 
 #[path = "../../common/mechanics/loam_wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/mechanics/loam_decision_wire.rs"]
-mod decision;
+pub mod decision;
 
 /// Ceiling on records emitted in one step, whatever `batch_per_step`
 /// asks for. The step stays bounded so the scheduler keeps its budget.
@@ -118,10 +110,6 @@ pub struct ModuleState {
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// The module ABI's constructor: `state_ptr` points to `state_size`

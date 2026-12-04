@@ -13,7 +13,7 @@
 // sent when the last is answered. Files are read and written through the
 // `fs` contract, a block at a time, so a command's memory does not grow
 // with the data it moves. No `fs` call waits on the device: one that is
-// not answered yet (`EAGAIN`, `EINPROGRESS`) is asked again on a later
+// not answered yet (`RETRY`, `IN_PROGRESS`) is asked again on a later
 // step, and a file being read or written resumes where it stopped.
 //
 //   lookup  <root> <path>                       the binding at a path
@@ -44,16 +44,13 @@
 // (loam_admin_wire), `admin_client`, `body_wire`, `limits`, `map_wire`,
 // `manifest`, `Sha256` and `sha256`.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included body; each includer drives a subset"
-)]
-
 use super::admin as aw;
 use super::admin_client as ac;
 use super::manifest as mw;
 use super::map_wire as mp;
 use fluxor_rt::StepReturn;
+
+use fluxor_abi::answer;
 
 const MAX_BODY: usize = super::body_wire::MAX_BODY;
 pub const ARGV_MAX: usize = 8192;
@@ -90,11 +87,6 @@ const FS_WRITE: u32 = super::abi::registry::fs::WRITE;
 const FS_OPEN_CREATE: u32 = super::abi::registry::fs::OPEN_CREATE;
 const FS_UNLINK: u32 = super::abi::registry::fs::UNLINK;
 const FS_FSYNC_NAME: u32 = super::abi::registry::fs::FSYNC_NAME;
-/// `EAGAIN`: not now, nothing consumed — ask again on a later step.
-const EAGAIN: i32 = -11;
-/// `EINPROGRESS`: taken, not yet decided — ask the same again on a later
-/// step; that later answer is the decision.
-const EINPROGRESS: i32 = -36;
 const TIMER_MILLIS: u32 = super::abi::registry::timer::MILLIS;
 const RANDOM: u32 = super::abi::registry::kernel::RANDOM_FILL;
 
@@ -108,7 +100,6 @@ pub enum Transport {
     Link { links: [(i32, i32); 2] },
 }
 
-const C_NONE: u8 = 0;
 const C_HELP: u8 = 1;
 const C_LOOKUP: u8 = 2;
 const C_LS: u8 = 3;
@@ -194,8 +185,8 @@ pub struct ModuleState {
     pub out_over: u8,
     pub pfid: u8,
     // files
-    pub fd: i32,
-    pub fd2: i32,
+    pub file: i32,
+    pub file2: i32,
     pub size: u64,
     pub off: u64,
     pub hash: super::Sha256,
@@ -325,8 +316,8 @@ pub unsafe fn module_new_impl(
     s.out_chan = out_chan;
     s.exit_chan = exit_chan;
     s.transport = transport;
-    s.fd = -1;
-    s.fd2 = -1;
+    s.file = -1;
+    s.file2 = -1;
     0
 }
 
@@ -676,7 +667,7 @@ enum Io {
 }
 
 /// One step of an operation that yields a descriptor.
-enum FdPoll {
+enum FilePoll {
     Ready(i32),
     Pending,
     Failed,
@@ -694,11 +685,11 @@ enum Fill {
 /// True when `rc` is not an answer yet. Neither is ever a failure, an
 /// end of data or an absence.
 const fn pending(rc: i32) -> bool {
-    rc == EAGAIN || rc == EINPROGRESS
+    rc == answer::RETRY || rc == answer::IN_PROGRESS
 }
 
 /// `op` on `path`. Every ask of one operation frames the same bytes, so
-/// a re-asked `EINPROGRESS` is the byte-identical request.
+/// a re-asked `IN_PROGRESS` is the byte-identical request.
 unsafe fn path_call(s: &ModuleState, op: u32, path: &[u8]) -> i32 {
     let mut p = [0u8; PATH_MAX];
     if path.len() > PATH_MAX {
@@ -708,14 +699,14 @@ unsafe fn path_call(s: &ModuleState, op: u32, path: &[u8]) -> i32 {
     (sys(s).provider_call)(-1, op, p.as_mut_ptr(), path.len(), core::ptr::null_mut(), 0)
 }
 
-unsafe fn fs_open(s: &ModuleState, path: &[u8]) -> FdPoll {
-    let fd = path_call(s, FS_OPEN, path);
-    if pending(fd) {
-        FdPoll::Pending
-    } else if fd < 0 {
-        FdPoll::Failed
+unsafe fn fs_open(s: &ModuleState, path: &[u8]) -> FilePoll {
+    let open_file = path_call(s, FS_OPEN, path);
+    if pending(open_file) {
+        FilePoll::Pending
+    } else if open_file < 0 {
+        FilePoll::Failed
     } else {
-        FdPoll::Ready(fd)
+        FilePoll::Ready(open_file)
     }
 }
 
@@ -725,24 +716,24 @@ const FC_CREATE: u8 = 1;
 /// A new, empty file at `path`: what was there is unlinked, then the
 /// file is created. Both may be undecided for some steps; `fc` holds
 /// which is being asked.
-unsafe fn fs_create(s: &mut ModuleState, path: &[u8]) -> FdPoll {
+unsafe fn fs_create(s: &mut ModuleState, path: &[u8]) -> FilePoll {
     if s.fc == FC_UNLINK {
         let rc = path_call(s, FS_UNLINK, path);
         if pending(rc) {
-            return FdPoll::Pending;
+            return FilePoll::Pending;
         }
         // Removed, absent or not removable: the creation decides.
         s.fc = FC_CREATE;
     }
-    let fd = path_call(s, FS_OPEN_CREATE, path);
-    if pending(fd) {
-        return FdPoll::Pending;
+    let open_file = path_call(s, FS_OPEN_CREATE, path);
+    if pending(open_file) {
+        return FilePoll::Pending;
     }
     s.fc = FC_UNLINK;
-    if fd < 0 {
-        FdPoll::Failed
+    if open_file < 0 {
+        FilePoll::Failed
     } else {
-        FdPoll::Ready(fd)
+        FilePoll::Ready(open_file)
     }
 }
 
@@ -759,40 +750,40 @@ unsafe fn fs_unlink(s: &ModuleState, path: &[u8]) -> Io {
 /// `CLOSE` never waits and always releases the descriptor; anything that
 /// must be durable is fenced before it.
 unsafe fn fs_close(s: &mut ModuleState) {
-    if s.fd >= 0 {
-        let fd = s.fd;
+    if s.file >= 0 {
+        let open_file = s.file;
         let _ = (sys(s).provider_call)(
-            fd,
+            open_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.fd = -1;
+        s.file = -1;
     }
 }
 
 unsafe fn fs_close2(s: &mut ModuleState) {
-    if s.fd2 >= 0 {
-        let fd = s.fd2;
+    if s.file2 >= 0 {
+        let open_file = s.file2;
         let _ = (sys(s).provider_call)(
-            fd,
+            open_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.fd2 = -1;
+        s.file2 = -1;
     }
 }
 
-/// Fence `fd`'s bytes: `Done` once the provider answers that they are
+/// Fence `open_file`'s bytes: `Done` once the provider answers that they are
 /// durable.
-unsafe fn fs_fsync(s: &ModuleState, fd: i32) -> Io {
+unsafe fn fs_fsync(s: &ModuleState, open_file: i32) -> Io {
     let rc = (sys(s).provider_call)(
-        fd,
+        open_file,
         FS_FSYNC,
         core::ptr::null_mut(),
         0,
@@ -829,12 +820,12 @@ unsafe fn fs_fence_name(s: &ModuleState, path: &[u8]) -> Io {
     }
 }
 
-/// Fill `buf` from `fd` up to `n` bytes, on from the `buf_len` already
+/// Fill `buf` from `open_file` up to `n` bytes, on from the `buf_len` already
 /// read. Reads while bytes keep moving; a read not answered yet resumes
 /// on a later step, and only a read answering 0 is the end of the file.
 /// The caller sets `buf_len` to 0 once it has taken what was read.
 unsafe fn fs_fill(s: &mut ModuleState, n: usize) -> Fill {
-    let fd = s.fd;
+    let open_file = s.file;
     let n = n.min(MAX_BODY);
     loop {
         let got = (s.buf_len as usize).min(n);
@@ -842,7 +833,7 @@ unsafe fn fs_fill(s: &mut ModuleState, n: usize) -> Fill {
             return Fill::Done(got);
         }
         let rc = (sys(s).provider_call)(
-            fd,
+            open_file,
             FS_READ,
             core::ptr::null_mut(),
             0,
@@ -870,11 +861,11 @@ fn stage(s: &mut ModuleState, b: &[u8]) {
     s.wr_at = 0;
 }
 
-/// Offer `fd` the staged bytes, then the `zero_left` zeros owed after
+/// Offer `open_file` the staged bytes, then the `zero_left` zeros owed after
 /// them. A short count advances by what the provider took and the rest
 /// is offered again; once it answers that it can take none now, the
 /// rest waits for a later step.
-unsafe fn fs_drain(s: &mut ModuleState, fd: i32) -> Io {
+unsafe fn fs_drain(s: &mut ModuleState, open_file: i32) -> Io {
     loop {
         if s.wr_at >= s.buf_len {
             if s.zero_left == 0 {
@@ -901,7 +892,7 @@ unsafe fn fs_drain(s: &mut ModuleState, fd: i32) -> Io {
         };
         let len = b.len();
         let rc = (sys(s).provider_call)(
-            fd,
+            open_file,
             FS_WRITE,
             core::ptr::null_mut(),
             0,
@@ -1726,10 +1717,10 @@ unsafe fn cmd_put(s: &mut ModuleState, answered: bool) {
         match s.st {
             PUT_OPEN => {
                 // Pass one: the digest and the size, a block at a time.
-                s.fd = match fs_open(s, file) {
-                    FdPoll::Ready(fd) => fd,
-                    FdPoll::Pending => return,
-                    FdPoll::Failed => return fail(s, b"the file cannot be opened"),
+                s.file = match fs_open(s, file) {
+                    FilePoll::Ready(open_file) => open_file,
+                    FilePoll::Pending => return,
+                    FilePoll::Failed => return fail(s, b"the file cannot be opened"),
                 };
                 s.hash = super::Sha256::new();
                 s.size = 0;
@@ -1757,10 +1748,10 @@ unsafe fn cmd_put(s: &mut ModuleState, answered: bool) {
                 s.st = PUT_REOPEN;
             }
             PUT_REOPEN => {
-                s.fd = match fs_open(s, file) {
-                    FdPoll::Ready(fd) => fd,
-                    FdPoll::Pending => return,
-                    FdPoll::Failed => return fail(s, b"the file cannot be opened"),
+                s.file = match fs_open(s, file) {
+                    FilePoll::Ready(open_file) => open_file,
+                    FilePoll::Pending => return,
+                    FilePoll::Failed => return fail(s, b"the file cannot be opened"),
                 };
                 s.off = 0;
                 s.buf_len = 0;
@@ -1926,10 +1917,10 @@ unsafe fn cmd_get(s: &mut ModuleState, answered: bool) {
                 s.st = GET_CREATE;
             }
             GET_CREATE => {
-                s.fd = match fs_create(s, file) {
-                    FdPoll::Ready(fd) => fd,
-                    FdPoll::Pending => return,
-                    FdPoll::Failed => return fail(s, b"the file cannot be created"),
+                s.file = match fs_create(s, file) {
+                    FilePoll::Ready(open_file) => open_file,
+                    FilePoll::Pending => return,
+                    FilePoll::Failed => return fail(s, b"the file cannot be created"),
                 };
                 s.st = GET_WRITE;
             }
@@ -1956,8 +1947,8 @@ unsafe fn cmd_get(s: &mut ModuleState, answered: bool) {
                 }
             }
             GET_WRITE => {
-                let fd = s.fd;
-                match fs_drain(s, fd) {
+                let open_file = s.file;
+                match fs_drain(s, open_file) {
                     Io::Done => {}
                     Io::Pending => return,
                     Io::Failed => return fail(s, b"the file cannot be written"),
@@ -1988,8 +1979,8 @@ unsafe fn cmd_get(s: &mut ModuleState, answered: bool) {
                 };
             }
             GET_SYNC => {
-                let fd = s.fd;
-                match fs_fsync(s, fd) {
+                let open_file = s.file;
+                match fs_fsync(s, open_file) {
                     Io::Done => {}
                     Io::Pending => return,
                     Io::Failed => return fail(s, b"the file cannot be written"),
@@ -2334,10 +2325,10 @@ unsafe fn cmd_vread(s: &mut ModuleState, answered: bool) {
             cmd_vread(s, false)
         }
         VREAD_CREATE => {
-            s.fd = match fs_create(s, file) {
-                FdPoll::Ready(fd) => fd,
-                FdPoll::Pending => return,
-                FdPoll::Failed => return fail(s, b"the file cannot be created"),
+            s.file = match fs_create(s, file) {
+                FilePoll::Ready(open_file) => open_file,
+                FilePoll::Pending => return,
+                FilePoll::Failed => return fail(s, b"the file cannot be created"),
             };
             s.st = 2;
             let d = s.entry_digest;
@@ -2419,8 +2410,8 @@ unsafe fn vread_next(s: &mut ModuleState, answered: bool) {
     }
     // What is staged goes to the file before the walk moves on; a write
     // the provider cannot take now resumes on a later step, here.
-    let fd = s.fd;
-    match fs_drain(s, fd) {
+    let open_file = s.file;
+    match fs_drain(s, open_file) {
         Io::Done => {}
         Io::Pending => return,
         Io::Failed => return fail(s, b"the file cannot be written"),
@@ -2453,7 +2444,7 @@ unsafe fn vread_next(s: &mut ModuleState, answered: bool) {
             s.zero_left = end - start;
             s.off = index * es + end;
             s.st = 3;
-            match fs_drain(s, fd) {
+            match fs_drain(s, open_file) {
                 Io::Done => continue,
                 Io::Pending => return,
                 Io::Failed => return fail(s, b"the file cannot be written"),
@@ -2469,8 +2460,8 @@ unsafe fn vread_next(s: &mut ModuleState, answered: bool) {
 /// Every byte of the window is written: fenced, its name fenced, then
 /// said.
 unsafe fn vread_sync(s: &mut ModuleState) {
-    let fd = s.fd;
-    match fs_fsync(s, fd) {
+    let open_file = s.file;
+    match fs_fsync(s, open_file) {
         Io::Done => {}
         Io::Pending => return,
         Io::Failed => return fail(s, b"the file cannot be written"),
@@ -2511,7 +2502,7 @@ enum Mf {
     End,
 }
 
-/// Read more of the manifest from `fd2`. A read not answered yet is
+/// Read more of the manifest from `file2`. A read not answered yet is
 /// `Pending`, with nothing taken; only a read answering 0 is the end.
 unsafe fn mf_fill(s: &mut ModuleState) -> Io {
     if s.mf_eof != 0 {
@@ -2522,9 +2513,9 @@ unsafe fn mf_fill(s: &mut ModuleState) -> Io {
     if room == 0 {
         return Io::Done;
     }
-    let fd = s.fd2;
+    let open_file = s.file2;
     let rc = (sys(s).provider_call)(
-        fd,
+        open_file,
         FS_READ,
         core::ptr::null_mut(),
         0,
@@ -2563,10 +2554,10 @@ fn mf_consume(s: &mut ModuleState, n: usize) {
 /// not read. `End` with the command ended.
 unsafe fn mf_open(s: &mut ModuleState, file: &[u8]) -> Mf {
     if s.mf_stage == MF_CLOSED {
-        s.fd2 = match fs_open(s, file) {
-            FdPoll::Ready(fd) => fd,
-            FdPoll::Pending => return Mf::Wait,
-            FdPoll::Failed => {
+        s.file2 = match fs_open(s, file) {
+            FilePoll::Ready(open_file) => open_file,
+            FilePoll::Pending => return Mf::Wait,
+            FilePoll::Failed => {
                 fail(s, b"the manifest cannot be opened");
                 return Mf::End;
             }
@@ -2768,10 +2759,10 @@ unsafe fn cmd_screate(s: &mut ModuleState, answered: bool) {
     let file: &[u8] = &*(carg(s, 2).unwrap_or(&[]) as *const [u8]);
     match s.st {
         0 => {
-            s.fd2 = match fs_create(s, file) {
-                FdPoll::Ready(fd) => fd,
-                FdPoll::Pending => return,
-                FdPoll::Failed => return fail(s, b"the manifest file cannot be created"),
+            s.file2 = match fs_create(s, file) {
+                FilePoll::Ready(open_file) => open_file,
+                FilePoll::Pending => return,
+                FilePoll::Failed => return fail(s, b"the manifest file cannot be created"),
             };
             let mut h = [0u8; mw::HEADER_MAX];
             let Ok(n) = mw::encode_header(&mut h, src, 0) else {
@@ -2782,8 +2773,8 @@ unsafe fn cmd_screate(s: &mut ModuleState, answered: bool) {
             cmd_screate(s, false)
         }
         SC_HEAD => {
-            let fd = s.fd2;
-            match fs_drain(s, fd) {
+            let open_file = s.file2;
+            match fs_drain(s, open_file) {
                 Io::Done => {}
                 Io::Pending => return,
                 Io::Failed => return fail(s, b"the manifest file cannot be written"),
@@ -2830,8 +2821,8 @@ unsafe fn cmd_screate(s: &mut ModuleState, answered: bool) {
             screate_next(s, src, snap)
         }
         SC_RECORD => {
-            let fd = s.fd2;
-            match fs_drain(s, fd) {
+            let open_file = s.file2;
+            match fs_drain(s, open_file) {
                 Io::Done => {}
                 Io::Pending => return,
                 Io::Failed => return fail(s, b"the manifest file cannot be written"),
@@ -2867,11 +2858,11 @@ unsafe fn screate_next(s: &mut ModuleState, src: &[u8], snap: &[u8]) {
 /// Each part resumes on a later step while the provider has not
 /// answered.
 unsafe fn screate_finish(s: &mut ModuleState, src: &[u8], file: &[u8]) {
-    let fd = s.fd2;
+    let open_file = s.file2;
     if s.st == SC_SEEK {
         let mut zero = super::abi::contracts::storage::fs::seek::encode(0);
         let rc = (sys(s).provider_call)(
-            fd,
+            open_file,
             FS_SEEK,
             zero.as_mut_ptr(),
             zero.len(),
@@ -2890,7 +2881,7 @@ unsafe fn screate_finish(s: &mut ModuleState, src: &[u8], file: &[u8]) {
         s.st = SC_FINAL;
     }
     if s.st == SC_FINAL {
-        match fs_drain(s, fd) {
+        match fs_drain(s, open_file) {
             Io::Done => {}
             Io::Pending => return,
             Io::Failed => return fail(s, b"the manifest file cannot be finished"),
@@ -2898,7 +2889,7 @@ unsafe fn screate_finish(s: &mut ModuleState, src: &[u8], file: &[u8]) {
         s.st = SC_SYNC;
     }
     if s.st == SC_SYNC {
-        match fs_fsync(s, fd) {
+        match fs_fsync(s, open_file) {
             Io::Done => {}
             Io::Pending => return,
             Io::Failed => return fail(s, b"the manifest file cannot be finished"),

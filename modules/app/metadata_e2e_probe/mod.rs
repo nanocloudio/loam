@@ -1,8 +1,4 @@
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts the shared bodies and cores from modules/common whole; each shim drives a subset"
-)]
 // Metadata-plane e2e probe: one Propose in, one Committed out,
 // verified. Exercises proposer WAL → clustor_bridge → Raft (WAL,
 // quorum, commit) → apply → bridge → Committed, end to end.
@@ -15,13 +11,13 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/mechanics/loam_decision_wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/mechanics/loam_limits.rs"]
-mod limits;
+pub mod limits;
 
 #[path = "../../common/mechanics/loam_wire.rs"]
-mod ns_wire;
+pub mod ns_wire;
 
 /// The namespace bind this probe proposes.
 ///
@@ -88,9 +84,6 @@ pub struct ModuleState {
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
-
-#[no_mangle]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// The module ABI's constructor: `state_ptr` points to `state_size`

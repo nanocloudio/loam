@@ -1,8 +1,18 @@
 # The loam-nbd service graph: an NBD export of one loam volume.
 #
-#   nbd client ⇄ linux_net ⇄ nbd_serve ⇄ loam_volume ⇄ tls (client) ⇄ linux_net
-#                                                          ⇅ mutual TLS
-#                                                  the volume's admin plane
+#   nbd client ⇄ linux_net ⇄ tls (server, client cert required) ⇄ nbd_serve
+#                                                                     ⇅ blocks
+#                             linux_net ⇄ tls (client) ⇄ loam_volume
+#                                 ⇅ mutual TLS
+#                         the volume's admin plane
+#
+# NBD authenticates nothing: whoever reaches `nbd_serve`'s stream reads
+# and writes the volume. The export is therefore reached only through
+# `nbd_tls`, a TLS server that admits a client whose certificate chains
+# to `ca`; the network is wired to its cipher ports and its clear ports
+# to the export. The TLS session is the transport from the first byte
+# (NBD's own STARTTLS is not spoken), so a plain NBD client reaches the
+# export through a local TLS tunnel holding its client certificate.
 #
 # `loam_volume` is the block source: one writer per volume by its lease,
 # writes staged until a flush commits them as one revision, and a writer
@@ -56,11 +66,16 @@ params:
     min: 1000
     max: 300000
     description: "The writer lease's time to live, milliseconds"
+  ca:
+    type: file
+    required: true
+    example: ../../samples/ca.pem
+    description: CA bundle an NBD client's certificate must chain to (PEM or DER)
   cert:
     type: file
     required: true
     example: ../../samples/node.der
-    description: "This node's certificate, DER"
+    description: "This node's certificate, DER: its identity to the volume's node and to NBD clients"
   key:
     type: file
     required: true
@@ -86,11 +101,22 @@ modules:
     block_size: ${param:block_size}
     lease_ttl_ms: ${param:lease_ttl_ms}
 
+  # The export's door: a TLS server admitting only a client whose
+  # certificate the CA under `ca` signed, under this node's identity.
+  - name: nbd_tls
+    type: tls
+    mode: 1                       # server
+    verify_peer: 1
+    peer_auth: ca_dns
+    trust: "${param:ca}"
+    cert_file: "${param:cert}"
+    key_file: "${param:key}"
+
   - name: nbd_serve
     port: ${param:port}
 
-  # The key vault: tls imports the node's private key from `key` into it at
-  # start. Nothing in it outlives the instance, so it seals nothing.
+  # The key vault: each tls imports the node's private key from `key` into
+  # it at start. Nothing in it outlives the instance, so it seals nothing.
   - name: key_vault
     seal: none
 
@@ -107,6 +133,10 @@ wiring:
   - from: loam_volume.blocks
     to: nbd_serve.blocks
   - from: linux_net.net_out
+    to: nbd_tls.cipher_in
+  - from: nbd_tls.cipher_out
+    to: linux_net.net_in
+  - from: nbd_tls.clear_out
     to: nbd_serve.net_in
   - from: nbd_serve.net_out
-    to: linux_net.net_in
+    to: nbd_tls.clear_in

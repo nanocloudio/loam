@@ -136,14 +136,13 @@ server, and are listed under Known gaps below.
 | Map depth | `MAX_DEPTH` | `mechanics/loam_volume_map_wire.rs` | 2 | Protocol: the depth is fixed at creation as the smallest that covers the volume, and a volume needing a third level is refused rather than created. Binds the volume size at `P² × extent_size`: 32 GiB at 32 KiB extents, 60 GiB at `MAX_EXTENT_SIZE` |
 | Map page | `MAX_PAGE_LEN` | `mechanics/loam_volume_map_wire.rs` | derived, 32804 | Derived: `ROOT_HDR + P × 32`. Asserted at compile time to fit one body |
 | Volume roots page | `MAX_VOLUME_ROOTS` | `mechanics/loam_wire.rs` | 6 | Policy: map-root digests per `OP_VOLUME_ROOTS` response, so a page fits the namespace's 256-byte reply. Each page examines at most 128 arena slots or snapshot records (`ROOTS_SCAN_PER_CALL`), so the walk's per-step cost is bounded at snapshot scale |
-| Block-source extent | `EXTENT_CAP` | `replicated/loam_volume_body.rs` | 32768 | Policy: the largest extent `loam_volume` holds, the largest power of two under `MAX_EXTENT_SIZE`. The module moves through a volume by shifts, so an extent size that is not a power of two, or is larger, is refused at attach (`EINVAL`) rather than divided by |
+| Block-source extent | `EXTENT_CAP` | `replicated/loam_volume_body.rs` | 32768 | Policy: the largest extent `loam_volume` holds, the largest power of two under `MAX_EXTENT_SIZE`. The module moves through a volume by shifts, so an extent size that is not a power of two, or is larger, is refused at attach (`INVALID`) rather than divided by |
 | Block-source resident extents | `EXTENT_SLOTS` | `replicated/loam_volume_body.rs` | `VOLUME_EXTENT_SLOTS` | Profiled (above): extents `loam_volume` holds at once, staged or clean. A clean extent is evicted oldest first; a read past it is fetched again |
 | Block-source staged extents | `STAGED_MAX` | `replicated/loam_volume_body.rs` | derived, `EXTENT_SLOTS - 2` | Policy: extents written and not yet committed. A write that would stage one more starts a commit and waits for it, so a consumer that never flushes still commits in bounded steps. Held below `EXTENT_SLOTS` so a read can always fetch |
 | Block-source leaf pages | `LEAF_SLOTS` | `replicated/loam_volume_body.rs` | 2 | Policy: depth-2 map leaves resident at once (64 KiB). A leaf covers 32 MiB at 32 KiB extents; a cold leaf costs one map read before its extent |
 | Block-source fetch requests | `WANT_SLOTS` | `replicated/loam_volume_body.rs` | 4 | Policy: extents stalled requests may ask to have fetched at once. One request touches at most two extents, so a full table is re-asked on the next pass, never lost |
-| Block-source queue | `QUEUE_DEPTH` | `replicated/loam_volume_body.rs` | 8 | Policy: requests queued or completed and not yet reaped, reported as `CAPS.queue_depth`. `SUBMIT` past it answers `EAGAIN` |
+| Block-source queue | `QUEUE_DEPTH` | `replicated/loam_volume_body.rs` | 8 | Policy: requests queued or completed and not yet reaped, reported as `CAPS.queue_depth`. `SUBMIT` past it answers `RETRY` |
 | Block-source admin frame | `IO_CAP` | `replicated/loam_volume_body.rs` | derived, 32868 | Derived: `MAX_PAGE_LEN + 64`, the largest frame the volume path sends or receives (a map page's PUT or GET). Every exchange but a commit's extent PUTs is one at a time, so one buffer serves both directions; an ack longer than it fails the device closed |
-| Block-source PUT ack | `PUT_ACK_CAP` | `replicated/loam_volume_body.rs` | derived, 38 | Derived: opcode, cid, status and digest. A commit's extent PUTs are sent back to back while `IO_CAP` holds the one going out, so their acks are collected in a buffer of their own |
 | List page | `MAX_LIST_PAGE` | `mechanics/loam_wire.rs` | 16 | Policy: paths per LIST response, so one response stays under the 4 KiB record bound at any key length |
 | Object scan page | `MAX_OBJ_SCAN` | `mechanics/loam_object_wire.rs` | 16 | Policy: descriptors per scan page, for the orphan GC's bounded sweep |
 | Body scan page | `MAX_SCAN_DIGESTS` | `mechanics/loam_body_wire.rs` | 4 | Policy: digests per `OP_SCAN` page — the unit of both GC and scrub progress |
@@ -153,18 +152,18 @@ server, and are listed under Known gaps below.
 | Block-log records per step | `RECORDS_PER_STEP` | `mechanics/block_log_body.rs` | 64 | Policy: records `read_records` reads in one step, in both the boot's tail scan and a replay. The CRC check and, for a replay, one channel write per record are the per-record cost; 64 matches `WAL_REPLAY_PER_STEP`. At the bound the reader returns pending with its stage, partial header or payload, and file offset in `ModuleState`, and resumes there. During the boot scan no append is read; during a replay, requests behind it wait. Enforced at the `RD_HDR` stage, before each record is started |
 | Body-store sweep entries per step | `SWEEP_ENTRIES_PER_STEP` | `mechanics/body_store_body.rs` | 256 | Policy: directory entries a cursor-0 `OP_SCAN` sweep examines in one step (rehydrating slots, removing dead `.wip_`/`.pub_` temporaries). Each call is bounded, but a root with many bodies is not, and a step must be. 256 is about one `DIR_BUF` READDIR batch at typical name lengths. At the bound the SCAN parks with its READDIR batch and cursor held in `job`, and the next step carries on from the same entry; the SCAN is answered only once the sweep is done, and requests behind it wait. Enforced by the `budget` count in `handle_scan` |
 | Body-store commit copy rounds per step | `COPY_ROUNDS_PER_STEP` | `mechanics/body_store_body.rs` | 8 | Policy: read-then-write rounds a streamed commit's copy makes in one step on the name-fence tier, where the temporary is copied to the content path instead of renamed. Each round moves at most `MAX_BODY`, so a step moves at most about 480 KiB, while a streamed body can be up to `MAX_STREAM_TOTAL`. At the bound the commit yields in `WC_COPY` with its read and write offsets in `job` and resumes from there. The commit is not acknowledged and later requests are not read until it finishes. Enforced by the `rounds` count in `handle_wcommit` |
-| Rename argument | `RENAME_PATHS_MAX` | `mechanics/fs_names.rs` | derived, 516 | Derived from the longest pair any caller renames: a WAL rotation's staging log onto its WAL, `(WAL_PATH_BUF + WAL_STAGE_SUFFIX_LEN) + WAL_PATH_BUF`, with `WAL_PATH_BUF` (256) the one WAL-path value in `mechanics/loam_limits.rs` that every WAL module's `wal_path` buffer takes and `WAL_STAGE_SUFFIX_LEN` (4, `.rot`) the type of `wal_io`'s suffix array. The argument `fs_names::rename` frames on its stack is `RENAME_ARG_LEN = RENAME_FRAMING (two u16 lengths) + RENAME_PATHS_MAX`. It is a stack buffer because the frame must be rebuilt byte-identically on every re-ask of an `EINPROGRESS` rename. Each renamer asserts at compile time that its own pair fits: `wal_io` (`ROTATE_PATH_BUF + WAL_PATH_BUF`) and `body_store_body` (`2 × PATH_BUF`, which covers both the `.pub_` staging rename and the `.wip_` commit rename). So no path a module accepts reaches the bound; a pair past it from some other caller is refused `EINVAL` before any provider call. `a_wal_at_the_longest_path_rotates` pins it: a WAL path at `WAL_PATH_BUF` used to exceed a hand-written 512 and was never rotated |
+| Rename argument | `RENAME_PATHS_MAX` | `mechanics/fs_names.rs` | derived, 516 | Derived from the longest pair any caller renames: a WAL rotation's staging log onto its WAL, `(WAL_PATH_BUF + WAL_STAGE_SUFFIX_LEN) + WAL_PATH_BUF`, with `WAL_PATH_BUF` (256) the one WAL-path value in `mechanics/loam_limits.rs` that every WAL module's `wal_path` buffer takes and `WAL_STAGE_SUFFIX_LEN` (4, `.rot`) the type of `wal_io`'s suffix array. The argument `fs_names::rename` frames on its stack is `RENAME_ARG_LEN = RENAME_FRAMING (two u16 lengths) + RENAME_PATHS_MAX`. It is a stack buffer because the frame must be rebuilt byte-identically on every re-ask of an `IN_PROGRESS` rename. Each renamer asserts at compile time that its own pair fits: `wal_io` (`ROTATE_PATH_BUF + WAL_PATH_BUF`) and `body_store_body` (`2 × PATH_BUF`, which covers both the `.pub_` staging rename and the `.wip_` commit rename). So no path a module accepts reaches the bound; a pair past it from some other caller is refused `INVALID` before any provider call. `a_wal_at_the_longest_path_rotates` pins it: a WAL path at `WAL_PATH_BUF` used to exceed a hand-written 512 and was never rotated |
 | Snapshot generation path | `SNAP_PATH_MAX` | `mechanics/loam_snapshot.rs` | derived, 262 | Derived: the longest WAL path (`WAL_PATH_BUF`, 256) plus the 6-byte `.snapA`/`.snapB` suffix (`SNAP_SUFFIX_LEN`, the type of the suffix array `snap_path` writes). It sizes `SnapWriter::path` and the stack buffers `snap_path` fills when opening, compacting and reopening a generation. Because it is derived from the WAL path buffer, every WAL path a module holds has both generation names. A longer path from elsewhere is refused rather than clipped: `snap_path` answers 0, so that generation is treated as absent and no compaction is started, and `SnapWriter::start` also refuses it |
-| Provider spill | `SPILL_MAX` | `mechanics/object_provider_body.rs` | `MAX_BODY` (61440) | Derived: bytes a streamed upload handed over that its spool file has not taken yet, either written while the file was still being created or the tail of a short `WRITE`. Under the non-blocking contract a stream write can no longer wait for the file, so the bytes wait here. One chunk (`MAX_BODY`) is the most one call hands over, and the spill is held by one spool at a time. When the spill is another spool's or has no room, a write with nothing yet in the file answers `EAGAIN` and the caller retries. A write that has partly reached the file but cannot hold the rest fails the spool (`EIO`), and the stream is not committed. Enforced in `spill_take` |
+| Provider spill | `SPILL_MAX` | `mechanics/object_provider_body.rs` | `MAX_BODY` (61440) | Derived: bytes a streamed upload handed over that its spool file has not taken yet, either written while the file was still being created or the tail of a short `WRITE`. Under the non-blocking contract a stream write can no longer wait for the file, so the bytes wait here. One chunk (`MAX_BODY`) is the most one call hands over, and the spill is held by one spool at a time. When the spill is another spool's or has no room, a write with nothing yet in the file answers `RETRY` and the caller retries. A write that has partly reached the file but cannot hold the rest fails the spool (`IO_FAILED`), and the stream is not committed. Enforced in `spill_take` |
 | Counter drain per step | `MAX_DRAIN_PER_STEP` | `app/loam_throughput_counter/mod.rs` | 32 | Policy: records the counter consumes per step, so a fast producer cannot monopolise it |
 | Open namespace handles | `NS_OPEN_MAX` | `mechanics/namespace_pic_body.rs` | 16 | Policy: an open past the table is refused; each handle costs cursor state |
 | Change window | `change_horizon` | `mechanics/namespace_pic_state.rs` | dynamic | Not a constant but a ceiling all the same, and it belongs here for the same reason the others do: it bounds what `namespace::CHANGES` can answer. The arena is a hot cache, so a delta window is serviceable only while the evidence is resident; below the horizon — a slot, live or tombstone, evicted from the arena — the answer is LOST, never a silently short window. A `CHANGES` page is bounded by the caller's buffer, never by a count: it is cut at the highest revision whose window fits, and the rest pages |
 | Snapshot manifest entries | `MAX_ENTRIES` | `mechanics/loam_manifest_wire.rs` | `u32::MAX` | The format's own ceiling — the count field is a `u32` — and deliberately NOT the binding one: a manifest is an ordinary body, so `MAX_STREAM_TOTAL` binds first, at roughly 31 million entries on every profile. Registered because `encode` refuses past it rather than truncating; a manifest that silently stopped at some count would lie about what the snapshot contains |
 | Quota-bearing roots | `MAX_QUOTA_ROOTS` | `mechanics/object_pic_state.rs` | 32 | Policy: roots that can carry usage or a ceiling at once. Bounds TENANTS, not keys — a root appears only once it holds an object or has a quota set. A `set_quota` past the table is REFUSED rather than silently not applied: a quota an operator believes is in force but is not is worse than no quota |
-| Subscription index | `SUB_INDEX_MAX` / `SUB_PAGES_MAX` | `mechanics/namespace_pic_body.rs` | 16384 handles / 1024 page pointers | Format bound, not a capacity: subscription handles occupy the band `SUB_HANDLE_BASE .. + SUB_INDEX_MAX`, and the state's page-pointer table (`SUB_INDEX_MAX / SUB_PAGE_RECORDS` entries) is that band's width. The records themselves are not preallocated: they come from the module's heap a page (`SUB_PAGE_RECORDS` = 16) at a time as subscriptions arrive, are kept on a free list when they end and reused before another page is asked for, and are never returned. The heap is sized at pack time by the manifest's `heap_per_demand` (`bytes_each` = `SUB_RECORD_HEAP_BYTES`, `base` = `SUB_ARENA_BASE`) from the graph's planned `store_subs`, and binds long before the band: a spent heap is SUBSCRIBE's `ENOMEM`, counted in `subs_refused` and `subs_heap_denied`, after dead subscriptions (module occupancy gone, event moved) are swept |
-| Subscription prefix | `SUB_PREFIX_MAX` | `mechanics/namespace_pic_body.rs` | 255 | Format bound: the longest key a `CHANGES` record names (`STORAGE_KEY_MAX`); a longer prefix could match nothing it could report, so SUBSCRIBE refuses it `EINVAL`. The same on every profile, which keeps one record's heap cost a single `bytes_each` figure |
-| Subscriptions per owner | `NAMESPACE_SUB_QUOTA` | `mechanics/loam_limits.rs` | 256, or the instance's `sub_quota` param | Policy: one workload owner's share of the subscriptions, so one owner cannot spend the heap they share; the system owner is bounded by the heap alone. Past it `ENOMEM`, after the owner's dead subscriptions are swept |
-| Relist cursor | `CURSOR_MAX` | `mechanics/namespace_pic_body.rs` | derived, `min(MAX_PATH, STORAGE_KEY_MAX)` | Derived: the longest key a `CHANGES` relist continuation token (`[T_RELIST][pinned u64][cursor]`) names, inside the contract's `TOKEN_MAX`. Every relist page keeps its trailer for a token of that length; a key in range longer than it is refused `EOVERFLOW`, as `LIST` refuses one, rather than relisted short |
+| Subscription index | `SUB_INDEX_MAX` / `SUB_PAGES_MAX` | `mechanics/namespace_pic_body.rs` | 16384 handles / 1024 page pointers | Format bound, not a capacity: subscription handles occupy the band `SUB_HANDLE_BASE .. + SUB_INDEX_MAX`, and the state's page-pointer table (`SUB_INDEX_MAX / SUB_PAGE_RECORDS` entries) is that band's width. The records themselves are not preallocated: they come from the module's heap a page (`SUB_PAGE_RECORDS` = 16) at a time as subscriptions arrive, are kept on a free list when they end and reused before another page is asked for, and are never returned. The heap is sized at pack time by the manifest's `heap_per_demand` (`bytes_each` = `SUB_RECORD_HEAP_BYTES`, `base` = `SUB_ARENA_BASE`) from the graph's planned `store_subs`, and binds long before the band: a spent heap is SUBSCRIBE's `NO_MEMORY`, counted in `subs_refused` and `subs_heap_denied`, after dead subscriptions (module occupancy gone, event moved) are swept |
+| Subscription prefix | `SUB_PREFIX_MAX` | `mechanics/namespace_pic_body.rs` | 255 | Format bound: the longest key a `CHANGES` record names (`STORAGE_KEY_MAX`); a longer prefix could match nothing it could report, so SUBSCRIBE refuses it `INVALID`. The same on every profile, which keeps one record's heap cost a single `bytes_each` figure |
+| Subscriptions per owner | `NAMESPACE_SUB_QUOTA` | `mechanics/loam_limits.rs` | 256, or the instance's `sub_quota` param | Policy: one workload owner's share of the subscriptions, so one owner cannot spend the heap they share; the system owner is bounded by the heap alone. Past it `NO_MEMORY`, after the owner's dead subscriptions are swept |
+| Relist cursor | `CURSOR_MAX` | `mechanics/namespace_pic_body.rs` | derived, `min(MAX_PATH, STORAGE_KEY_MAX)` | Derived: the longest key a `CHANGES` relist continuation token (`[T_RELIST][pinned u64][cursor]`) names, inside the contract's `TOKEN_MAX`. Every relist page keeps its trailer for a token of that length; a key in range longer than it is refused `OVERFLOW`, as `LIST` refuses one, rather than relisted short |
 | GC reservations | `GC_RESERVE_MAX` | `mechanics/namespace_pic_body.rs` | 4 | Policy: concurrent orphan-GC reservations. Logged with the records they order, but skipped on replay — a crash clears them, which is the correct restart state (the flushes a reservation ended as expired are ended again on replay). While any is held the namespace refuses to open a volume flush |
 | Volume writer leases | `LEASE_SLOTS` | `mechanics/loam_limits.rs` | 16 | Policy: volumes one namespace instance tracks a writer lease for. An entry outlives its lease, since its fence is what the next holder's counts from; an ended or expired entry is recycled only by folding its fence into the table's floor, so no fence is ever reissued. An acquire for a new volume past a table of live leases is refused busy |
 | Lease TTL | `LEASE_TTL_MAX_MS` | `mechanics/loam_limits.rs` | 300000 | Policy, and a protocol commitment rather than an arena size — every replica judges the same record, so it is not profiled. Bounds how long a crashed writer keeps a volume from its successor; an acquire or renew asking for more, or for 0, is refused as malformed |
@@ -175,7 +174,7 @@ The admin plane's sessions, the body plane's frames, the storage
 provider and the operator applet. Each is refused past, never
 clamped: a request past `REQUEST_MAX` closes its session, a session
 past a gate's table is closed at accept, a provider table past its
-ceiling answers `EBUSY` or `ENOMEM`.
+ceiling answers `BUSY` or `NO_MEMORY`.
 
 | Cap | Symbol | Source | Value | Reason |
 |---|---|---|---|---|
@@ -215,12 +214,12 @@ ceiling answers `EBUSY` or `ENOMEM`.
 | Volume capability path | `CAP_PATH_MAX` | `replicated/loam_volume_body.rs` | 255 | Policy: the `capability` parameter's longest path |
 | Body members | `ROUTER_MEMBERS` | `mechanics/loam_limits.rs` | 2 `minimal` / 4 `embedded` / 8 `node`, `server` | Policy: members one body router wires, each with a frame's send buffer. A graph wiring one past it is refused at construction |
 | Member deadline | `MEMBER_DEADLINE_MS` | `mechanics/loam_limits.rs` | 10000 | Protocol: how long a member has to take a frame and to answer it. Past it the answer is the member's failure, the member is read last until it answers again, and a frame it has not taken marks it stalled |
-| Provider grants | `OBJECT_GRANTS` | `mechanics/loam_limits.rs` | 4 `minimal` / 16 otherwise | Policy: capabilities one `object_provider` holds, each on a gate session of its own. Asserted within `ADMIN_LINK_SESSIONS`. Past it `PRESENT` answers `ENOMEM` |
-| Provider requests | `OBJECT_PENDING` | `mechanics/loam_limits.rs` | 8 `minimal` / 16 `embedded` / 64 `node` / 256 `server` | Policy: requests in flight and answers not yet collected. Past it `EBUSY` |
-| Provider reads | `OBJECT_READS` | `mechanics/loam_limits.rs` | 1 `minimal` / 2 `embedded` / 16 `node` / 64 `server` | Policy: open `GET` handles, each a `MAX_BODY` read-ahead window. Past it `EBUSY` |
-| Provider streams | `OBJECT_STREAMS` | `mechanics/loam_limits.rs` | 1 `minimal` / 2 `embedded` / 16 `node` / 64 `server` | Policy: open streamed writes, each spooled to a file. Past it `ENOMEM` |
+| Provider grants | `OBJECT_GRANTS` | `mechanics/loam_limits.rs` | 4 `minimal` / 16 otherwise | Policy: capabilities one `object_provider` holds, each on a gate session of its own. Asserted within `ADMIN_LINK_SESSIONS`. Past it `PRESENT` answers `NO_MEMORY` |
+| Provider requests | `OBJECT_PENDING` | `mechanics/loam_limits.rs` | 8 `minimal` / 16 `embedded` / 64 `node` / 256 `server` | Policy: requests in flight and answers not yet collected. Past it `BUSY` |
+| Provider reads | `OBJECT_READS` | `mechanics/loam_limits.rs` | 1 `minimal` / 2 `embedded` / 16 `node` / 64 `server` | Policy: open `GET` handles, each a `MAX_BODY` read-ahead window. Past it `BUSY` |
+| Provider streams | `OBJECT_STREAMS` | `mechanics/loam_limits.rs` | 1 `minimal` / 2 `embedded` / 16 `node` / 64 `server` | Policy: open streamed writes, each spooled to a file. Past it `NO_MEMORY` |
 | Provider listings | `OBJECT_LISTS` | `mechanics/loam_limits.rs` | 1 `minimal` / 2 `embedded` / 8 otherwise | Policy: listing pages held for their askers, about 5 KiB each |
-| Provider hold | `OBJECT_HOLD_MS` | `mechanics/loam_limits.rs` | 60000 | Protocol: how long a decided answer, or a grant, waits to be collected, and a request for the gate's answer, before it is dropped or answered `EIO` |
+| Provider hold | `OBJECT_HOLD_MS` | `mechanics/loam_limits.rs` | 60000 | Protocol: how long a decided answer, or a grant, waits to be collected, and a request for the gate's answer, before it is dropped or answered `IO_FAILED` |
 | Provider key | `KEY_MAX` | `mechanics/object_provider_body.rs` | 255 | Derived: the storage contract's `STORAGE_KEY_MAX` |
 | Provider scope | `SCOPE_MAX` | `mechanics/object_provider_body.rs` | 255 | Derived: the storage contract's grant scope |
 | Provider content type | `CTYPE_MAX` | `mechanics/object_provider_body.rs` | `CONTENT_TYPE_MAX` | Derived |
@@ -232,6 +231,25 @@ ceiling answers `EBUSY` or `ENOMEM`.
 | Applet argument count | `MAX_ARGS` | `mechanics/loam_cli_body.rs` | 24 | Policy: more is refused |
 | Applet output | `loam_cli_body::OUT_MAX` | `mechanics/loam_cli_body.rs` | 65536 | Policy: stdout held before it is written; output goes out in whole lines past `OUT_FLUSH`, and output past it fails the command rather than being cut |
 | Applet file path | `loam_cli_body::PATH_MAX` | `mechanics/loam_cli_body.rs` | 1024 | Policy: the longest local file path a command takes |
+
+### Local names for registered ceilings
+
+A body that uses a ceiling many times names it locally. Each local name
+takes the register's constant rather than restating a number, so it is
+the same ceiling and not a second one; it is recorded so that a literal
+put in its place fails the gate.
+
+| Symbol | Source | Takes |
+|---|---|---|
+| `ARENA_CAPACITY` | `mechanics/namespace_pic_body.rs`, `mechanics/object_pic_body.rs`, `mechanics/block_pic_body.rs` | `NAMESPACE_SLOTS`, `OBJECT_SLOTS`, `BLOCK_SLOTS` |
+| `admin_gate_body::PENDING` | `mechanics/admin_gate_body.rs` | `ADMIN_PENDING`: the gate never forwards more than the router can hold |
+| `object_provider_body::{GRANTS,PENDING,READS,STREAMS,LISTS}` | `mechanics/object_provider_body.rs` | `OBJECT_GRANTS`, `OBJECT_PENDING`, `OBJECT_READS`, `OBJECT_STREAMS`, `OBJECT_LISTS` |
+| `object_provider_body::{MAX_BODY,KEY_REF_MAX}` | `mechanics/object_provider_body.rs` | `MAX_BODY`, and `storage.object`'s `KEY_REF_MAX` (asserted equal to loam's) |
+| `loam_cli_body::MAX_BODY` | `mechanics/loam_cli_body.rs` | `MAX_BODY` |
+| `loam_wire::MAX_STRING`, `loam_admin_wire::MAX_STRING` | `mechanics/loam_wire.rs`, `mechanics/loam_admin_wire.rs` | `MAX_KEY_STRING`, for buffer sizing only; each field is checked against its own ceiling by `check_key` |
+| `SPOOL_DIR_MAX` (shim) | `app/object_provider/mod.rs` | the body's `SPOOL_DIR_MAX`, so the parameter and the spool paths cannot disagree |
+| `GC_QUEUE` | `mechanics/admin_router_body.rs` | derived, the larger of `MAX_OBJ_SCAN` and `MAX_SCAN_DIGESTS`: one GC page of either inventory |
+| `SUB_PAGE_RECORDS` | `mechanics/namespace_pic_body.rs` | 16: subscription records per heap page (see the subscription index row) |
 
 ## Identifier widths
 
@@ -245,6 +263,180 @@ digest, because several wires assume it:
 |---|---|---|---|---|
 | Content digest | 32 bytes | `DIGEST_LEN` | eight sites: `mechanics/loam_{body,object,ec,volume_map,admin,manifest}_wire.rs`, `mechanics/object_pic_state.rs`, `replicated/loam_placement.rs` | SHA-256. Restated per wire rather than shared, so each stays independently includable; const-equal, and a mismatch would be caught at the first cross-wire round trip |
 | Lease holder | 16 bytes | `LEASE_HOLDER_LEN` | three sites: `mechanics/loam_{wire,admin_wire}.rs`, `mechanics/namespace_pic_state.rs` | Opaque, chosen by the writer; for a TLS caller the server replaces it with a truncated SHA-256 of the caller's identity and its choice, so a holder names one identity. Restated per file for the same reason as the digest; the equalities are pinned by `the_admin_and_namespace_wires_agree_on_lease_codes` and `the_state_machine_speaks_the_wires_mode_codes` |
+
+## Machine-checked rows
+
+The tables above, in the form `fluxor ci`'s `limit-register` phase
+reads: `NAME | source | right-hand side`, the right-hand side as the
+source writes it. A profiled constant is one expression over the
+profile predicates in `loam_limits.rs` rather than one `cfg` per
+profile, so it has one row, and retuning any profile's value changes
+that row. The phase fails when a row and its source disagree, and when
+a row names a constant the tables above do not.
+
+```limit-register
+SNAPSHOT_TIER | modules/common/mechanics/loam_limits.rs | !MINIMAL
+MAX_ROOT | modules/common/mechanics/loam_limits.rs | 64
+MAX_OBJECT_ID | modules/common/mechanics/loam_limits.rs | 96
+MAX_PATH | modules/common/mechanics/loam_limits.rs | if CONSTRAINED { 160 } else { 1024 }
+MAX_KEY_STRING | modules/common/mechanics/loam_limits.rs | if MAX_PATH > MAX_OBJECT_ID { if MAX_PATH > MAX_ROOT { MAX_PATH } else { MAX_ROOT } } else if MAX_OBJECT_ID > MAX_ROOT { MAX_OBJECT_ID } else { MAX_ROOT }
+MAX_STRING | modules/common/mechanics/loam_object_wire.rs | super::limits::MAX_OBJECT_ID
+MAX_STRING | modules/common/mechanics/loam_block_wire.rs | super::limits::MAX_OBJECT_ID
+KEY_REF_MAX | modules/common/mechanics/loam_limits.rs | 64
+REC_SIZE | modules/common/mechanics/loam_snapshot.rs | 1 + MAX_ROOT + 2 + MAX_PATH + 8 + 1 + 1 + MAX_OID + 8 + 8 + 1 + CONTENT_TYPE_MAX + 1 + KEY_REF_MAX + 8 + 1
+NS_PATH_BUF | modules/common/mechanics/admin_router_body.rs | super::limits::MAX_PATH
+NS_ROOT_BUF | modules/common/mechanics/admin_router_body.rs | super::limits::MAX_ROOT
+NAMESPACE_SLOTS | modules/common/mechanics/loam_limits.rs | if MINIMAL { 64 } else if CONSTRAINED { 256 } else { 8192 }
+OBJECT_SLOTS | modules/common/mechanics/loam_limits.rs | if MINIMAL { 64 } else if CONSTRAINED { 256 } else { 8192 }
+BLOCK_SLOTS | modules/common/mechanics/loam_limits.rs | if MINIMAL { 8 } else if CONSTRAINED { 64 } else { 1024 }
+BODY_SLOTS | modules/common/mechanics/loam_limits.rs | if MINIMAL { 16 } else if CONSTRAINED { 64 } else { 8192 }
+VOLUME_EXTENT_SLOTS | modules/common/mechanics/loam_limits.rs | if MINIMAL { 8 } else { 32 }
+MAX_BODY | modules/common/mechanics/loam_body_wire.rs | 61440
+MAX_STREAM_TOTAL | modules/common/mechanics/loam_body_wire.rs | 1 << 30
+MAX_FLEET | modules/common/replicated/loam_placement_wire.rs | 16
+MAX_SHARDS | modules/common/mechanics/loam_ec.rs | 16
+WRITE_SESSIONS | modules/common/mechanics/loam_limits.rs | if MINIMAL { 2 } else if CONSTRAINED { 4 } else if SERVER { 64 } else { 16 }
+PROPOSER_PENDING | modules/common/mechanics/loam_limits.rs | if SERVER { 1024 } else { 256 }
+ROUTER_PENDING | modules/common/mechanics/loam_limits.rs | ROUTER_JOINS * ROUTER_MEMBERS
+ROUTER_JOINS | modules/common/mechanics/loam_limits.rs | if SERVER { 128 } else { 32 }
+ADMIN_PENDING | modules/common/mechanics/loam_limits.rs | if SERVER { 256 } else { 64 }
+ADMIN_PUTFILE | modules/common/mechanics/loam_limits.rs | if SERVER { 64 } else { 16 }
+ADMIN_STREAMED_PUTFILE | modules/common/mechanics/loam_limits.rs | if SERVER { 64 } else if CONSTRAINED { 4 } else { 16 }
+ROUTER_STREAMS | modules/common/replicated/body_fanout_router_body.rs | super::limits::ADMIN_STREAMED_PUTFILE
+OPS_PER_STEP | modules/common/mechanics/loam_limits.rs | if SERVER { 8 } else { 4 }
+STUB_OPS_PER_STEP | modules/common/mechanics/stub_body.rs | 4
+LOAD_GEN_OPS_PER_STEP | modules/app/loam_load_gen/mod.rs | 8
+MAX_INNER | modules/common/mechanics/loam_decision_wire.rs | 4096
+MAX_WAL_REC | modules/common/mechanics/wal_io.rs | 4096
+MAX_RECORD | modules/common/mechanics/loam_log_wire.rs | 4096
+MAX_EXTENT_SIZE | modules/common/mechanics/loam_volume_map_wire.rs | 61440
+PAGE_ENTRIES | modules/common/mechanics/loam_volume_map_wire.rs | 1024
+MAX_DEPTH | modules/common/mechanics/loam_volume_map_wire.rs | 2
+MAX_PAGE_LEN | modules/common/mechanics/loam_volume_map_wire.rs | ROOT_HDR + PAGE_ENTRIES * DIGEST_LEN
+MAX_VOLUME_ROOTS | modules/common/mechanics/loam_wire.rs | 6
+EXTENT_CAP | modules/common/replicated/loam_volume_body.rs | 32768
+EXTENT_SLOTS | modules/common/replicated/loam_volume_body.rs | super::limits::VOLUME_EXTENT_SLOTS
+STAGED_MAX | modules/common/replicated/loam_volume_body.rs | EXTENT_SLOTS - 2
+LEAF_SLOTS | modules/common/replicated/loam_volume_body.rs | 2
+WANT_SLOTS | modules/common/replicated/loam_volume_body.rs | 4
+QUEUE_DEPTH | modules/common/replicated/loam_volume_body.rs | 8
+IO_CAP | modules/common/replicated/loam_volume_body.rs | map::MAX_PAGE_LEN + 64
+MAX_LIST_PAGE | modules/common/mechanics/loam_wire.rs | 16
+MAX_OBJ_SCAN | modules/common/mechanics/loam_object_wire.rs | 16
+MAX_SCAN_DIGESTS | modules/common/mechanics/loam_body_wire.rs | 4
+CMP_RECORDS_PER_STEP | modules/common/mechanics/namespace_pic_body.rs | 32
+REPLAY_PER_STEP | modules/common/mechanics/namespace_pic_body.rs | 512
+WAL_REPLAY_PER_STEP | modules/common/replicated/raft_proposer_body.rs | 64
+WAL_REPLAY_PER_STEP | modules/common/mechanics/object_pic_body.rs | 64
+WAL_REPLAY_PER_STEP | modules/common/mechanics/block_pic_body.rs | 64
+RECORDS_PER_STEP | modules/common/mechanics/block_log_body.rs | 64
+SWEEP_ENTRIES_PER_STEP | modules/common/mechanics/body_store_body.rs | 256
+COPY_ROUNDS_PER_STEP | modules/common/mechanics/body_store_body.rs | 8
+RENAME_PATHS_MAX | modules/common/mechanics/fs_names.rs | 2 * super::limits::WAL_PATH_BUF + WAL_STAGE_SUFFIX_LEN
+SNAP_PATH_MAX | modules/common/mechanics/loam_snapshot.rs | super::limits::WAL_PATH_BUF + SNAP_SUFFIX_LEN
+SPILL_MAX | modules/common/mechanics/object_provider_body.rs | MAX_BODY
+MAX_DRAIN_PER_STEP | modules/app/loam_throughput_counter/mod.rs | 32
+NS_OPEN_MAX | modules/common/mechanics/namespace_pic_body.rs | 16
+MAX_ENTRIES | modules/common/mechanics/loam_manifest_wire.rs | u32::MAX
+MAX_QUOTA_ROOTS | modules/common/mechanics/object_pic_state.rs | 32
+SUB_INDEX_MAX | modules/common/mechanics/namespace_pic_body.rs | 0x4000
+SUB_PAGES_MAX | modules/common/mechanics/namespace_pic_body.rs | SUB_INDEX_MAX / SUB_PAGE_RECORDS
+SUB_PREFIX_MAX | modules/common/mechanics/namespace_pic_body.rs | 255
+NAMESPACE_SUB_QUOTA | modules/common/mechanics/loam_limits.rs | 256
+CURSOR_MAX | modules/common/mechanics/namespace_pic_body.rs | if super::limits::MAX_PATH < STORAGE_KEY_MAX { super::limits::MAX_PATH } else { STORAGE_KEY_MAX }
+GC_RESERVE_MAX | modules/common/mechanics/namespace_pic_body.rs | 4
+LEASE_SLOTS | modules/common/mechanics/loam_limits.rs | 16
+LEASE_TTL_MAX_MS | modules/common/mechanics/loam_limits.rs | 300_000
+REQUEST_MAX | modules/common/mechanics/loam_admin_wire.rs | PUT_FILE_HDR + KEY_REF_MAX + MAX_ROOT + MAX_PATH + MAX_OBJECT_ID + super::limits::CONTENT_TYPE_MAX + super::body_wire::MAX_BODY
+RESPONSE_MAX | modules/common/mechanics/loam_admin_wire.rs | 10 + super::body_wire::MAX_BODY
+LIST_PAGE_MAX | modules/common/mechanics/loam_admin_wire.rs | 16
+REQUEST_RECORD_MAX | modules/common/mechanics/loam_wire.rs | BIND_HDR + super::limits::MAX_ROOT + super::limits::MAX_PATH + super::limits::MAX_OBJECT_ID + CONTENT_TYPE_MAX + KEY_REF_MAX
+LIST_RESP_MAX | modules/common/mechanics/loam_wire.rs | 3 + MAX_LIST_PAGE * (2 + super::limits::MAX_PATH + 1 + super::limits::MAX_OBJECT_ID + 8 + 1 + 8 + 8 + 1 + CONTENT_TYPE_MAX + 1 + KEY_REF_MAX + 8 + 1)
+PUT_RECORD_MAX | modules/common/mechanics/loam_object_wire.rs | PUT_HEADER + 2 * MAX_STRING + super::limits::MAX_ROOT + super::limits::MAX_PATH
+RECORD_MAX | modules/common/mechanics/loam_body_wire.rs | 1 + DIGEST_LEN + 4 + MAX_BODY
+FRAME_MAX | modules/common/mechanics/body_frame.rs | HDR + RECORD_MAX
+RECORD_MAX | modules/common/mechanics/body_frame.rs | super::body_wire::RECORD_MAX
+ACK_FENCE_MAX | modules/common/mechanics/loam_wire.rs | 62
+ACK_FENCE_MAX | modules/common/mechanics/loam_admin_wire.rs | 62
+WRITE_ACK_MAX | modules/common/mechanics/loam_wire.rs | 2 + ACK_FENCE_MAX
+CONTENT_TYPE_MAX | modules/common/mechanics/loam_limits.rs | 128
+RECORD_MAX | modules/common/mechanics/loam_manifest_wire.rs | REC_HEADER + super::limits::MAX_PATH + super::limits::CONTENT_TYPE_MAX + super::limits::KEY_REF_MAX
+HEADER_MAX | modules/common/mechanics/loam_manifest_wire.rs | HEADER + super::limits::MAX_ROOT
+NS_QUEUE | modules/common/mechanics/admin_router_body.rs | super::limits::ADMIN_PUTFILE * super::ns_wire::REQUEST_RECORD_MAX
+OBJ_QUEUE | modules/common/mechanics/admin_router_body.rs | super::limits::ADMIN_PUTFILE * super::obj_wire::PUT_RECORD_MAX
+BODY_QUEUE | modules/common/mechanics/admin_router_body.rs | 2 * super::body_frame::FRAME_MAX
+ADMIN_WRITE_RETRIES | modules/common/mechanics/loam_limits.rs | 8
+ADMIN_SESSIONS | modules/common/mechanics/loam_limits.rs | if MINIMAL { 1 } else if CONSTRAINED { 4 } else if SERVER { 64 } else { 16 }
+NET_SESSIONS | modules/common/mechanics/admin_gate_body.rs | super::limits::ADMIN_SESSIONS
+ADMIN_LINK_SESSIONS | modules/common/mechanics/loam_limits.rs | if MINIMAL { 4 } else { 32 }
+LINK_SESSIONS | modules/common/mechanics/admin_gate_body.rs | super::limits::ADMIN_LINK_SESSIONS
+ADMIN_SCOPE_DEPTH | modules/common/mechanics/loam_limits.rs | 32
+RECORD_MAX | modules/common/mechanics/admin_gate_body.rs | 4 + aw::REQUEST_MAX
+ANSWER_MAX | modules/common/mechanics/admin_gate_body.rs | 4 + aw::RESPONSE_MAX
+RX_MAX | modules/common/mechanics/admin_gate_body.rs | aw::REQUEST_MAX + net_proto::data_capacity(crate::NET_IN_ACCEPTS_RECORD)
+CAP_FRAME_MAX | modules/common/mechanics/admin_gate_body.rs | cap::FRAME_HDR + cap::PRESENT_MAX
+ID_MAX | modules/common/mechanics/admin_gate_body.rs | peer_identity::MAX_FINGERPRINT
+NET_FRAME_MAX | modules/common/mechanics/admin_gate_body.rs | crate::NET_IN_ACCEPTS_RECORD
+NET_FRAME_MAX | modules/common/mechanics/admin_client.rs | crate::NET_IN_ACCEPTS_RECORD
+NET_DATA_MAX | modules/common/mechanics/admin_client.rs | net_proto::data_capacity(crate::NET_IN_ACCEPTS_RECORD)
+SEND_MAX | modules/common/mechanics/admin_gate_body.rs | net_proto::data_capacity(crate::NET_OUT_MAX_RECORD)
+SEND_MAX | modules/common/mechanics/admin_client.rs | net_proto::data_capacity(crate::NET_OUT_MAX_RECORD)
+CMD_FRAME_MAX | modules/common/mechanics/admin_gate_body.rs | net_proto::FRAME_HDR + if net_proto::BIND_LEN > net_proto::CLOSE_LEN { net_proto::BIND_LEN } else { net_proto::CLOSE_LEN }
+MAX_CHAINS | modules/common/mechanics/admin_client.rs | cap::MAX_SESSION_GRANTS
+CAP_FILE_MAX | modules/common/mechanics/admin_client.rs | MAX_CHAINS * (cap::MAX_TEXT_LEN + 1)
+AUTHORITY_MAX | modules/common/mechanics/admin_client.rs | 128
+RX_MAX | modules/common/mechanics/admin_client.rs | 4 + aw::RESPONSE_MAX + NET_DATA_MAX
+CAP_ANSWER_FRAME_MAX | modules/common/mechanics/admin_client.rs | cap::FRAME_HDR + cap::ANSWER_GRANTED
+CAP_PATH_MAX | modules/common/replicated/loam_volume_body.rs | 255
+ROUTER_MEMBERS | modules/common/mechanics/loam_limits.rs | if MINIMAL { 2 } else if CONSTRAINED { 4 } else { 8 }
+MEMBER_DEADLINE_MS | modules/common/mechanics/loam_limits.rs | 10_000
+OBJECT_GRANTS | modules/common/mechanics/loam_limits.rs | if MINIMAL { 4 } else { 16 }
+OBJECT_PENDING | modules/common/mechanics/loam_limits.rs | if MINIMAL { 8 } else if CONSTRAINED { 16 } else if SERVER { 256 } else { 64 }
+OBJECT_READS | modules/common/mechanics/loam_limits.rs | if MINIMAL { 1 } else if CONSTRAINED { 2 } else if SERVER { 64 } else { 16 }
+OBJECT_STREAMS | modules/common/mechanics/loam_limits.rs | if MINIMAL { 1 } else if CONSTRAINED { 2 } else if SERVER { 64 } else { 16 }
+OBJECT_LISTS | modules/common/mechanics/loam_limits.rs | if MINIMAL { 1 } else if CONSTRAINED { 2 } else { 8 }
+OBJECT_HOLD_MS | modules/common/mechanics/loam_limits.rs | 60_000
+KEY_MAX | modules/common/mechanics/object_provider_body.rs | super::abi::contracts::storage::handle::STORAGE_KEY_MAX
+SCOPE_MAX | modules/common/mechanics/object_provider_body.rs | obj::grant::SCOPE_MAX
+CTYPE_MAX | modules/common/mechanics/object_provider_body.rs | super::limits::CONTENT_TYPE_MAX
+SPOOL_DIR_MAX | modules/common/mechanics/object_provider_body.rs | 192
+VOLUME_MAX | modules/app/object_provider/mod.rs | 32
+SPOOL_NAME_MAX | modules/common/mechanics/object_provider_body.rs | SPOOL_DIR_MAX + 24
+OUT_MAX | modules/common/mechanics/object_provider_body.rs | 4 + aw::REQUEST_MAX
+RX_MAX | modules/common/mechanics/object_provider_body.rs | 4 + aw::RESPONSE_MAX
+ARGV_MAX | modules/common/mechanics/loam_cli_body.rs | 8192
+MAX_ARGS | modules/common/mechanics/loam_cli_body.rs | 24
+OUT_MAX | modules/common/mechanics/loam_cli_body.rs | 65536
+PATH_MAX | modules/common/mechanics/loam_cli_body.rs | 1024
+DIGEST_LEN | modules/common/mechanics/loam_body_wire.rs | 32
+DIGEST_LEN | modules/common/mechanics/loam_object_wire.rs | 32
+DIGEST_LEN | modules/common/mechanics/loam_ec_wire.rs | 32
+DIGEST_LEN | modules/common/mechanics/loam_volume_map_wire.rs | 32
+DIGEST_LEN | modules/common/mechanics/loam_admin_wire.rs | 32
+DIGEST_LEN | modules/common/mechanics/loam_manifest_wire.rs | 32
+DIGEST_LEN | modules/common/mechanics/object_pic_state.rs | 32
+DIGEST_LEN | modules/common/replicated/loam_placement.rs | 32
+LEASE_HOLDER_LEN | modules/common/mechanics/loam_wire.rs | 16
+LEASE_HOLDER_LEN | modules/common/mechanics/loam_admin_wire.rs | 16
+LEASE_HOLDER_LEN | modules/common/mechanics/namespace_pic_state.rs | 16
+SPOOL_DIR_MAX | modules/app/object_provider/mod.rs | body::SPOOL_DIR_MAX
+PENDING | modules/common/mechanics/admin_gate_body.rs | super::limits::ADMIN_PENDING
+GC_QUEUE | modules/common/mechanics/admin_router_body.rs | if super::obj_wire::MAX_OBJ_SCAN > super::body_wire::MAX_SCAN_DIGESTS { super::obj_wire::MAX_OBJ_SCAN } else { super::body_wire::MAX_SCAN_DIGESTS }
+ARENA_CAPACITY | modules/common/mechanics/block_pic_body.rs | super::limits::BLOCK_SLOTS
+MAX_STRING | modules/common/mechanics/loam_admin_wire.rs | super::limits::MAX_KEY_STRING
+MAX_BODY | modules/common/mechanics/loam_cli_body.rs | super::body_wire::MAX_BODY
+MAX_STRING | modules/common/mechanics/loam_wire.rs | super::limits::MAX_KEY_STRING
+ARENA_CAPACITY | modules/common/mechanics/namespace_pic_body.rs | super::limits::NAMESPACE_SLOTS
+SUB_PAGE_RECORDS | modules/common/mechanics/namespace_pic_body.rs | 16
+ARENA_CAPACITY | modules/common/mechanics/object_pic_body.rs | super::limits::OBJECT_SLOTS
+GRANTS | modules/common/mechanics/object_provider_body.rs | super::limits::OBJECT_GRANTS
+KEY_REF_MAX | modules/common/mechanics/object_provider_body.rs | obj::KEY_REF_MAX
+LISTS | modules/common/mechanics/object_provider_body.rs | super::limits::OBJECT_LISTS
+MAX_BODY | modules/common/mechanics/object_provider_body.rs | super::body_wire::MAX_BODY
+PENDING | modules/common/mechanics/object_provider_body.rs | super::limits::OBJECT_PENDING
+READS | modules/common/mechanics/object_provider_body.rs | super::limits::OBJECT_READS
+STREAMS | modules/common/mechanics/object_provider_body.rs | super::limits::OBJECT_STREAMS
+```
 
 ## Known gaps
 

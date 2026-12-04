@@ -14,11 +14,6 @@
 //              that's the proposer's job; apply path is deterministic)
 //   ObjRemove  [op:u8=6][id_len:u16][id]
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 use core::convert::TryInto;
 
 pub const OP_OBJ_PUT: u8 = 4;
@@ -305,10 +300,6 @@ pub fn decode_get_req(src: &[u8]) -> Result<&[u8], WireError> {
     Ok(&src[3..3 + id_len])
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "bounded no_std step functions pass explicit scalar params"
-)]
 pub fn encode_get_found(
     dst: &mut [u8],
     size_bytes: u64,

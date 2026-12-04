@@ -5,10 +5,6 @@
 // `fluxor_rt::define_params!` schema that lets the fluxor build tool pack a
 // YAML `params: { seed_members: [0,1,2] }` field into the TLV blob
 // the kernel hands to `module_new`.
-#![allow(
-    dead_code,
-    reason = "mounts the shared bodies and cores from modules/common whole; each shim drives a subset"
-)]
 use core::ffi::c_void;
 
 use abi::SyscallTable;
@@ -17,30 +13,26 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/mechanics/loam_limits.rs"]
-mod limits;
+pub mod limits;
 
 #[path = "../../common/replicated/loam_placement_wire.rs"]
-mod placement_wire;
+pub mod placement_wire;
 
-#[allow(
-    dead_code,
-    reason = "shared PIC body; each module shim drives a subset"
-)]
 #[path = "../../common/replicated/placement_router_body.rs"]
-mod body;
+pub mod body;
 
 /// TLV parameter schema. `tag = 1` carries the launch-time fleet
-/// member list as a raw byte array (one byte per member id). The
-/// handler stages the bytes via `decode_seed_params`, which calls
-/// the body's atomic-update path so the epoch ticks to 1 before
-/// the first `module_step`.
+/// member list as a raw byte array (one byte per member id, at most
+/// `MAX_FLEET`; the build refuses a longer list). The handler hands
+/// the bytes to the body's atomic-update path so the epoch ticks to 1
+/// before the first `module_step`.
 mod params_def {
     use super::body::ModuleState;
     use super::placement_wire::MAX_FLEET;
 
     fluxor_rt::define_params! {
         ModuleState;
-        1, seed_members, str, 0
+        1, seed_members, str, 0, max MAX_FLEET
             => |s, d, len| {
                 if len == 0 || len > MAX_FLEET { return; }
                 // Re-use the body's atomic-update path so the epoch
@@ -52,10 +44,6 @@ mod params_def {
 }
 
 fluxor_rt::module_facts! { state: body::ModuleState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// The module ABI's constructor: `state_ptr` points to `state_size`
@@ -79,7 +67,11 @@ pub unsafe extern "C" fn module_new(
         if rc != 0 {
             return rc;
         }
-        body::decode_seed_params(state_ptr, params, params_len);
+        params_def::parse_tlv(
+            &mut *(state_ptr as *mut body::ModuleState),
+            params,
+            params_len,
+        );
         0
     }
 }

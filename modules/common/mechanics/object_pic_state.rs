@@ -3,11 +3,6 @@
 // the WAL / Raft log. Same FNV-1a hashing approach as
 // namespace_pic_state.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObjectSlot {
     pub object_id_hash: u64,
@@ -272,7 +267,7 @@ impl<const N: usize> PicObjectState<N> {
     /// hash-only variant, by design.
     #[allow(
         clippy::manual_find,
-        reason = "an explicit scan keeps the PIC build panic-free: iterator adapters pull core::panicking paths the bare-metal SDK does not carry"
+        reason = "lookup_hashed compares the id bytes under the hash narrowing; written as a loop because Iterator::find pulls panic paths the PIC link does not carry"
     )]
     pub fn lookup_hashed(&self, object_id_hash: u64, object_id: &[u8]) -> Option<&ObjectSlot> {
         for s in &self.slots {
@@ -291,7 +286,7 @@ impl<const N: usize> PicObjectState<N> {
     /// conflict and errors.
     #[allow(
         clippy::too_many_arguments,
-        reason = "bounded no_std step functions pass explicit scalar params"
+        reason = "an object row is inserted from the applied record's fields (id, namespace, size, revision, class, replica count, erasure) as the WAL entry carries them"
     )]
     pub fn put_new(
         &mut self,
@@ -362,7 +357,7 @@ impl<const N: usize> PicObjectState<N> {
     /// here — the proposer's quota and check pipeline did.
     #[allow(
         clippy::too_many_arguments,
-        reason = "bounded no_std step functions pass explicit scalar params"
+        reason = "an overwrite takes the same applied-record fields as put_new, so a replayed entry reaches either through one shape"
     )]
     pub fn update(
         &mut self,

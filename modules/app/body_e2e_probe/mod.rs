@@ -1,8 +1,4 @@
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts the shared bodies and cores from modules/common whole; each shim drives a subset"
-)]
 // Runtime e2e probe: PUT → GET → verify against the body plane.
 // Step 1 sends the PUT; later steps read the answer, send the GET,
 // and verify the returned bytes byte-for-byte. Requests and answers
@@ -16,10 +12,10 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/mechanics/loam_body_wire.rs"]
-mod body_wire;
+pub mod body_wire;
 
 #[path = "../../common/mechanics/body_frame.rs"]
-mod body_frame;
+pub mod body_frame;
 
 const BODY: &[u8] = b"loam disk-backed body e2e";
 const PUT_CID: u32 = 1;
@@ -43,9 +39,6 @@ unsafe fn fail(sys: &SyscallTable, s: &mut ModuleState, why: &[u8]) {
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
-
-#[no_mangle]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// The module ABI's constructor: `state_ptr` points to `state_size`

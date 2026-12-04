@@ -27,11 +27,18 @@
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/service_lib.sh"
 
-NBD="python3 $ROOT/tools/e2e/nbd_client.py"
 echo "nbd: a loam volume as an NBD device"
 
+# One CA, a server identity (the device's, to its node and to NBD clients)
+# and a client identity (the NBD client's). The export is behind mutual
+# TLS, so the client speaks TLS under the client identity.
+make_pki "$W/pki"
+NBD="python3 $ROOT/tools/e2e/nbd_client.py --tls $W/pki/ca.pem $W/pki/client.pem $W/pki/client.key"
+
 # A pi5 node serving no `fs`: the volume over an NBD export on the
-# node's own net stack, with or without a capability file.
+# node's own net stack, with or without a capability file. The export is
+# reached through a tls server requiring a client certificate, as every
+# nbd_serve is; its identity is embedded at build.
 volume_graph() { # <capability line or empty>
   cat <<EOF
 target: pi5
@@ -46,8 +53,17 @@ modules:
     root: tenant
     path: /vols/v0
 $1
+  - name: nbd_tls
+    type: tls
+    mode: 1
+    verify_peer: 1
+    trust: "\${file:$W/pki/ca.pem}"
+    cert_file: "\${file:$W/pki/server.der}"
+    key_file: "\${file:$W/pki/server.key.der}"
   - name: nbd_serve
     port: 10809
+  - name: key_vault
+    seal: none
 wiring:
   - from: rp1_gem.frames_rx
     to: ip.frames_rx
@@ -56,9 +72,13 @@ wiring:
   - from: loam_volume.blocks
     to: nbd_serve.blocks
   - from: ip.net_out
+    to: nbd_tls.cipher_in
+  - from: nbd_tls.cipher_out
+    to: ip.net_in
+  - from: nbd_tls.clear_out
     to: nbd_serve.net_in
   - from: nbd_serve.net_out
-    to: ip.net_in
+    to: nbd_tls.clear_in
 EOF
 }
 volume_graph "" >"$W/no_fs_chains.yaml"
@@ -77,7 +97,6 @@ grep -q '`loam_volume` requires `fs`' "$W/no_fs_file.log" || {
 }
 pass "a volume naming a capability file is refused without an fs provider"
 
-make_pki "$W/pki"
 MESH=$(mesh_root "$W")
 BODY_PLANE=$(body_plane_object)
 {
@@ -123,7 +142,8 @@ pass "the volume is created"
 device() { # <name> <port> <capability> — run a device; its pid in GRAPH_PID
   graph_start "$W/$1.log" loam-nbd --ca "$W/pki/ca.pem" --param port="$2" \
     --param admin="localhost:$ADMIN" --param capability="$3" --param root=tenant \
-    --param path=/vols/v0 --param cert="$W/pki/client.der" --param key="$W/pki/client.key.der" \
+    --param path=/vols/v0 --param ca="$W/pki/ca.pem" \
+    --param cert="$W/pki/server.der" --param key="$W/pki/server.key.der" \
     --param block_size=4096 --param lease_ttl_ms=$LEASE_MS
 }
 

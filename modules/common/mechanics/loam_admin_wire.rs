@@ -26,11 +26,6 @@
 // then op-specific fields, with every reply carrying back the
 // caller's `cid`.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 use core::convert::TryInto;
 
 pub const OP_BIND: u8 = 0x40;
@@ -261,8 +256,7 @@ const _: () = assert!(
 /// key ceiling.
 #[allow(
     unused_imports,
-    reason = "re-exported so a consumer can ask this wire what it accepts; \
-              the wire itself now delegates the check to loam_limits"
+    reason = "the admin wire re-exports the key ceilings so its consumers can ask it what it accepts, while its own checks go through loam_limits"
 )]
 pub use super::limits::{MAX_OBJECT_ID, MAX_PATH, MAX_ROOT};
 
@@ -353,7 +347,7 @@ const BIND_HDR: usize = 1 + 4 + 2 + 2 + 2 + 1 + 8 + 8 + 1 + 1;
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "bounded no_std step functions pass explicit scalar params"
+    reason = "AdminBind's encoder takes one argument per field of the record it writes; a struct would be a second statement of the wire layout"
 )]
 pub fn encode_admin_bind(
     dst: &mut [u8],
@@ -770,7 +764,7 @@ const PUT_FILE_HDR: usize = 1 + 4 + 2 + 2 + 1 + 1 + 1 + 1 + 4 + POLICY_HDR;
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "bounded no_std step functions pass explicit scalar params"
+    reason = "AdminPutFile's encoder: the key, kind, write condition, policy, content type and body are the record's fields, written in order"
 )]
 pub fn encode_admin_put_file(
     dst: &mut [u8],
@@ -1531,7 +1525,7 @@ pub struct DecodedPutFileOpen<'a> {
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "bounded no_std step functions pass explicit scalar params"
+    reason = "the streamed put's OPEN record carries the PutFile fields plus the declared digest and total length; the encoder takes each as the wire writes it"
 )]
 pub fn encode_put_file_open(
     dst: &mut [u8],
@@ -1784,10 +1778,6 @@ pub fn decode_put_file_commit(src: &[u8]) -> Result<(u32, u8), WireError> {
     Ok((u32::from_le_bytes(src[1..5].try_into().unwrap()), src[5]))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "bounded no_std step functions pass explicit scalar params"
-)]
 pub fn encode_read_file_range(
     dst: &mut [u8],
     correlation_id: u32,

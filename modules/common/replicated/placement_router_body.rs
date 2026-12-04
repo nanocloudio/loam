@@ -60,6 +60,9 @@ pub struct ModuleState {
     pub scratch: [u8; EMIT_BUF],
 }
 
+/// # Safety
+/// `state_ptr` is null or points to `state_size` writable bytes that outlive the module, and
+/// `syscalls` is null or points to the runtime's syscall table, live for the module's whole life.
 pub unsafe fn module_new_impl(
     in_chan: i32,
     out_chan: i32,
@@ -73,6 +76,10 @@ pub unsafe fn module_new_impl(
 /// Seed-with-initial-members entry. The router immediately bumps
 /// the epoch to 1 (since the empty→seeded transition IS a fleet
 /// change) and the first step broadcasts the snapshot.
+///
+/// # Safety
+/// `state_ptr` is null or points to `state_size` writable bytes that outlive the module, and
+/// `syscalls` is null or points to the runtime's syscall table, live for the module's whole life.
 pub unsafe fn module_new_with_seed_impl(
     in_chan: i32,
     out_chan: i32,
@@ -117,51 +124,10 @@ unsafe fn init_state(
     0
 }
 
-/// Parse the launch-time params blob for an initial member list.
-/// Supports both the TLV format (`tag=1` carries the byte slice)
-/// and a raw-bytes fallback (entire blob is the member list).
-///
-/// SAFETY: `state_ptr` must reference an initialized
-/// `ModuleState`; `params` must be a valid byte slice for the
-/// duration of the call.
-pub unsafe fn decode_seed_params(state_ptr: *mut u8, params: *const u8, params_len: usize) {
-    if state_ptr.is_null() || params.is_null() || params_len == 0 {
-        return;
-    }
-    let s = &mut *(state_ptr as *mut ModuleState);
-    let is_tlv = params_len >= 4 && *params == 0xFE && *params.add(1) == 0x01;
-    if is_tlv {
-        let mut off = 4usize;
-        while off + 2 <= params_len {
-            let tag = *params.add(off);
-            let elen = *params.add(off + 1) as usize;
-            off += 2;
-            if tag == 0xFF {
-                break;
-            }
-            if tag == 1 && off + elen <= params_len {
-                let copy = elen.min(super::placement_wire::MAX_FLEET);
-                let src = params.add(off);
-                let slice = core::slice::from_raw_parts(src, copy);
-                apply_fleet_update(s, slice, &[], &[]);
-                return;
-            }
-            off += elen;
-        }
-        return;
-    }
-    let copy = params_len.min(super::placement_wire::MAX_FLEET);
-    let slice = core::slice::from_raw_parts(params, copy);
-    apply_fleet_update(s, slice, &[], &[]);
-}
-
 /// Public wrapper around `apply_fleet_update` for the PIC shim's
 /// TLV closure — the macro expansion runs in `mod.rs`, so the
 /// atomic-update fn must be reachable via `super::body::*`.
-///
-/// SAFETY: same as `apply_fleet_update`; caller must hold a valid
-/// `&mut ModuleState`.
-pub unsafe fn apply_fleet_update_pub(s: &mut ModuleState, members: &[u8]) {
+pub fn apply_fleet_update_pub(s: &mut ModuleState, members: &[u8]) {
     apply_fleet_update(s, members, &[], &[]);
 }
 
@@ -173,7 +139,7 @@ pub unsafe fn apply_fleet_update_pub(s: &mut ModuleState, members: &[u8]) {
 /// dedup with its member. Empty means one domain — an operator who
 /// has not described their topology gets the safe reading, which is
 /// that members may fail together.
-unsafe fn apply_fleet_update(s: &mut ModuleState, members: &[u8], domains: &[u8], states: &[u8]) {
+fn apply_fleet_update(s: &mut ModuleState, members: &[u8], domains: &[u8], states: &[u8]) {
     let mut next = [0u8; super::placement_wire::MAX_FLEET];
     let mut next_dom = [0u8; super::placement_wire::MAX_FLEET];
     let mut next_state = [0u8; super::placement_wire::MAX_FLEET];
@@ -221,6 +187,9 @@ unsafe fn apply_fleet_update(s: &mut ModuleState, members: &[u8], domains: &[u8]
     s.updates_applied = s.updates_applied.wrapping_add(1);
 }
 
+/// # Safety
+/// `state_ptr` is null or points to the `ModuleState` a `module_new_*` call initialised, whose
+/// syscall table is still live.
 pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     if state_ptr.is_null() {
         return StepReturn::error(-1);

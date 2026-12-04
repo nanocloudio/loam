@@ -35,13 +35,8 @@
 //
 //   NakResp         [op:u8=0xFF][errno:u8]      // any op
 //
-// Errno values mirror the fluxor `errno` module enough that
+// Answer values mirror the fluxor `answer` module enough that
 // consumers can map common cases (NOT_FOUND, TOO_LARGE, IO_FAILED).
-
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
 
 use core::convert::TryInto;
 

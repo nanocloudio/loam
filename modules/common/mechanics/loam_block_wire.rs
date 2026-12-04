@@ -10,11 +10,6 @@
 //   0 = Local, 1 = ThinProvisioned, 2 = Replicated,
 //   3 = ChainReplicated, 4 = Snapshot
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 // The Fluxor module Makefile defaults to Rust 2015 (no --edition
 // flag). In 2015, `TryInto` is not in the prelude. The 2021 prelude
 // includes it; this import is harmless in 2021 and required in 2015.

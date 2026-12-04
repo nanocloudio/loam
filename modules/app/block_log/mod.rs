@@ -1,8 +1,4 @@
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts the shared bodies and cores from modules/common whole; each shim drives a subset"
-)]
 
 // Loam's block_log PIC. Channel-fronted append-only log. Step
 // body in `modules/common/mechanics/block_log_body.rs`. `log_path` is
@@ -16,20 +12,16 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/mechanics/loam_limits.rs"]
-mod limits;
+pub mod limits;
 
 #[path = "../../common/mechanics/loam_log_wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/mechanics/fs_names.rs"]
-mod fs_names;
+pub mod fs_names;
 
-#[allow(
-    dead_code,
-    reason = "shared PIC body; each module shim drives a subset"
-)]
 #[path = "../../common/mechanics/block_log_body.rs"]
-mod body;
+pub mod body;
 
 mod params_def {
     use super::body::{ModuleState, LOG_PATH_BUF};
@@ -50,10 +42,6 @@ mod params_def {
 }
 
 fluxor_rt::module_facts! { state: body::ModuleState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// The module ABI's constructor: `state_ptr` points to `state_size`

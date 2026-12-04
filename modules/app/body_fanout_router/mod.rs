@@ -1,8 +1,4 @@
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts the shared bodies and cores from modules/common whole; each shim drives a subset"
-)]
 
 // Loam's body_fanout_router PIC module. Step body in
 // `modules/common/replicated/body_fanout_router_body.rs`.
@@ -22,29 +18,25 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/mechanics/loam_limits.rs"]
-mod limits;
+pub mod limits;
 
 #[path = "../../common/mechanics/body_frame.rs"]
-mod body_frame;
+pub mod body_frame;
 
 #[path = "../../common/replicated/member_io.rs"]
-mod member_io;
+pub mod member_io;
 
 #[path = "../../common/replicated/loam_placement_wire.rs"]
-mod placement_wire;
+pub mod placement_wire;
 
 #[path = "../../common/replicated/loam_placement.rs"]
-mod placement;
+pub mod placement;
 
 #[path = "../../common/mechanics/loam_body_wire.rs"]
-mod body_wire;
+pub mod body_wire;
 
-#[allow(
-    dead_code,
-    reason = "shared PIC body; each module shim drives a subset"
-)]
 #[path = "../../common/replicated/body_fanout_router_body.rs"]
-mod body;
+pub mod body;
 
 /// Member port pairs the manifest declares.
 const MEMBER_PORTS: usize = 8;
@@ -78,10 +70,6 @@ unsafe fn refuse(sys: &SyscallTable, why: &[u8]) -> i32 {
 }
 
 fluxor_rt::module_facts! { state: body::ModuleState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// The module ABI's constructor: `state_ptr` points to `state_size`

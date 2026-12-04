@@ -448,6 +448,9 @@ pub const GC_PHASE_BODY: u8 = 0;
 pub const GC_PHASE_OBJECT: u8 = 1;
 
 /// Host/test helper + server config: enable the orphan GC.
+///
+/// # Safety
+/// `state_ptr` points to the `ModuleState` a `module_new_*` call initialised.
 pub unsafe fn set_gc_interval(state_ptr: *mut u8, interval: u32) {
     let s = &mut *(state_ptr as *mut ModuleState);
     s.gc_interval = interval;
@@ -457,6 +460,10 @@ pub unsafe fn set_gc_interval(state_ptr: *mut u8, interval: u32) {
 /// namespace pair, leaving the body and object pairs unbound. Enough
 /// for `AdminBind`; any op that needs bytes NAKs without a body
 /// channel.
+///
+/// # Safety
+/// `state_ptr` is null or points to `state_size` writable bytes that outlive the module, and
+/// `syscalls` is null or points to the runtime's syscall table, live for the module's whole life.
 pub unsafe fn module_new_impl(
     admin_in_chan: i32,
     admin_out_chan: i32,
@@ -486,8 +493,11 @@ pub unsafe fn module_new_impl(
 /// composed `AdminPutFile` needs the object channels too.
 #[allow(
     clippy::too_many_arguments,
-    reason = "bounded no_std step functions pass explicit scalar params"
+    reason = "the namespace + body constructor takes the admin, namespace and body channel pairs and the ABI's state and table, as the module shim holds them"
 )]
+/// # Safety
+/// `state_ptr` is null or points to `state_size` writable bytes that outlive the module, and
+/// `syscalls` is null or points to the runtime's syscall table, live for the module's whole life.
 pub unsafe fn module_new_full_impl(
     admin_in_chan: i32,
     admin_out_chan: i32,
@@ -519,8 +529,11 @@ pub unsafe fn module_new_full_impl(
 /// `AdminPutFile` op, which touches all three in sequence.
 #[allow(
     clippy::too_many_arguments,
-    reason = "bounded no_std step functions pass explicit scalar params"
+    reason = "the full constructor adds the object_index pair to the namespace + body one: four channel pairs and the ABI's state and table"
 )]
+/// # Safety
+/// `state_ptr` is null or points to `state_size` writable bytes that outlive the module, and
+/// `syscalls` is null or points to the runtime's syscall table, live for the module's whole life.
 pub unsafe fn module_new_with_objects_impl(
     admin_in_chan: i32,
     admin_out_chan: i32,
@@ -551,7 +564,7 @@ pub unsafe fn module_new_with_objects_impl(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "bounded no_std step functions pass explicit scalar params"
+    reason = "the one initialiser both admin_router constructors call, with every channel pair they may wire (unwired is -1)"
 )]
 unsafe fn init_state(
     admin_in_chan: i32,
@@ -817,6 +830,9 @@ unsafe fn flush_reply(s: &mut ModuleState, syscalls: &super::SyscallTable) -> bo
     true
 }
 
+/// # Safety
+/// `state_ptr` is null or points to the `ModuleState` a `module_new_*` call initialised, whose
+/// syscall table is still live.
 pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     if state_ptr.is_null() {
         return StepReturn::error(-1);

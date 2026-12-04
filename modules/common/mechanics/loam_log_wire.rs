@@ -21,11 +21,6 @@
 //   ReplayEnd          [op:u8=0x53][cid:u32][total_records:u32]
 //                      // sentinel marking the end of a ReplayReq stream
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 use core::convert::TryInto;
 
 pub const OP_APPEND_REQ: u8 = 0x50;

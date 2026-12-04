@@ -18,11 +18,6 @@
 // All compute is bounded: O(fleet_size * log(fleet_size)) per
 // pick_targets call. With MAX_FLEET=16 that's ~64 comparisons.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 use super::placement_wire::MAX_FLEET;
 
 pub const DIGEST_LEN: usize = 32;
@@ -246,7 +241,7 @@ fn weight(key: &[u8; DIGEST_LEN], member: u8) -> u64 {
 /// result count is `min(n, fleet.count)`.
 #[allow(
     clippy::needless_range_loop,
-    reason = "indexed loops keep the PIC build panic-free: iterator adapters and slice ranges pull core::panicking paths the bare-metal SDK does not carry"
+    reason = "rendezvous ranking indexes the fleet's member and score arrays in step; iterator adapters over them pull core::panicking paths the PIC link does not carry"
 )]
 pub fn pick_targets(key: &[u8; DIGEST_LEN], n: u8, fleet: &Fleet, out: &mut [u8]) -> usize {
     let take = (n as usize).min(fleet.count as usize).min(out.len());

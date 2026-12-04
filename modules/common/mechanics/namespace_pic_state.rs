@@ -25,11 +25,6 @@
 //
 // Same code compiles under no_std (PIC) and under std (host tests).
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NamespaceKindCode {
     File,
@@ -441,7 +436,7 @@ impl<const N: usize> PicNamespaceState<N> {
     /// signature exists to prevent.
     #[allow(
         clippy::manual_find,
-        reason = "an explicit scan keeps the PIC build panic-free: iterator adapters pull core::panicking paths the bare-metal SDK does not carry"
+        reason = "the namespace lookup decides by the root and path bytes under both hashes; a loop because Iterator::find pulls panic paths the PIC link does not carry"
     )]
     pub fn lookup_hashed(
         &self,
@@ -1554,7 +1549,7 @@ impl<const N: usize> LeaseTable<N> {
     /// of the same capacity never produces.
     #[allow(
         clippy::too_many_arguments,
-        reason = "bounded no_std step functions pass explicit scalar params"
+        reason = "a lease row is restored from the rotated log's record exactly as it was written: key, holder, fence, expiry, stamp, liveness and both floors"
     )]
     pub fn restore(
         &mut self,

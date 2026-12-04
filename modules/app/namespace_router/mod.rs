@@ -5,10 +5,6 @@
 // `fluxor_rt::define_params!` schema that lets the fluxor build tool pack a
 // YAML `params: { wal_path: "..." }` field into the TLV blob the
 // kernel hands to `module_new`.
-#![allow(
-    dead_code,
-    reason = "mounts the shared bodies and cores from modules/common whole; each shim drives a subset"
-)]
 use core::ffi::c_void;
 
 use abi::SyscallTable;
@@ -20,37 +16,37 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/mechanics/loam_change_wire.rs"]
-mod change_wire;
+pub mod change_wire;
 
 #[path = "../../common/mechanics/loam_hash.rs"]
-mod hash;
+pub mod hash;
 
 #[path = "../../common/mechanics/loam_limits.rs"]
-mod limits;
+pub mod limits;
 
 #[path = "../../common/mechanics/reply_out.rs"]
-mod reply_out;
+pub mod reply_out;
 
 #[path = "../../common/mechanics/fs_names.rs"]
-mod fs_names;
+pub mod fs_names;
 
 #[path = "../../common/mechanics/loam_wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/mechanics/namespace_pic_state.rs"]
-mod state;
+pub mod state;
 
 #[path = "../../common/mechanics/wal_io.rs"]
-mod wal;
+pub mod wal;
 
 #[path = "../../common/mechanics/loam_snapshot.rs"]
-mod snapshot;
+pub mod snapshot;
 
 #[path = "../../common/mechanics/loam_decision_wire.rs"]
-mod decision;
+pub mod decision;
 
 #[path = "../../common/mechanics/namespace_pic_body.rs"]
-mod body;
+pub mod body;
 
 /// TLV parameter schema. `tag = 1` carries `wal_path` as a UTF-8
 /// byte string; the handler copies bytes into the inline buffer on
@@ -88,10 +84,6 @@ mod params_def {
 // subscriptions to (`pack` holds the two equal).
 fluxor_rt::module_facts! { state: body::ModuleState, arena: body::SUB_ARENA_BASE }
 
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 /// # Safety
 /// The module ABI's constructor: `state_ptr` points to `state_size`
 /// zeroed bytes this module owns, `params` to `params_len` bytes, and
@@ -110,17 +102,18 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         let sys = syscalls as *const SyscallTable;
-        // Init the channel/arena state. `wal_fd = -1` and
+        // Init the channel/arena state. `wal_file = -1` and
         // `wal_path_len = 0` until/unless the TLV handler runs.
         let rc = body::module_new_impl(in_chan, out_chan, state_ptr, state_size, sys);
         if rc != 0 {
             return rc;
         }
 
-        let rc = body::decode_wal_path_params(state_ptr, params, params_len);
-        if rc != 0 {
-            return rc;
-        }
+        params_def::parse_tlv(
+            &mut *(state_ptr as *mut body::ModuleState),
+            params,
+            params_len,
+        );
 
         // Replication channels (manifest: metadata_ops = out[1],
         // committed = in[1]). Unwired ports resolve to -1 and the

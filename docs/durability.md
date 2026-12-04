@@ -34,7 +34,7 @@ Two rules follow, and every metadata module holds them:
 
 ### Appends span steps
 
-A storage provider over a real device answers `E_AGAIN` for work it
+A storage provider over a real device answers `answer::RETRY` for work it
 has accepted but not finished. A module that treated that as failure
 would convert ordinary device latency into operation refusal, so the
 append is a state machine rather than a call: one record is staged,
@@ -46,9 +46,9 @@ and nothing is acknowledged ahead of it.
 The machine selects its tier from the provider's capability bitmap:
 the pipelined asynchronous write plus fence-ticket tier where the
 provider offers it, and checked synchronous write plus fsync
-otherwise, with `E_AGAIN` retried across steps on either.
+otherwise, with `answer::RETRY` retried across steps on either.
 
-A hard failure — anything other than `E_AGAIN` — after frame bytes
+A hard failure — anything other than `answer::RETRY` — after frame bytes
 have reached the log leaves a tail that no later record can be read
 past. The filesystem contract has no truncate, so the module latches
 the log as unusable and refuses every subsequent operation rather than

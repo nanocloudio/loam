@@ -1,8 +1,4 @@
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts the shared bodies and cores from modules/common whole; each shim drives a subset"
-)]
 
 // Loam's object_provider PIC module: the canonical `storage.object`
 // surface, answered from the admin plane over one link to `admin_gate`.
@@ -20,19 +16,19 @@ use fluxor_rt::*;
 use fluxor_sdk::crypto::sha256::*;
 
 #[path = "../../common/mechanics/loam_limits.rs"]
-mod limits;
+pub mod limits;
 
 #[path = "../../common/mechanics/loam_hash.rs"]
-mod hash;
+pub mod hash;
 
 #[path = "../../common/mechanics/loam_body_wire.rs"]
-mod body_wire;
+pub mod body_wire;
 
 #[path = "../../common/mechanics/loam_admin_wire.rs"]
-mod admin;
+pub mod admin;
 
 #[path = "../../common/mechanics/object_provider_body.rs"]
-mod body;
+pub mod body;
 
 /// Longest `spool_dir`: the body's own ceiling, so the parameter and
 /// the spool paths built from it cannot disagree.
@@ -92,10 +88,6 @@ unsafe fn refuse(sys: &SyscallTable, why: &[u8]) -> i32 {
 }
 
 fluxor_rt::module_facts! { state: body::ModuleState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// The module ABI's constructor: `state_ptr` points to `state_size`

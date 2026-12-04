@@ -47,6 +47,8 @@
 // build takes `--cfg loam_profile` or defaults to `node`.
 use fluxor_rt::StepReturn;
 
+use fluxor_abi::answer;
+
 const ARENA_CAPACITY: usize = super::limits::NAMESPACE_SLOTS;
 /// Concurrent `LOOKUP` handles. Bounded like every other arena here:
 /// a provider that can be asked for unlimited handles is a provider
@@ -154,14 +156,16 @@ pub struct ModuleState {
     pub ticks: u32,
     pub ops_applied: u32,
     pub apply_errors: u32,
-    /// `fs`-contract fd for the WAL, or -1 in channel-only mode. When
+    /// `fs`-contract file for the WAL, or -1 in channel-only mode. When
     /// set, each successful apply path writes a record + fsyncs before
     /// the arena mutates.
-    pub wal_fd: i32,
+    pub wal_file: i32,
     /// Boot phase: `BOOT_READY` once the module may serve, otherwise
     /// the stage of the WAL open, snapshot open or replay the step is
     /// driving (see `boot_step`).
     pub boot: u8,
+    /// The answer a failed boot stands for, answered to every call after it.
+    pub boot_answer: i32,
     /// Resumable WAL open (create + name fence) for the boot.
     pub wal_opener: super::wal::WalOpener,
     /// Resumable open of the best snapshot generation for the boot.
@@ -178,7 +182,7 @@ pub struct ModuleState {
     /// — avoids any runtime allocation under no_std.
     pub append_scratch: [u8; super::wal::APPEND_SCRATCH],
     /// Resumable WAL append. Owns the staged frame, so a device that
-    /// answers `E_AGAIN` costs a later step rather than an operation
+    /// answers `answer::RETRY` costs a later step rather than an operation
     /// refusal.
     pub appender: super::wal::WalAppender,
     /// Which stream the staged append belongs to: `WAL_STAGE_NONE`,
@@ -229,7 +233,7 @@ pub struct ModuleState {
     /// snapshot-covered slots, deletes tombstone until compaction.
     pub snap_active: u8,
     pub snap_slot: u8,
-    pub snap_fd: i32,
+    pub snap_file: i32,
     pub snap_count: u32,
     pub snap_gen: u64,
     /// Incremental compactor: merges (old snapshot × arena) into
@@ -300,7 +304,7 @@ pub struct SubSlot {
     /// A ring came before the doorbell did (or `FLAG_RING_NOW` asked for
     /// one): rung when the doorbell arrives.
     pub owed: u8,
-    /// A `CHANGES` naming this subscription was answered `EAGAIN`; the
+    /// A `CHANGES` naming this subscription was answered `RETRY`; the
     /// next step rings it again, so a consumer woken only by its
     /// doorbell never stalls on the wait.
     pub deferred: u8,
@@ -376,10 +380,6 @@ pub const BOOT_SNAP: u8 = 2;
 pub const BOOT_REPLAY: u8 = 3;
 pub const BOOT_FAILED: u8 = 4;
 
-/// What every step answers after a refused boot: the WAL is missing or
-/// refuses to open, or its name cannot be made durable.
-pub const BOOT_REFUSED: i32 = -3;
-
 /// Replayed records handed to the arena per boot step. Bounded so a long
 /// log boots across steps rather than holding one past its deadline.
 const REPLAY_PER_STEP: u32 = 512;
@@ -402,7 +402,8 @@ const CMP_RECORDS_PER_STEP: usize = 32;
 const CMP_TRIGGER_NUM: usize = 3;
 const CMP_TRIGGER_DEN: usize = 4;
 
-/// SAFETY: caller must ensure `state_ptr` is non-null, points to at
+/// # Safety
+/// Caller must ensure `state_ptr` is non-null, points to at
 /// least `core::mem::size_of::<ModuleState>()` bytes of writable
 /// memory, and the memory will outlive any subsequent
 /// `module_step_impl` call. `syscalls` must point to a valid
@@ -423,16 +424,18 @@ pub unsafe fn module_new_impl(
 ///
 /// Nothing is asked of the provider here: the open, its name fence, the
 /// snapshot open and the replay run from `module_step_impl` (see
-/// `boot_step`), which answers `BOOT_REFUSED` on every step once the
-/// WAL refuses to open or its name cannot be fenced.
+/// `boot_step`), which answers the refused open's answer on every step
+/// once the WAL refuses to open (`READ_ONLY` when its name cannot be
+/// fenced).
 ///
 /// Returns:
 ///   `0` with the boot armed.
 ///   `-1` for null state/syscalls.
 ///   `-2` for an undersized state buffer.
-///   `-3` if `wal_path` is empty or does not fit `WAL_PATH_BUF`.
+///   `INVALID` if `wal_path` is empty or does not fit `WAL_PATH_BUF`.
 ///
-/// SAFETY: same constraints as `module_new_impl`, plus `wal_path`
+/// # Safety
+/// Same constraints as `module_new_impl`, plus `wal_path`
 /// must be a valid byte slice for the duration of this call.
 pub unsafe fn module_new_with_wal_impl(
     in_chan: i32,
@@ -456,7 +459,8 @@ pub unsafe fn module_new_with_wal_impl(
 /// re-asks the provider with it on every step, and the snapshot
 /// compactor derives its generation filenames from it.
 ///
-/// SAFETY: `state_ptr` must reference a `ModuleState` already
+/// # Safety
+/// `state_ptr` must reference a `ModuleState` already
 /// initialized via `init_state` or equivalent.
 pub unsafe fn arm_wal_boot(state_ptr: *mut u8, wal_path: &[u8]) -> i32 {
     if state_ptr.is_null() {
@@ -467,7 +471,7 @@ pub unsafe fn arm_wal_boot(state_ptr: *mut u8, wal_path: &[u8]) -> i32 {
         return -1;
     }
     if wal_path.is_empty() || wal_path.len() > WAL_PATH_BUF {
-        return BOOT_REFUSED;
+        return answer::INVALID;
     }
     // The TLV boot path passes `&s.wal_path` itself — skip the
     // (overlapping) self-copy.
@@ -477,8 +481,8 @@ pub unsafe fn arm_wal_boot(state_ptr: *mut u8, wal_path: &[u8]) -> i32 {
         }
     }
     s.wal_path_len = wal_path.len() as u16;
-    s.wal_fd = -1;
-    s.snap_fd = -1;
+    s.wal_file = -1;
+    s.snap_file = -1;
     s.snap_active = 0;
     s.wal_opener = super::wal::WalOpener::new();
     s.snap_opener = super::snapshot::SnapBestOpener::new();
@@ -491,7 +495,8 @@ pub unsafe fn arm_wal_boot(state_ptr: *mut u8, wal_path: &[u8]) -> i32 {
 /// True once the boot is done and the module serves. A channel-only
 /// module is born booted.
 ///
-/// SAFETY: `state_ptr` must reference an initialized `ModuleState`.
+/// # Safety
+/// `state_ptr` must reference an initialized `ModuleState`.
 pub unsafe fn booted(state_ptr: *const u8) -> bool {
     if state_ptr.is_null() {
         return false;
@@ -523,10 +528,10 @@ unsafe fn boot_step(s: &mut ModuleState, syscalls: &super::SyscallTable) -> Resu
                 // provider that cannot fence it refuses the boot.
                 match s.wal_opener.poll(syscalls, path, true) {
                     super::wal::OpenPoll::Pending => return Ok(false),
-                    super::wal::OpenPoll::Ready(fd) => {
-                        s.wal_fd = fd;
+                    super::wal::OpenPoll::Ready(file) => {
+                        s.wal_file = file;
                         // The appender's tail knowledge belongs to the
-                        // previous fd.
+                        // previous file.
                         s.appender.reset();
                         s.wal_stage = WAL_STAGE_NONE;
                         s.wal_stage_live = 0;
@@ -545,9 +550,10 @@ unsafe fn boot_step(s: &mut ModuleState, syscalls: &super::SyscallTable) -> Resu
                             BOOT_REPLAY
                         };
                     }
-                    super::wal::OpenPoll::Failed(_) => {
+                    super::wal::OpenPoll::Failed(e) => {
                         s.boot = BOOT_FAILED;
-                        return Err(BOOT_REFUSED);
+                        s.boot_answer = e.answer();
+                        return Err(s.boot_answer);
                     }
                 }
             }
@@ -557,7 +563,7 @@ unsafe fn boot_step(s: &mut ModuleState, syscalls: &super::SyscallTable) -> Resu
                     if let Some((snap, slot)) = best {
                         s.snap_active = 1;
                         s.snap_slot = slot;
-                        s.snap_fd = snap.fd;
+                        s.snap_file = snap.file;
                         s.snap_count = snap.count;
                         s.snap_gen = snap.generation;
                     }
@@ -570,7 +576,9 @@ unsafe fn boot_step(s: &mut ModuleState, syscalls: &super::SyscallTable) -> Resu
                 }
                 s.boot = BOOT_READY;
             }
-            _ => return Err(BOOT_REFUSED),
+            // `BOOT_FAILED`: refused on this step and every later one,
+            // with the answer the refused open stood for.
+            _ => return Err(s.boot_answer),
         }
     }
 }
@@ -596,7 +604,7 @@ unsafe fn replay_slice(s: &mut ModuleState, syscalls: &super::SyscallTable) -> b
         // Not reachable: nothing stages an append during the boot.
         return false;
     }
-    let fd = s.wal_fd;
+    let file = s.wal_file;
     let mut handed = 0u32;
     while handed < REPLAY_PER_STEP {
         if s.replay_hold != 0 {
@@ -616,7 +624,7 @@ unsafe fn replay_slice(s: &mut ModuleState, syscalls: &super::SyscallTable) -> b
         let mut held = 0usize;
         let rc = (*sptr)
             .replay
-            .poll(syscalls, fd, &mut *scratch, 1, |payload| {
+            .poll(syscalls, file, &mut *scratch, 1, |payload| {
                 took = true;
                 if !replay_apply(&mut *sptr, syscalls, payload) {
                     held = payload.len();
@@ -685,43 +693,13 @@ unsafe fn replay_apply(
     }
 }
 
-/// Populate `state.wal_path[..wal_path_len]` from the kernel-supplied
-/// params blob (`wal_io::decode_wal_path`): 0 with the path set, or
-/// with none for a channel-only module; `-22` when the blob is not a
-/// TLV block or its path does not fit, which `module_new` refuses
-/// rather than run without the log the graph asked for.
-///
-/// This decoder lives in the body file (rather than mod.rs) so host
-/// tests can drive it through the path-included `body` module. The
-/// PIC mod.rs's `define_params!` owns the schema metadata embedded in
-/// `.param_schema` for the fluxor build tool.
-///
-/// SAFETY: `state_ptr` must reference an initialized `ModuleState`;
-/// `params` must be a valid byte slice for the duration of the call.
-pub unsafe fn decode_wal_path_params(
-    state_ptr: *mut u8,
-    params: *const u8,
-    params_len: usize,
-) -> i32 {
-    if state_ptr.is_null() {
-        return -22;
-    }
-    let s = &mut *(state_ptr as *mut ModuleState);
-    match super::wal::decode_wal_path(params, params_len, &mut s.wal_path) {
-        Ok(n) => {
-            s.wal_path_len = n as u16;
-            0
-        }
-        Err(()) => -22,
-    }
-}
-
 /// Arm the WAL boot using the path the TLV param handler stored in
 /// `state.wal_path[..wal_path_len]`. Returns 0 when `wal_path_len
 /// == 0` (channel-only mode), otherwise delegates to `arm_wal_boot`;
 /// the open itself happens on the steps that follow.
 ///
-/// SAFETY: `state_ptr` must reference an initialized `ModuleState`.
+/// # Safety
+/// `state_ptr` must reference an initialized `ModuleState`.
 pub unsafe fn open_wal_from_state(state_ptr: *mut u8) -> i32 {
     if state_ptr.is_null() {
         return -1;
@@ -784,7 +762,7 @@ unsafe fn init_state(
     s.ticks = 0;
     s.ops_applied = 0;
     s.apply_errors = 0;
-    s.wal_fd = -1;
+    s.wal_file = -1;
     s.wal_stage = WAL_STAGE_NONE;
     s.wal_stage_live = 0;
     s.stage_durable = 0;
@@ -840,7 +818,7 @@ unsafe fn init_state(
     );
     s.lease_resp = [0u8; super::wire::LEASE_RESP_LEN];
     s.volume_resp = [0u8; super::wire::VOLUME_RESP_LEN];
-    s.snap_fd = -1;
+    s.snap_file = -1;
     s.wal_path_len = 0;
     // The state is handed over zeroed, and all zero is the empty
     // subscription index: no page taken, nothing free. Said again here so
@@ -858,7 +836,8 @@ unsafe fn init_state(
     0
 }
 
-/// SAFETY: caller must have previously initialized `state_ptr` via
+/// # Safety
+/// Caller must have previously initialized `state_ptr` via
 /// `module_new_impl`; the underlying `super::SyscallTable` must still be
 /// valid.
 pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
@@ -914,7 +893,7 @@ unsafe fn step_body(state_ptr: *mut u8) -> StepReturn {
         let durable = if s.stage_durable != 0 {
             true
         } else {
-            match s.appender.poll(syscalls, s.wal_fd) {
+            match s.appender.poll(syscalls, s.wal_file) {
                 super::wal::AppendState::Pending => return StepReturn::Continue,
                 super::wal::AppendState::Durable => true,
                 _ => false,
@@ -1100,7 +1079,7 @@ unsafe fn step_body(state_ptr: *mut u8) -> StepReturn {
         // as never having had one: the arena would mutate with no
         // durable backing while the ack claimed otherwise. Refuse
         // until an open succeeds again.
-        if s.wal_fd < 0 && s.wal_path_len > 0 {
+        if s.wal_file < 0 && s.wal_path_len > 0 {
             s.apply_errors = s.apply_errors.wrapping_add(1);
             respond(s, syscalls, 0xFF);
             handled = handled.wrapping_add(1);
@@ -1112,8 +1091,8 @@ unsafe fn step_body(state_ptr: *mut u8) -> StepReturn {
         // not completed here — a device that has accepted the frame
         // but not finished it leaves the record staged and the step
         // returns; the arena and the ack wait for the fence.
-        if s.wal_fd >= 0 {
-            match s.appender.begin(syscalls, s.wal_fd, bytes) {
+        if s.wal_file >= 0 {
+            match s.appender.begin(syscalls, s.wal_file, bytes) {
                 super::wal::AppendState::Durable => {}
                 super::wal::AppendState::Pending => {
                     s.wal_stage = WAL_STAGE_REQUEST;
@@ -1133,7 +1112,7 @@ unsafe fn step_body(state_ptr: *mut u8) -> StepReturn {
         // consistent whichever side of a restart it lands on.
         let result = apply_op(s, syscalls, bytes);
         if result == Err(ApplyFault::Pending) {
-            if s.wal_fd >= 0 {
+            if s.wal_file >= 0 {
                 // Durable, but a snapshot read the decision needs is
                 // being fetched. The appender still holds the record; it
                 // stays staged and is applied on a later step.
@@ -1280,7 +1259,7 @@ unsafe fn drain_committed(s: &mut ModuleState, syscalls: &super::SyscallTable) {
         // That holds whether the append fails or the log is gone
         // altogether — `wal_path_len` is what separates a lost log
         // from channel-only mode, where there was never one to lose.
-        if s.wal_fd < 0 && s.wal_path_len > 0 {
+        if s.wal_file < 0 && s.wal_path_len > 0 {
             s.apply_errors = s.apply_errors.wrapping_add(1);
             if live {
                 s.outstanding -= 1;
@@ -1289,8 +1268,8 @@ unsafe fn drain_committed(s: &mut ModuleState, syscalls: &super::SyscallTable) {
             off += rec_len;
             continue;
         }
-        if s.wal_fd >= 0 {
-            match s.appender.begin(syscalls, s.wal_fd, inner) {
+        if s.wal_file >= 0 {
+            match s.appender.begin(syscalls, s.wal_file, inner) {
                 super::wal::AppendState::Durable => {}
                 super::wal::AppendState::Pending => {
                     s.wal_stage = WAL_STAGE_COMMITTED;
@@ -1312,7 +1291,7 @@ unsafe fn drain_committed(s: &mut ModuleState, syscalls: &super::SyscallTable) {
         }
         let result = apply_op(s, syscalls, inner);
         if result == Err(ApplyFault::Pending) {
-            if s.wal_fd >= 0 {
+            if s.wal_file >= 0 {
                 // Logged, not yet decided: a snapshot read the apply
                 // needs is being fetched. Staged like an append still in
                 // flight, so it owns the following steps until it lands.
@@ -1565,7 +1544,7 @@ unsafe fn current(
         return None;
     }
     let snap = super::snapshot::OpenSnapshot {
-        fd: s.snap_fd,
+        file: s.snap_file,
         count: s.snap_count,
         generation: s.snap_gen,
     };
@@ -1605,7 +1584,7 @@ unsafe fn walk_ordered(
 ) -> super::snapshot::SnapRead<bool> {
     use super::snapshot::SnapRead;
     let snap = super::snapshot::OpenSnapshot {
-        fd: s.snap_fd,
+        file: s.snap_file,
         count: s.snap_count,
         generation: s.snap_gen,
     };
@@ -1789,7 +1768,7 @@ unsafe fn handle_referenced(
     let mut next_cursor = 0u32;
     if !referenced && s.snap_active != 0 {
         let snap = super::snapshot::OpenSnapshot {
-            fd: s.snap_fd,
+            file: s.snap_file,
             count: s.snap_count,
             generation: s.snap_gen,
         };
@@ -1869,7 +1848,7 @@ unsafe fn handle_retained(
     let mut next_cursor = 0u32;
     if !retained && s.snap_active != 0 {
         let snap = super::snapshot::OpenSnapshot {
-            fd: s.snap_fd,
+            file: s.snap_file,
             count: s.snap_count,
             generation: s.snap_gen,
         };
@@ -2609,7 +2588,7 @@ unsafe fn volume_binding(
         return SnapRead::Ready(None);
     }
     let snap = super::snapshot::OpenSnapshot {
-        fd: s.snap_fd,
+        file: s.snap_file,
         count: s.snap_count,
         generation: s.snap_gen,
     };
@@ -2856,7 +2835,7 @@ unsafe fn handle_volume_roots(
     let mut count = 0usize;
     let mut idx = cursor;
     let snap = super::snapshot::OpenSnapshot {
-        fd: s.snap_fd,
+        file: s.snap_file,
         count: s.snap_count,
         generation: s.snap_gen,
     };
@@ -3018,9 +2997,9 @@ unsafe fn compaction_step(s: &mut ModuleState, syscalls: &super::SyscallTable) {
                 };
                 // The old generation's descriptor is read-only: it owes
                 // no fence.
-                if s.snap_fd >= 0 {
+                if s.snap_file >= 0 {
                     let _ = (syscalls.provider_call)(
-                        s.snap_fd,
+                        s.snap_file,
                         super::abi::registry::fs::CLOSE,
                         core::ptr::null_mut(),
                         0,
@@ -3030,7 +3009,7 @@ unsafe fn compaction_step(s: &mut ModuleState, syscalls: &super::SyscallTable) {
                 }
                 s.snap_active = 1;
                 s.snap_slot = s.cmp_target_slot;
-                s.snap_fd = new_snap.fd;
+                s.snap_file = new_snap.file;
                 s.snap_count = new_snap.count;
                 s.snap_gen = new_snap.generation;
                 // The generation is durable, so what it holds is covered
@@ -3038,7 +3017,7 @@ unsafe fn compaction_step(s: &mut ModuleState, syscalls: &super::SyscallTable) {
                 let tag = (s.cmp_writer.generation % 251 + 1) as u8;
                 s.bindings.finalize_emitted(tag);
                 s.snapshots_written = s.snapshots_written.wrapping_add(1);
-                if s.wal_fd < 0 {
+                if s.wal_file < 0 {
                     s.cmp_phase = CMP_IDLE;
                     s.cmp_running = 0;
                     return;
@@ -3062,7 +3041,7 @@ unsafe fn compaction_step(s: &mut ModuleState, syscalls: &super::SyscallTable) {
                 let lease_seeds = leases.capacity();
                 let outcome = s.rotator.rotate_seeded(
                     syscalls,
-                    s.wal_fd,
+                    s.wal_file,
                     wal_path,
                     lease_seeds + bindings.capacity(),
                     &mut s.append_scratch,
@@ -3076,8 +3055,8 @@ unsafe fn compaction_step(s: &mut ModuleState, syscalls: &super::SyscallTable) {
                 );
                 match outcome {
                     super::wal::RotateOutcome::Pending => return,
-                    super::wal::RotateOutcome::Rotated(new_fd) => {
-                        s.wal_fd = new_fd;
+                    super::wal::RotateOutcome::Rotated(new_file) => {
+                        s.wal_file = new_file;
                         s.appender.reset();
                     }
                     // The log was left intact: boot replays the
@@ -3089,7 +3068,7 @@ unsafe fn compaction_step(s: &mut ModuleState, syscalls: &super::SyscallTable) {
                     // what lets the write path refuse rather than
                     // silently drop to no durability.
                     super::wal::RotateOutcome::Lost => {
-                        s.wal_fd = -1;
+                        s.wal_file = -1;
                         s.appender.reset();
                     }
                 }
@@ -3162,7 +3141,7 @@ fn compaction_start(s: &mut ModuleState) -> bool {
 /// file is dirty again, not taken for written.
 unsafe fn merge_slice(s: &mut ModuleState, syscalls: &super::SyscallTable) -> bool {
     let old_snap = super::snapshot::OpenSnapshot {
-        fd: s.snap_fd,
+        file: s.snap_file,
         count: s.snap_count,
         generation: s.snap_gen,
     };
@@ -3342,19 +3321,6 @@ pub const NS_CAPS: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4);
 /// gives CLOSE one opcode for both.
 const SUB_HANDLE_BASE: i32 = 0x4000;
 
-const E_INVAL: i32 = -22;
-const E_NOENT: i32 = -2;
-const E_NOSYS: i32 = -38;
-const E_EXIST: i32 = -17;
-const E_PERM: i32 = -1;
-const E_MFILE: i32 = -24;
-const E_IO: i32 = -5;
-const E_NOMEM: i32 = -12;
-const E_OVERFLOW: i32 = -75;
-/// Not now: the boot is not done, or a snapshot read is being fetched.
-/// Nothing was done; the caller asks again later.
-const E_AGAIN: i32 = -11;
-const E_RETAINED: i32 = super::abi::kernel_abi::errno::ERETAINED;
 /// `TIMER::UNIX_MILLIS`: wall-clock milliseconds, 0 when the platform has
 /// none.
 const TIMER_UNIX_MILLIS: u32 = super::abi::registry::timer::UNIX_MILLIS;
@@ -3362,7 +3328,7 @@ const TIMER_UNIX_MILLIS: u32 = super::abi::registry::timer::UNIX_MILLIS;
 /// Whether `path`, in the provider surface's root, is retained now. This
 /// surface applies to the arena inside the call, with no record to carry a
 /// stamp, so it reads the clock the router stamps from. `Err` carries the
-/// errno when the snapshot cannot say yet or at all.
+/// answer when the snapshot cannot say yet or at all.
 unsafe fn surface_retained(s: &ModuleState, path: &[u8]) -> Result<bool, i32> {
     let Some(sys) = s.syscalls.as_ref() else {
         return Ok(false);
@@ -3379,8 +3345,8 @@ unsafe fn surface_retained(s: &ModuleState, path: &[u8]) -> Result<bool, i32> {
     let now = if rc < 0 { 0 } else { u64::from_le_bytes(clock) };
     match key_retained(s, sys, &[], path, now) {
         Ok((retained, _)) => Ok(retained),
-        Err(ApplyFault::Pending) => Err(E_AGAIN),
-        Err(_) => Err(E_IO),
+        Err(ApplyFault::Pending) => Err(answer::RETRY),
+        Err(_) => Err(answer::IO_FAILED),
     }
 }
 
@@ -3427,7 +3393,7 @@ unsafe fn achieved_fence(s: &ModuleState) -> super::abi::fence::Fence {
             witness: p.witness,
         };
     }
-    if s.wal_fd >= 0 {
+    if s.wal_file >= 0 {
         super::abi::fence::Fence::LocalDurable { device_id: 0 }
     } else {
         super::abi::fence::Fence::Volatile
@@ -3548,7 +3514,7 @@ unsafe fn module_live(s: &ModuleState, module: [u8; 8]) -> bool {
 unsafe fn ring_doorbell(s: &ModuleState, d: i32) -> i32 {
     use super::abi::kernel_abi::doorbell;
     if s.syscalls.is_null() {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let mut arg = doorbell::ring_arg(d as u32);
     ((*s.syscalls).provider_call)(
@@ -3763,7 +3729,7 @@ fn pop_free(s: &mut ModuleState) -> Option<usize> {
 /// A free subscription record: off the free list; else, after sweeping
 /// the dead onto it, off it again; else from a new page of the module's
 /// heap. `None` when the heap has no page to give (or the index is
-/// full) — the caller's counted `ENOMEM`.
+/// full) — the caller's counted `NO_MEMORY`.
 unsafe fn free_sub(s: &mut ModuleState) -> Option<usize> {
     if let Some(i) = pop_free(s) {
         return Some(i);
@@ -3827,14 +3793,14 @@ unsafe fn live_slot(s: &ModuleState, path: &[u8]) -> Option<(u32, u64)> {
 }
 
 /// Is `path` (in the provider surface's root) bound as a volume? `Err`
-/// carries the errno a provider call answers when the snapshot cannot
-/// say yet (`EAGAIN`: ask again) or cannot say at all (`EIO`).
+/// carries the answer a provider call gives when the snapshot cannot
+/// say yet (`RETRY`: ask again) or cannot say at all (`IO_FAILED`).
 unsafe fn live_volume(s: &ModuleState, path: &[u8]) -> Result<bool, i32> {
     match s.syscalls.as_ref() {
         Some(sys) => match is_volume_binding(s, sys, &[], path) {
             super::snapshot::SnapRead::Ready(v) => Ok(v),
-            super::snapshot::SnapRead::Pending => Err(E_AGAIN),
-            super::snapshot::SnapRead::Failed => Err(E_IO),
+            super::snapshot::SnapRead::Pending => Err(answer::RETRY),
+            super::snapshot::SnapRead::Failed => Err(answer::IO_FAILED),
         },
         None => Ok(false),
     }
@@ -3842,7 +3808,7 @@ unsafe fn live_volume(s: &ModuleState, path: &[u8]) -> Result<bool, i32> {
 
 unsafe fn alloc_handle(s: &mut ModuleState, slot: u32, revision: u64) -> i32 {
     let Some(owner) = caller_owner(s) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     for (i, h) in s.ns_open.iter_mut().enumerate() {
         if h.in_use == 0 {
@@ -3853,7 +3819,7 @@ unsafe fn alloc_handle(s: &mut ModuleState, slot: u32, revision: u64) -> i32 {
             return i as i32;
         }
     }
-    E_MFILE
+    answer::TOO_MANY_OPEN
 }
 
 const CALLER_OWNER: u32 = super::abi::kernel_abi::query_key::CALLER_OWNER;
@@ -3900,7 +3866,7 @@ pub unsafe fn provider_dispatch_impl(
     data_len: usize,
 ) -> i32 {
     if state_ptr.is_null() {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let s = &mut *(state_ptr as *mut ModuleState);
 
@@ -3917,9 +3883,15 @@ pub unsafe fn provider_dispatch_impl(
 
     // Before the boot is done the arena is not the log's state yet, so
     // every answer but the capability bitmap would be a guess. A refused
-    // boot is a failure, not a wait.
+    // boot is a failure, not a wait, and not the refused open's own
+    // answer either: a WAL open refused `NOT_FOUND` would read here as an
+    // absent key.
     if s.boot != BOOT_READY && opcode != NS_OP_CAPS {
-        return if s.boot == BOOT_FAILED { E_IO } else { E_AGAIN };
+        return if s.boot == BOOT_FAILED {
+            answer::IO_FAILED
+        } else {
+            answer::RETRY
+        };
     }
 
     let a: &mut [u8] = if arg.is_null() || arg_len == 0 {
@@ -3949,11 +3921,11 @@ unsafe fn dispatch_op(
     use super::abi::contracts::storage::namespace as ns;
     if opcode == super::abi::fence::QUERY_OP {
         if a.len() < super::abi::fence::WIRE_MAX_LEN {
-            return E_INVAL;
+            return answer::INVALID;
         }
         return match achieved_fence(s).encode(a) {
             Some(n) => n as i32,
-            None => E_INVAL,
+            None => answer::INVALID,
         };
     }
 
@@ -3963,12 +3935,12 @@ unsafe fn dispatch_op(
         // `arg` is the path; answers an index onto the resolved entry.
         NS_OP_LOOKUP => {
             if a.is_empty() {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let path: &[u8] = a;
             match live_slot(s, path) {
                 Some((idx, rev)) => alloc_handle(s, idx, rev),
-                None => E_NOENT,
+                None => answer::NOT_FOUND,
             }
         }
 
@@ -3976,7 +3948,7 @@ unsafe fn dispatch_op(
         NS_OP_STAT => {
             let idx = handle as usize;
             if handle < 0 || !ns_open_by_caller(s, idx) {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let (slot_idx, pinned_rev) = (s.ns_open[idx].slot, s.ns_open[idx].revision);
             let entry = match s.bindings.slot_ref(slot_idx as usize) {
@@ -3984,12 +3956,12 @@ unsafe fn dispatch_op(
                 // The view the handle pinned is gone. Re-LOOKUP is the
                 // documented recovery; answering against a newer entry
                 // would silently break the snapshot promise.
-                _ => return E_NOENT,
+                _ => return answer::NOT_FOUND,
             };
             let target = entry.object_id();
             let need = 1 + 8 + 2 + target.len();
             if a.len() < need {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let out = a;
             out[0] = entry.kind;
@@ -4011,7 +3983,7 @@ unsafe fn dispatch_op(
             }
             let idx = handle as usize;
             if handle < 0 || !ns_open_by_caller(s, idx) {
-                return E_INVAL;
+                return answer::INVALID;
             }
             s.ns_open[idx].in_use = 0;
             0
@@ -4020,7 +3992,7 @@ unsafe fn dispatch_op(
         // `namespace::bind`: the record, then the fence trailer.
         NS_OP_BIND => {
             let Some(req) = ns::bind::parse_request(a) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             let (path, kind, flags, target) = (req.path, req.kind, req.flags, req.target);
 
@@ -4031,15 +4003,15 @@ unsafe fn dispatch_op(
             // A volume is bound and replaced only by a VOLUME record,
             // under its lease; this surface has neither.
             if kind == super::wire::KIND_VOLUME {
-                return E_PERM;
+                return answer::DENIED;
             }
             match live_volume(s, path) {
-                Ok(true) => return E_PERM,
+                Ok(true) => return answer::DENIED,
                 Ok(false) => {}
                 Err(rc) => return rc,
             }
             match surface_retained(s, path) {
-                Ok(true) => return E_RETAINED,
+                Ok(true) => return answer::RETAINED,
                 Ok(false) => {}
                 Err(rc) => return rc,
             }
@@ -4047,7 +4019,7 @@ unsafe fn dispatch_op(
             let revision = match existing {
                 Some(rev) => {
                     if flags & 1 == 0 {
-                        return E_EXIST;
+                        return answer::EXISTS;
                     }
                     rev.wrapping_add(1)
                 }
@@ -4064,49 +4036,49 @@ unsafe fn dispatch_op(
                     write_fence_out(s, a);
                     0
                 }
-                Err(super::state::ApplyError::KeyTooLong) => E_INVAL,
+                Err(super::state::ApplyError::KeyTooLong) => answer::INVALID,
                 // A full arena with nothing it may evict — the whole set
                 // on a profile without the snapshot tier — is out of
                 // room, not a conflict.
-                Err(super::state::ApplyError::OutOfCapacity) => E_NOMEM,
-                Err(_) => E_EXIST,
+                Err(super::state::ApplyError::OutOfCapacity) => answer::NO_MEMORY,
+                Err(_) => answer::EXISTS,
             }
         }
 
         // `namespace::delete`: the record, then the fence trailer.
         NS_OP_DELETE => {
             let Some(req) = ns::delete::parse_request(a) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             let path = req.path;
             match live_volume(s, path) {
-                Ok(true) => return E_PERM,
+                Ok(true) => return answer::DENIED,
                 Ok(false) => {}
                 Err(rc) => return rc,
             }
             match surface_retained(s, path) {
-                Ok(true) => return E_RETAINED,
+                Ok(true) => return answer::RETAINED,
                 Ok(false) => {}
                 Err(rc) => return rc,
             }
             let rev = match live_slot(s, path) {
                 Some((_, rev)) => rev,
-                None => return E_NOENT,
+                None => return answer::NOT_FOUND,
             };
             match s.bindings.tombstone(&[], path, rev.wrapping_add(1)) {
                 Ok(_) => {
                     write_fence_out(s, a);
                     0
                 }
-                Err(super::state::ApplyError::KeyTooLong) => E_INVAL,
-                Err(_) => E_NOENT,
+                Err(super::state::ApplyError::KeyTooLong) => answer::INVALID,
+                Err(_) => answer::NOT_FOUND,
             }
         }
 
         // `namespace::rename`: the record, then the fence trailer.
         NS_OP_RENAME => {
             let Some(req) = ns::rename::parse_request(a) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             let (from, to) = (req.src, req.dst);
 
@@ -4118,28 +4090,28 @@ unsafe fn dispatch_op(
             // went away: `CHANGES` would never report it Deleted, and
             // every consumer would keep a stale entry under it.
             let Some((idx, rev)) = live_slot(s, from) else {
-                return E_NOENT;
+                return answer::NOT_FOUND;
             };
             match live_volume(s, from) {
-                Ok(true) => return E_PERM,
+                Ok(true) => return answer::DENIED,
                 Ok(false) => {}
                 Err(rc) => return rc,
             }
             match (surface_retained(s, from), surface_retained(s, to)) {
-                (Ok(true), _) | (_, Ok(true)) => return E_RETAINED,
+                (Ok(true), _) | (_, Ok(true)) => return answer::RETAINED,
                 (Err(rc), _) | (_, Err(rc)) => return rc,
                 _ => {}
             }
             if live_slot(s, to).is_some() {
-                return E_EXIST;
+                return answer::EXISTS;
             }
             let Some(src) = s.bindings.slot_ref(idx as usize).copied() else {
-                return E_NOENT;
+                return answer::NOT_FOUND;
             };
             if src.locked != 0 {
                 // A move is a delete as far as the old name is
                 // concerned, so a lock stops it.
-                return E_NOENT;
+                return answer::NOT_FOUND;
             }
             let new_rev = rev.wrapping_add(1);
             let to_rev = match tombstone_rev(s, to) {
@@ -4150,7 +4122,7 @@ unsafe fn dispatch_op(
             // tombstone is never evicted, so the bind below cannot take
             // it away.
             if remove_binding(s, &[], from, new_rev).is_err() {
-                return E_NOENT;
+                return answer::NOT_FOUND;
             }
             let mut res = s
                 .bindings
@@ -4178,9 +4150,9 @@ unsafe fn dispatch_op(
                     let _ = s.bindings.set_expiry(&[], from, src.expires_at);
                 }
                 return match e {
-                    super::state::ApplyError::KeyTooLong => E_INVAL,
-                    super::state::ApplyError::OutOfCapacity => E_NOMEM,
-                    _ => E_EXIST,
+                    super::state::ApplyError::KeyTooLong => answer::INVALID,
+                    super::state::ApplyError::OutOfCapacity => answer::NO_MEMORY,
+                    _ => answer::EXISTS,
                 };
             }
             if src.expires_at != 0 {
@@ -4215,17 +4187,17 @@ unsafe fn dispatch_op(
             use super::abi::contracts::storage::handle::STORAGE_KEY_MAX;
             use super::abi::contracts::storage::namespace::list as nl;
             if s.syscalls.is_null() {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let Some(req) = nl::parse_request(a) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             // Key-shaped: a cursor is a whole key under the prefix this
             // provider issued, and names are UTF-8.
             if !req.cursor.is_empty()
                 && (!req.cursor.starts_with(req.prefix) || !super::hash::utf8_valid(req.cursor))
             {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let mut w = nl::PageWriter::new(d);
             let mut last = [0u8; STORAGE_KEY_MAX];
@@ -4249,28 +4221,28 @@ unsafe fn dispatch_op(
                 true
             });
             if overflow {
-                return E_OVERFLOW;
+                return answer::OVERFLOW;
             }
             let more = match more {
                 super::snapshot::SnapRead::Ready(more) => more,
                 // Being fetched: the page is not answered, and asking
                 // again with the same cursor yields it.
-                super::snapshot::SnapRead::Pending => return E_AGAIN,
-                super::snapshot::SnapRead::Failed => return E_IO,
+                super::snapshot::SnapRead::Pending => return answer::RETRY,
+                super::snapshot::SnapRead::Failed => return answer::IO_FAILED,
             };
             if more && w.count() == 0 {
                 // Not even one entry fits with its trailer.
-                return E_NOMEM;
+                return answer::NO_MEMORY;
             }
             let cursor: &[u8] = if more { &last[..last_len] } else { &[] };
             let Some(n) = w.finish(cursor) else {
-                return E_NOMEM;
+                return answer::NO_MEMORY;
             };
             write_view_fence_out(&[], s.bindings.change_seq(), a);
             n as i32
         }
 
-        _ => E_NOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -4288,17 +4260,17 @@ fn tombstone_rev(s: &ModuleState, path: &[u8]) -> Option<u64> {
 /// and module occupancy; the kernel wraps the index answered here in a
 /// handle of the caller's alone and hands the doorbell next
 /// (`sub_bind_doorbell`). A workload owner past its quota, or a full
-/// table — each after its dead subscriptions are swept — is `ENOMEM`.
+/// table — each after its dead subscriptions are swept — is `NO_MEMORY`.
 unsafe fn ns_subscribe(s: &mut ModuleState, a: &[u8]) -> i32 {
     use super::abi::contracts::storage::namespace::subscribe;
     let Some(req) = subscribe::parse(a) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     if req.prefix.len() > SUB_PREFIX_MAX.min(super::limits::MAX_PATH) {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let (Some(owner), Some(module)) = (caller_owner(s), caller_module(s)) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     // A workload owner's quota; the system owner (slot 0) holds the
     // node's own controllers and is bounded by the table alone.
@@ -4309,15 +4281,15 @@ unsafe fn ns_subscribe(s: &mut ModuleState, a: &[u8]) -> i32 {
     };
     if (owner[0] != 0 || owner[1] != 0) && owned_subs(s, owner) >= quota {
         s.subs_refused = s.subs_refused.wrapping_add(1);
-        return E_NOMEM;
+        return answer::NO_MEMORY;
     }
     let Some(i) = free_sub(s) else {
         s.subs_refused = s.subs_refused.wrapping_add(1);
-        return E_NOMEM;
+        return answer::NO_MEMORY;
     };
     let n = req.prefix.len();
     let Some(r) = sub_mut(s, i) else {
-        return E_NOMEM;
+        return answer::NO_MEMORY;
     };
     r.prefix[..n].copy_from_slice(req.prefix);
     r.prefix_len = n as u16;
@@ -4335,23 +4307,23 @@ unsafe fn ns_subscribe(s: &mut ModuleState, a: &[u8]) -> i32 {
 /// and ring it at once when a ring is owed. Refused for anything but a
 /// subscription of the caller's owner not yet bound.
 unsafe fn sub_bind_doorbell(s: &mut ModuleState, handle: i32, a: &[u8]) -> i32 {
-    use super::abi::kernel_abi::{doorbell, errno::EBADF};
+    use super::abi::kernel_abi::{answer::BAD_HANDLE, doorbell};
     let Some((d, _)) = doorbell::parse_bind(a) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     if handle < SUB_HANDLE_BASE {
-        return EBADF;
+        return BAD_HANDLE;
     }
     let i = (handle - SUB_HANDLE_BASE) as usize;
     if !sub_by_caller(s, i) {
-        return EBADF;
+        return BAD_HANDLE;
     }
     let owed = match sub_mut(s, i) {
         Some(r) if r.doorbell < 0 => {
             r.doorbell = d as i32;
             r.owed != 0
         }
-        _ => return EBADF,
+        _ => return BAD_HANDLE,
     };
     if owed {
         ring_sub(s, i);
@@ -4383,10 +4355,10 @@ unsafe fn ns_changes(s: &mut ModuleState, handle: i32, a: &mut [u8], out: &mut [
     } else if handle >= SUB_HANDLE_BASE && sub_by_caller(s, (handle - SUB_HANDLE_BASE) as usize) {
         Some((handle - SUB_HANDLE_BASE) as usize)
     } else {
-        return super::abi::kernel_abi::errno::EBADF;
+        return super::abi::kernel_abi::answer::BAD_HANDLE;
     };
     let Some(req) = changes::parse_request(a) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let mut prefix = [0u8; super::abi::contracts::storage::namespace::PATH_MAX];
     let plen = req.prefix.len();
@@ -4403,13 +4375,13 @@ unsafe fn ns_changes(s: &mut ModuleState, handle: i32, a: &mut [u8], out: &mut [
             p.copy_from_slice(&req.token[1..9]);
             relist_page(s, req.prefix, u64::from_le_bytes(p), &req.token[9..], out)
         }
-        _ => E_INVAL,
+        _ => answer::INVALID,
     };
-    if rc == E_AGAIN {
+    if rc == answer::RETRY {
         if let Some(r) = sub.and_then(|i| sub_mut(s, i)) {
             r.deferred = 1;
         }
-        return E_AGAIN;
+        return answer::RETRY;
     }
     if rc >= 0 {
         write_view_fence_out(&prefix[..plen], head, a);
@@ -4439,7 +4411,7 @@ fn change_value(slot: &super::state::BindingSlot) -> &[u8] {
 }
 
 /// The record bytes of the changes in `(since, cut]` under the prefix;
-/// `EOVERFLOW` when one of their keys is longer than a record can name.
+/// `OVERFLOW` when one of their keys is longer than a record can name.
 fn window_bytes(s: &ModuleState, prefix: &[u8], since: u64, cut: u64) -> Result<usize, i32> {
     use super::abi::contracts::storage::handle::STORAGE_KEY_MAX;
     use super::abi::contracts::storage::namespace::changes;
@@ -4452,7 +4424,7 @@ fn window_bytes(s: &ModuleState, prefix: &[u8], since: u64, cut: u64) -> Result<
             continue;
         }
         if slot.path_len as usize > STORAGE_KEY_MAX {
-            return Err(E_OVERFLOW);
+            return Err(answer::OVERFLOW);
         }
         n += changes::RECORD_FIXED_LEN + slot.path_len as usize + change_value(slot).len();
     }
@@ -4472,13 +4444,13 @@ unsafe fn delta_page(s: &ModuleState, prefix: &[u8], since: u64, out: &mut [u8])
     use super::abi::contracts::storage::namespace::changes;
     let head = s.bindings.change_seq();
     if since < s.bindings.change_horizon() || since > head {
-        return changes::write_lost(out).map_or(E_NOMEM, |n| n as i32);
+        return changes::write_lost(out).map_or(answer::NO_MEMORY, |n| n as i32);
     }
     let budget = out.len().saturating_sub(
         changes::HEAD_LEN + changes::TRAILER_FIXED_LEN + changes::REVISION_TOKEN_LEN,
     );
     let Some(mut w) = changes::PageWriter::new(out, changes::REVISION_TOKEN_LEN) else {
-        return E_NOMEM;
+        return answer::NO_MEMORY;
     };
     let total = match window_bytes(s, prefix, since, head) {
         Ok(n) => n,
@@ -4500,7 +4472,7 @@ unsafe fn delta_page(s: &ModuleState, prefix: &[u8], since: u64, out: &mut [u8])
     };
     if cut == since && total > 0 {
         // Not even the first change fits beside the trailer.
-        return E_NOMEM;
+        return answer::NO_MEMORY;
     }
     for k in 0..s.bindings.capacity() {
         let Some(slot) = s.bindings.slot_ref(k) else {
@@ -4515,13 +4487,13 @@ unsafe fn delta_page(s: &ModuleState, prefix: &[u8], since: u64, out: &mut [u8])
             changes::KIND_MODIFIED
         };
         if !w.push(slot.change_rev, kind, slot.path(), change_value(slot)) {
-            return E_NOMEM;
+            return answer::NO_MEMORY;
         }
     }
     let more = cut < head;
     let rest = if more { cut } else { head };
     w.finish(more, rest, &changes::revision_token(rest))
-        .map_or(E_NOMEM, |n| n as i32)
+        .map_or(answer::NO_MEMORY, |n| n as i32)
 }
 
 /// One page of a relist: every live entry under the prefix now — the
@@ -4529,7 +4501,7 @@ unsafe fn delta_page(s: &ModuleState, prefix: &[u8], since: u64, out: &mut [u8])
 /// order from just past `cursor`, Added with its value. `pinned` is the
 /// head when the relist began: the revision the final page hands back,
 /// so what changes while it pages is read again by the `CHANGES` that
-/// follows it. A snapshot read being fetched is `EAGAIN`.
+/// follows it. A snapshot read being fetched is `RETRY`.
 unsafe fn relist_page(
     s: &ModuleState,
     prefix: &[u8],
@@ -4546,15 +4518,15 @@ unsafe fn relist_page(
         STORAGE_KEY_MAX
     };
     if !cursor.is_empty() && (cursor.len() > CURSOR_MAX || !cursor.starts_with(prefix)) {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.syscalls.is_null() {
-        return E_INVAL;
+        return answer::INVALID;
     }
     // The trailer is kept for the longest token a page can end on: a
     // continuation naming its last key.
     let Some(mut w) = changes::PageWriter::new(out, 9 + CURSOR_MAX) else {
-        return E_NOMEM;
+        return answer::NO_MEMORY;
     };
     let mut last = [0u8; CURSOR_MAX];
     let mut last_len = 0usize;
@@ -4580,15 +4552,15 @@ unsafe fn relist_page(
         true
     });
     if overflow {
-        return E_OVERFLOW;
+        return answer::OVERFLOW;
     }
     let more = match walked {
         super::snapshot::SnapRead::Ready(more) => more,
-        super::snapshot::SnapRead::Pending => return E_AGAIN,
-        super::snapshot::SnapRead::Failed => return E_IO,
+        super::snapshot::SnapRead::Pending => return answer::RETRY,
+        super::snapshot::SnapRead::Failed => return answer::IO_FAILED,
     };
     if more && w.count() == 0 {
-        return E_NOMEM;
+        return answer::NO_MEMORY;
     }
     let done = if more {
         let mut t = [0u8; 9 + CURSOR_MAX];
@@ -4600,5 +4572,5 @@ unsafe fn relist_page(
     } else {
         w.finish(false, pinned, &changes::revision_token(pinned))
     };
-    done.map_or(E_NOMEM, |n| n as i32)
+    done.map_or(answer::NO_MEMORY, |n| n as i32)
 }

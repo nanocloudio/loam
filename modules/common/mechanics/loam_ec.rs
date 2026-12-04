@@ -20,11 +20,6 @@
 // Gauss-Jordan inversion (≤ 16³ byte-ops) plus a table-lookup
 // multiply per recovered byte.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 pub const MAX_SHARDS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,7 +255,7 @@ pub fn reconstruct(
 /// as BadParams rather than a panic.
 #[allow(
     clippy::needless_range_loop,
-    reason = "indexed loops keep the PIC build panic-free: iterator adapters and slice ranges pull core::panicking paths the bare-metal SDK does not carry"
+    reason = "Gauss-Jordan inversion reads and writes rows and columns of the matrix by index; that is the algorithm, and a range iterator pulls panic paths the PIC link lacks"
 )]
 fn invert(
     mat: &mut [[u8; MAX_SHARDS]; MAX_SHARDS],

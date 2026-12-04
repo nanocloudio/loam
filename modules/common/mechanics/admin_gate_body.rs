@@ -57,11 +57,6 @@
 // (loam_admin_wire), `limits`, `Crypto` (the capability verifier's
 // SHA-256 and Ed25519) and `sha256` (`sha256(data) -> [u8; 32]`).
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 use super::abi::contracts::mesh::capability as cap;
 use super::abi::contracts::net::{net_proto, peer_identity};
 use super::abi::contracts::storage::object::grant;
@@ -252,8 +247,11 @@ pub struct ModuleState {
 /// `net_in`/`net_out` it serves links only, and `port` 0 binds nothing.
 #[allow(
     clippy::too_many_arguments,
-    reason = "bounded no_std step functions pass explicit scalar params"
+    reason = "the gate's constructor: the ABI's state and table, the net and router channels, both link arrays, the port and the trusted roots, each one a parameter the shim decodes"
 )]
+/// # Safety
+/// `state_ptr` is null or points to `state_size` writable bytes that outlive the module, and
+/// `syscalls` is null or points to the runtime's syscall table, live for the module's whole life.
 pub unsafe fn module_new_impl(
     state_ptr: *mut u8,
     state_size: usize,
@@ -296,7 +294,7 @@ pub unsafe fn module_new_impl(
 /// length pull panic paths the PIC link does not carry.
 #[allow(
     clippy::manual_memcpy,
-    reason = "a slice copy of a runtime length pulls panic paths the PIC link does not carry"
+    reason = "the gate's put copies a runtime-length field into a frame by index: copy_from_slice of that length pulls panic paths the PIC link does not carry"
 )]
 fn put(dst: &mut [u8], src: &[u8]) {
     for i in 0..src.len() {
@@ -326,6 +324,9 @@ unsafe fn clock(s: &ModuleState) -> Option<cap::Clock> {
     cap::Clock::from_trusted(&rec)
 }
 
+/// # Safety
+/// `state_ptr` is null or points to the `ModuleState` a `module_new_*` call initialised, whose
+/// syscall table is still live.
 pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     if state_ptr.is_null() {
         return StepReturn::error(-1);

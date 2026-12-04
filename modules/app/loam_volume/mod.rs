@@ -1,8 +1,4 @@
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts the shared bodies and cores from modules/common whole; each shim drives a subset"
-)]
 
 // Loam's loam_volume PIC module: a `storage.block` source over one
 // Loam volume. Step body in
@@ -25,26 +21,22 @@ use fluxor_rt::*;
 use fluxor_sdk::crypto::sha256;
 
 #[path = "../../common/mechanics/loam_limits.rs"]
-mod limits;
+pub mod limits;
 
 #[path = "../../common/mechanics/loam_admin_wire.rs"]
-mod admin;
+pub mod admin;
 
 #[path = "../../common/mechanics/loam_body_wire.rs"]
-mod body_wire;
+pub mod body_wire;
 
 #[path = "../../common/mechanics/loam_volume_map_wire.rs"]
-mod map_wire;
+pub mod map_wire;
 
 #[path = "../../common/mechanics/admin_client.rs"]
-mod admin_client;
+pub mod admin_client;
 
-#[allow(
-    dead_code,
-    reason = "shared PIC body; each module shim drives a subset"
-)]
 #[path = "../../common/replicated/loam_volume_body.rs"]
-mod body;
+pub mod body;
 
 mod params_def {
     use super::body::{set_path, set_root, ModuleState};
@@ -90,10 +82,6 @@ pub const NET_IN_ACCEPTS_RECORD: usize = abi::contracts::net::datagram::TRANSPOR
 /// With `admin` set, `admin_out` carries one request fragment per
 /// `CMD_SEND`, what `tls.clear_in` accepts.
 pub const NET_OUT_MAX_RECORD: usize = 8197;
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// The module ABI's constructor: `state_ptr` points to `state_size`

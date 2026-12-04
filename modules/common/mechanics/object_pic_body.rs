@@ -13,6 +13,8 @@
 // Capacity profile — see namespace_pic_body.rs.
 use fluxor_rt::StepReturn;
 
+use fluxor_abi::answer;
+
 const ARENA_CAPACITY: usize = super::limits::OBJECT_SLOTS;
 /// One read holds the largest request record, so a request arriving
 /// one per buffer is never cut.
@@ -49,10 +51,10 @@ pub struct ModuleState {
     pub ticks: u32,
     pub ops_applied: u32,
     pub apply_errors: u32,
-    pub wal_fd: i32,
+    pub wal_file: i32,
     pub append_scratch: [u8; super::wal::APPEND_SCRATCH],
     /// Resumable WAL append. Owns the staged frame, so a device that
-    /// answers `E_AGAIN` costs a later step rather than an operation
+    /// answers `answer::RETRY` costs a later step rather than an operation
     /// refusal.
     pub appender: super::wal::WalAppender,
     /// A record has left `requests` and is staged for durability. It
@@ -68,6 +70,8 @@ pub struct ModuleState {
     pub boot: u8,
     /// A failed boot has been reported as this module's step error.
     pub boot_reported: u8,
+    /// The answer a failed boot stands for, reported as the step's error.
+    pub boot_answer: i32,
     /// The WAL's open (create + name fence), resumed across steps.
     pub opener: super::wal::WalOpener,
     /// The WAL's replay into the arena, resumed across steps. Its
@@ -93,12 +97,12 @@ pub const BOOT_FAILED: u8 = 3;
 /// work; a long log spans more steps rather than one long one.
 const WAL_REPLAY_PER_STEP: u32 = 64;
 
-/// What a failed WAL boot reports from the step, as `module_new` used
-/// to when it opened the WAL itself.
-const BOOT_FAILED_RC: i32 = -3;
-
 /// Channel-only init. No WAL — arena is the sole state and is lost
 /// across module re-creation.
+///
+/// # Safety
+/// `state_ptr` is null or points to `state_size` writable bytes that outlive the module, and
+/// `syscalls` is null or points to the runtime's syscall table, live for the module's whole life.
 pub unsafe fn module_new_impl(
     in_chan: i32,
     out_chan: i32,
@@ -113,6 +117,10 @@ pub unsafe fn module_new_impl(
 /// via the fluxor `fs` contract (creating it on first boot), replay its
 /// records into the arena, then leave the step body in durable-log
 /// mode.
+///
+/// # Safety
+/// `state_ptr` is null or points to `state_size` writable bytes that outlive the module, and
+/// `syscalls` is null or points to the runtime's syscall table, live for the module's whole life.
 pub unsafe fn module_new_with_wal_impl(
     in_chan: i32,
     out_chan: i32,
@@ -132,12 +140,15 @@ pub unsafe fn module_new_with_wal_impl(
 /// opened here: the open and the replay run from `module_step_impl`,
 /// which reads no request until both are done. A path that does not
 /// fit is refused now, since no later step could open it.
+///
+/// # Safety
+/// `state_ptr` is null or points to the `ModuleState` a `module_new_*` call initialised.
 pub unsafe fn begin_wal_boot(state_ptr: *mut u8, wal_path: &[u8]) -> i32 {
     if state_ptr.is_null() {
         return -1;
     }
     if wal_path.is_empty() || wal_path.len() > WAL_PATH_BUF {
-        return BOOT_FAILED_RC;
+        return answer::INVALID;
     }
     let s = &mut *(state_ptr as *mut ModuleState);
     for (d, b) in s.wal_path.iter_mut().zip(wal_path.iter()) {
@@ -147,28 +158,13 @@ pub unsafe fn begin_wal_boot(state_ptr: *mut u8, wal_path: &[u8]) -> i32 {
     begin_wal_boot_from_state(state_ptr)
 }
 
-/// See `namespace_pic_body::decode_wal_path_params`.
-pub unsafe fn decode_wal_path_params(
-    state_ptr: *mut u8,
-    params: *const u8,
-    params_len: usize,
-) -> i32 {
-    if state_ptr.is_null() {
-        return -22;
-    }
-    let s = &mut *(state_ptr as *mut ModuleState);
-    match super::wal::decode_wal_path(params, params_len, &mut s.wal_path) {
-        Ok(n) => {
-            s.wal_path_len = n as u16;
-            0
-        }
-        Err(()) => -22,
-    }
-}
-
 /// Arm the boot of the WAL named in `wal_path` (decoded from params);
 /// a module with no `wal_path` runs channel-only and boots at once.
 /// The open and the replay run from `module_step_impl`.
+///
+/// # Safety
+/// `state_ptr` is null or points to the `ModuleState` a `module_new_*` call initialised, whose
+/// syscall table is still live.
 pub unsafe fn begin_wal_boot_from_state(state_ptr: *mut u8) -> i32 {
     if state_ptr.is_null() {
         return -1;
@@ -183,8 +179,8 @@ pub unsafe fn begin_wal_boot_from_state(state_ptr: *mut u8) -> i32 {
         // abandoned open holds.
         s.opener.abandon(sys);
     }
-    s.wal_fd = -1;
-    // The appender's tail knowledge belongs to the previous fd.
+    s.wal_file = -1;
+    // The appender's tail knowledge belongs to the previous file.
     s.appender.reset();
     s.wal_staged = 0;
     s.replay.reset();
@@ -206,28 +202,29 @@ unsafe fn boot(s: &mut ModuleState, sys: &super::SyscallTable) -> bool {
         let path = core::slice::from_raw_parts(s.wal_path.as_ptr(), len);
         match s.opener.poll(sys, path, true) {
             super::wal::OpenPoll::Pending => return false,
-            super::wal::OpenPoll::Ready(fd) => {
-                s.wal_fd = fd;
+            super::wal::OpenPoll::Ready(file) => {
+                s.wal_file = file;
                 s.replay.reset();
                 s.replay_errors = 0;
                 s.boot = BOOT_REPLAY;
             }
             // `NameUnfenceable` lands here too: a WAL whose name a power
             // cut can erase carries no durability claim.
-            super::wal::OpenPoll::Failed(_) => {
+            super::wal::OpenPoll::Failed(e) => {
                 s.boot = BOOT_FAILED;
+                s.boot_answer = e.answer();
                 return true;
             }
         }
     }
     if s.boot == BOOT_REPLAY {
-        let fd = s.wal_fd;
+        let file = s.wal_file;
         let scratch = s.appender.idle_buffer();
         let objects = &mut s.objects;
         let replay_errors = &mut s.replay_errors;
         let polled = s
             .replay
-            .poll(sys, fd, scratch, WAL_REPLAY_PER_STEP, |payload| {
+            .poll(sys, file, scratch, WAL_REPLAY_PER_STEP, |payload| {
                 if apply_to_arena(objects, payload).is_err() {
                     *replay_errors = replay_errors.wrapping_add(1);
                 }
@@ -243,10 +240,11 @@ unsafe fn boot(s: &mut ModuleState, sys: &super::SyscallTable) -> bool {
             // A log that could not be read back holds records the arena
             // lacks; mutating on top of it would ack against a state the
             // next boot does not reproduce.
-            super::wal::ReplayPoll::Failed(_) => {
-                let _ = super::wal::wal_close(sys, fd);
-                s.wal_fd = -1;
+            super::wal::ReplayPoll::Failed(e) => {
+                let _ = super::wal::wal_close(sys, file);
+                s.wal_file = -1;
                 s.boot = BOOT_FAILED;
+                s.boot_answer = e.answer();
             }
         }
     }
@@ -281,7 +279,7 @@ unsafe fn init_state(
     s.apply_errors = 0;
     s.req_asm_len = 0;
     s.req_resyncing = 0;
-    s.wal_fd = -1;
+    s.wal_file = -1;
     s.wal_staged = 0;
     core::ptr::write_bytes(
         core::ptr::addr_of_mut!(s.appender) as *mut u8,
@@ -359,6 +357,9 @@ pub(super) fn reply_for(fault: ApplyFault) -> u8 {
     }
 }
 
+/// # Safety
+/// `state_ptr` is null or points to the `ModuleState` a `module_new_*` call initialised, whose
+/// syscall table is still live.
 pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     if state_ptr.is_null() {
         return StepReturn::error(-1);
@@ -379,7 +380,7 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     }
     if s.boot == BOOT_FAILED && s.boot_reported == 0 {
         s.boot_reported = 1;
-        return StepReturn::error(BOOT_FAILED_RC);
+        return StepReturn::error(s.boot_answer);
     }
 
     // An owed answer owns the step until the channel takes it. The
@@ -394,7 +395,7 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     // describes has left `requests` and no other work may overtake
     // it, reuse the frame buffer, or acknowledge ahead of it.
     if s.wal_staged != 0 {
-        match s.appender.poll(syscalls, s.wal_fd) {
+        match s.appender.poll(syscalls, s.wal_file) {
             super::wal::AppendState::Pending => return StepReturn::Continue,
             super::wal::AppendState::Durable => resolve_staged(s, syscalls, true),
             _ => resolve_staged(s, syscalls, false),
@@ -489,7 +490,7 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         // as never having had one: the arena would mutate with no
         // durable backing while the ack claimed otherwise. Refuse
         // until an open succeeds again.
-        if s.wal_fd < 0 && s.wal_path_len > 0 {
+        if s.wal_file < 0 && s.wal_path_len > 0 {
             s.apply_errors = s.apply_errors.wrapping_add(1);
             let nak = [0xFFu8];
             let _ = s.reply.send(syscalls.channel_write, s.out_chan, &nak);
@@ -500,8 +501,8 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         // A device that has accepted the frame but not finished it
         // leaves the record staged and the step returns; the arena
         // and the ack wait for the fence.
-        if s.wal_fd >= 0 {
-            match s.appender.begin(syscalls, s.wal_fd, bytes) {
+        if s.wal_file >= 0 {
+            match s.appender.begin(syscalls, s.wal_file, bytes) {
                 super::wal::AppendState::Durable => {}
                 super::wal::AppendState::Pending => {
                     s.wal_staged = 1;

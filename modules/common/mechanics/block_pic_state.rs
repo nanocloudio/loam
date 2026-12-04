@@ -2,11 +2,6 @@
 // allocation high-water marks. No actual block bytes here — those
 // belong to the body provider or a block-device implementation.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VolumeSlot {
     pub volume_id_hash: u64,
@@ -122,7 +117,7 @@ impl<const N: usize> PicBlockState<N> {
 
     #[allow(
         clippy::manual_find,
-        reason = "an explicit scan keeps the PIC build panic-free: iterator adapters pull core::panicking paths the bare-metal SDK does not carry"
+        reason = "the volume lookup decides by the id bytes under the hash; a loop because Iterator::find pulls panic paths the PIC link does not carry"
     )]
     pub fn lookup(&self, volume_id: &[u8]) -> Option<&VolumeSlot> {
         let h = fnv1a64(volume_id);

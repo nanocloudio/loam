@@ -112,7 +112,7 @@ pub struct JoinSlot {
     pub digest_set: u8,
     pub attempt: u8, // GET/HEAD: ranked-target cursor
     pub target_count: u8,
-    pub last_errno: u8, // most recent downstream NAK errno
+    pub last_errno: u8, // most recent downstream NAK answer
     pub gen: u16,       // incarnation stamp (stale-response guard)
     pub not_found_mask: u16,
     pub present_mask: u16, // SCRUB_PROBE: ranked indices that HeadResp'd
@@ -221,8 +221,11 @@ pub struct ModuleState {
 /// replaces it.
 #[allow(
     clippy::too_many_arguments,
-    reason = "bounded no_std step functions pass explicit scalar params"
+    reason = "the fan-out router's constructor takes its upstream, FleetEpoch and per-member channels, the replica count and scrub interval, and the ABI's state and table; one call site, in the module shim"
 )]
+/// # Safety
+/// `state_ptr` is null or points to `state_size` writable bytes that outlive the module, and
+/// `syscalls` is null or points to the runtime's syscall table, live for the module's whole life.
 pub unsafe fn module_new_impl(
     up_in_chan: i32,
     up_out_chan: i32,
@@ -269,6 +272,9 @@ pub unsafe fn module_new_impl(
 }
 
 /// Replace the cached fleet snapshot. Members are member slot indices.
+///
+/// # Safety
+/// `state_ptr` points to the `ModuleState` a `module_new_*` call initialised.
 pub unsafe fn set_fleet(state_ptr: *mut u8, epoch: u64, members: &[u8]) {
     let s = &mut *(state_ptr as *mut ModuleState);
     let take = members.len().min(MAX_FLEET);
@@ -328,6 +334,9 @@ unsafe fn free_join(s: &mut ModuleState, idx: u16) {
     }
 }
 
+/// # Safety
+/// `state_ptr` is null or points to the `ModuleState` a `module_new_*` call initialised, whose
+/// syscall table is still live.
 pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     if state_ptr.is_null() {
         return StepReturn::error(-1);
@@ -521,7 +530,7 @@ unsafe fn rank_targets(
 
 #[allow(
     clippy::needless_range_loop,
-    reason = "indexed loops keep the PIC build panic-free: iterator adapters and slice ranges pull core::panicking paths the bare-metal SDK does not carry"
+    reason = "the replicated PUT indexes its ranked targets and per-member channels together; iterator adapters over them pull panic paths the PIC link lacks"
 )]
 unsafe fn handle_put(s: &mut ModuleState, syscalls: &super::SyscallTable, bytes: &[u8]) {
     let body = match super::body_wire::decode_put_req(bytes) {
@@ -591,7 +600,7 @@ unsafe fn handle_put(s: &mut ModuleState, syscalls: &super::SyscallTable, bytes:
 /// and the ack echoes the key instead of a computed digest.
 #[allow(
     clippy::needless_range_loop,
-    reason = "indexed loops keep the PIC build panic-free: iterator adapters and slice ranges pull core::panicking paths the bare-metal SDK does not carry"
+    reason = "the keyed PUT ranks by the request's own key and indexes targets and member channels together, by index for the same PIC-link reason as handle_put"
 )]
 unsafe fn handle_put_keyed(s: &mut ModuleState, syscalls: &super::SyscallTable, bytes: &[u8]) {
     let (key_bytes, blob) = match super::body_wire::decode_put_keyed_req(bytes) {
@@ -719,7 +728,7 @@ unsafe fn handle_read(s: &mut ModuleState, syscalls: &super::SyscallTable, bytes
 /// Dispatch a digest-walk join's current attempt ([op][digest] to
 /// `targets[attempt]`), skipping past targets that can't even be
 /// dispatched to. Used by client GET/HEAD fallback (exhaustion =
-/// upstream NAK carrying the last downstream errno) and by scrub
+/// upstream NAK carrying the last downstream answer) and by scrub
 /// fetches (exhaustion = counted, nothing upstream).
 unsafe fn advance_read(s: &mut ModuleState, syscalls: &super::SyscallTable, join_idx: u16) {
     loop {
@@ -792,7 +801,7 @@ unsafe fn advance_read(s: &mut ModuleState, syscalls: &super::SyscallTable, join
 /// delete would leave the blob live on the secondaries forever.
 #[allow(
     clippy::needless_range_loop,
-    reason = "indexed loops keep the PIC build panic-free: iterator adapters and slice ranges pull core::panicking paths the bare-metal SDK does not carry"
+    reason = "DELETE fans out over the whole ranked replica set by index, so the loop needs no iterator adapter the PIC link cannot resolve"
 )]
 unsafe fn handle_delete(s: &mut ModuleState, syscalls: &super::SyscallTable, bytes: &[u8]) {
     if bytes.len() < 1 + super::body_wire::DIGEST_LEN {
@@ -924,7 +933,7 @@ unsafe fn abort_stream_members(s: &mut ModuleState, syscalls: &super::SyscallTab
 /// open a session on every member.
 #[allow(
     clippy::needless_range_loop,
-    reason = "indexed loops keep the PIC build panic-free: iterator adapters and slice ranges pull core::panicking paths the bare-metal SDK does not carry"
+    reason = "WOPEN opens a session on each ranked member by index into the target and session tables, kept indexed so no core::panicking path is linked"
 )]
 unsafe fn handle_stream_open(s: &mut ModuleState, syscalls: &super::SyscallTable, bytes: &[u8]) {
     let (digest_bytes, total_len) = match super::body_wire::decode_wopen_req(bytes) {
@@ -1613,7 +1622,7 @@ unsafe fn scrub_apply_scan(
 /// HEAD-probe every ranked replica of `digest`.
 #[allow(
     clippy::needless_range_loop,
-    reason = "indexed loops keep the PIC build panic-free: iterator adapters and slice ranges pull core::panicking paths the bare-metal SDK does not carry"
+    reason = "the scrub probe HEADs each ranked replica by index into the probe table, kept indexed so no core::panicking path is linked"
 )]
 unsafe fn scrub_spawn_probe(
     s: &mut ModuleState,

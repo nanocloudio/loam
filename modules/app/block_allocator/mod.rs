@@ -2,10 +2,6 @@
 // Loam's block_allocator PIC module. See `namespace_router/mod.rs`
 // for the WAL + TLV param plumbing pattern; this module follows the
 // same shape with the block-plane wire and arena.
-#![allow(
-    dead_code,
-    reason = "mounts the shared bodies and cores from modules/common whole; each shim drives a subset"
-)]
 use core::ffi::c_void;
 
 use abi::SyscallTable;
@@ -14,32 +10,28 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/mechanics/loam_hash.rs"]
-mod hash;
+pub mod hash;
 
 #[path = "../../common/mechanics/loam_limits.rs"]
-mod limits;
+pub mod limits;
 
 #[path = "../../common/mechanics/reply_out.rs"]
-mod reply_out;
+pub mod reply_out;
 
 #[path = "../../common/mechanics/fs_names.rs"]
-mod fs_names;
+pub mod fs_names;
 
 #[path = "../../common/mechanics/loam_block_wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/mechanics/block_pic_state.rs"]
-mod state;
+pub mod state;
 
 #[path = "../../common/mechanics/wal_io.rs"]
-mod wal;
+pub mod wal;
 
-#[allow(
-    dead_code,
-    reason = "shared PIC body; each module shim drives a subset"
-)]
 #[path = "../../common/mechanics/block_pic_body.rs"]
-mod body;
+pub mod body;
 
 mod params_def {
     use super::body::{ModuleState, WAL_PATH_BUF};
@@ -60,10 +52,6 @@ mod params_def {
 }
 
 fluxor_rt::module_facts! { state: body::ModuleState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// The module ABI's constructor: `state_ptr` points to `state_size`
@@ -87,10 +75,11 @@ pub unsafe extern "C" fn module_new(
         if rc != 0 {
             return rc;
         }
-        let rc = body::decode_wal_path_params(state_ptr, params, params_len);
-        if rc != 0 {
-            return rc;
-        }
+        params_def::parse_tlv(
+            &mut *(state_ptr as *mut body::ModuleState),
+            params,
+            params_len,
+        );
         // Arms the WAL's open and replay; the steps run them, since no
         // `fs` call may wait on the device inside this constructor.
         body::begin_wal_boot_from_state(state_ptr)

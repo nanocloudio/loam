@@ -202,8 +202,11 @@ pub struct ModuleState {
 /// geometry. The fleet starts as every wired member at epoch 1.
 #[allow(
     clippy::too_many_arguments,
-    reason = "bounded no_std step functions pass explicit scalar params"
+    reason = "the EC router's constructor takes its upstream, FleetEpoch and per-member channels, the k+m geometry and scrub interval, and the ABI's state and table; one call site, in the module shim"
 )]
+/// # Safety
+/// `state_ptr` is null or points to `state_size` writable bytes that outlive the module, and
+/// `syscalls` is null or points to the runtime's syscall table, live for the module's whole life.
 pub unsafe fn module_new_impl(
     up_in_chan: i32,
     up_out_chan: i32,
@@ -252,12 +255,18 @@ pub unsafe fn module_new_impl(
 }
 
 /// Enable or adjust scrub after setup traffic.
+///
+/// # Safety
+/// `state_ptr` points to the `ModuleState` a `module_new_*` call initialised.
 pub unsafe fn set_scrub_interval(state_ptr: *mut u8, interval: u32) {
     let s = &mut *(state_ptr as *mut ModuleState);
     s.scrub_interval = interval;
 }
 
 /// Replace the cached fleet snapshot. Members are member slot indices.
+///
+/// # Safety
+/// `state_ptr` points to the `ModuleState` a `module_new_*` call initialised.
 pub unsafe fn set_fleet(state_ptr: *mut u8, epoch: u64, members: &[u8]) {
     let s = &mut *(state_ptr as *mut ModuleState);
     let take = members.len().min(MAX_FLEET);
@@ -350,6 +359,9 @@ unsafe fn rank_targets(
     }
 }
 
+/// # Safety
+/// `state_ptr` is null or points to the `ModuleState` a `module_new_*` call initialised, whose
+/// syscall table is still live.
 pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     if state_ptr.is_null() {
         return StepReturn::error(-1);
@@ -511,7 +523,7 @@ unsafe fn answer_join(
 
 #[allow(
     clippy::needless_range_loop,
-    reason = "indexed loops keep the PIC build panic-free: iterator adapters and slice ranges pull core::panicking paths the bare-metal SDK does not carry"
+    reason = "the EC PUT walks its k+m shard and member tables by index: an iterator adapter or slice range here pulls core::panicking paths the bare-metal SDK does not carry"
 )]
 unsafe fn handle_put(s: &mut ModuleState, syscalls: &super::SyscallTable, bytes: &[u8]) {
     let body = match super::body_wire::decode_put_req(bytes) {

@@ -54,11 +54,6 @@
 //
 // Opcode 0 is reserved (so a zeroed buffer is not a valid record).
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 use core::convert::TryInto;
 
 // Channel-wire operation set for the `storage.namespace` surface.
@@ -251,8 +246,7 @@ pub enum WireError {
 /// bind is always byte-comparable and always listable.
 #[allow(
     unused_imports,
-    reason = "re-exported so a consumer can ask this wire what it accepts; \
-              the wire itself now delegates the check to loam_limits"
+    reason = "the namespace wire re-exports the key ceilings for its consumers' buffer checks; the wire's own key check delegates to loam_limits"
 )]
 pub use super::limits::{MAX_OBJECT_ID, MAX_PATH, MAX_ROOT};
 
@@ -284,7 +278,7 @@ const BIND_HDR: usize = 1 + 2 + 2 + 2 + 1 + 8 + 8 + 8 + 1 + 8 + 1 + 1 + 8 + 1;
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "bounded no_std step functions pass explicit scalar params"
+    reason = "Bind's encoder takes one argument per field of the record (key, kind, revision, metadata, condition, expected revision); a struct would restate the wire layout"
 )]
 pub fn encode_bind(
     dst: &mut [u8],
@@ -451,10 +445,6 @@ fn decode_bind_fields(src: &[u8]) -> Result<DecodedBind<'_>, WireError> {
 
 /// Encode the record that reinstates one arena entry in a rotated log: a
 /// bind's shape, under its own opcode, whose kind may be a tombstone.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "bounded no_std step functions pass explicit scalar params"
-)]
 pub fn encode_binding_restore(
     dst: &mut [u8],
     namespace_root: &[u8],

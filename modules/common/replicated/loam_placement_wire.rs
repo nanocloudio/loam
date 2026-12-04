@@ -45,11 +45,6 @@
 // is removed from the FleetUpdate, not flagged inline. This keeps
 // the consumer-side `Fleet` snapshot tiny.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 use core::convert::TryInto;
 
 pub const OP_FLEET_EPOCH: u8 = 0x60;

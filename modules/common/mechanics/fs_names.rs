@@ -1,8 +1,10 @@
+use fluxor_abi::answer;
+
 // Durable name publication over the fluxor `fs` contract. no_std.
 //
 // `FSYNC` fences a file's bytes and its own size metadata. It never
 // publishes the directory entry that lets a later mount FIND the file,
-// so an artefact fsynced through its FD alone has durable bytes
+// so an artefact fsynced through its file alone has durable bytes
 // reachable by no durable name: after a power cut it may be absent, or
 // present with its old contents. Closing that gap is a separate fence,
 // and the contract offers two shapes for it —
@@ -26,11 +28,6 @@
 // depth: some includers mount it beside themselves, others mount it
 // from inside another shared file.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 /// The kernel's provider dispatch entry point, taken by pointer so
 /// this file names no type from its includer's module tree.
 pub type ProviderCall = unsafe extern "C" fn(i32, u32, *mut u8, usize, *mut u8, usize) -> i32;
@@ -52,7 +49,7 @@ pub const CAP_FSYNC_NAME: u32 = crate::abi::contracts::storage::fs::caps::FSYNC_
 /// The provider's capability bitmap, or `None` when it did not answer.
 ///
 /// The two must not be conflated. A provider whose backing volume has not
-/// finished attaching answers `EAGAIN`, because a capability can depend on
+/// finished attaching answers `RETRY`, because a capability can depend on
 /// the volume rather than the provider — `fat32` derives `RENAME` from the
 /// mounted volume's reserved-sector geometry. Reading that as an empty
 /// bitmap is fail-closed for one call and a permanent downgrade for a caller
@@ -61,6 +58,9 @@ pub const CAP_FSYNC_NAME: u32 = crate::abi::contracts::storage::fs::caps::FSYNC_
 /// nothing to distinguish that from a backend which genuinely cannot.
 ///
 /// So: `None` means ask again, and a caller must not record it.
+///
+/// # Safety
+/// `call` is the runtime's `provider_call` entry.
 pub unsafe fn caps(call: ProviderCall) -> Option<u32> {
     let mut out = [0u8; crate::abi::kernel_abi::caps_word::LEN];
     if call(
@@ -78,20 +78,11 @@ pub unsafe fn caps(call: ProviderCall) -> Option<u32> {
     }
 }
 
-/// `EAGAIN`: not now, nothing consumed — ask again on a later step,
-/// with any arguments.
-pub const EAGAIN: i32 = -11;
-/// `EINPROGRESS`: taken, not yet decided — re-ask on a later step with
-/// the byte-identical request; that later answer is the decision.
-pub const EINPROGRESS: i32 = -36;
-/// `ENOENT`: no such entry.
-pub const ENOENT: i32 = -2;
-
-/// True when `rc` is not an answer yet: `EAGAIN` or `EINPROGRESS`.
+/// True when `rc` is not an answer yet: `RETRY` or `IN_PROGRESS`.
 /// Neither is ever a failure, an end of data, or an absence. A caller
-/// holding an `EINPROGRESS` keeps its exact request and re-asks it.
+/// holding an `IN_PROGRESS` keeps its exact request and re-asks it.
 pub const fn pending(rc: i32) -> bool {
-    rc == EAGAIN || rc == EINPROGRESS
+    rc == answer::RETRY || rc == answer::IN_PROGRESS
 }
 
 /// Fence the directory entry the provider last minted for `path` —
@@ -101,6 +92,9 @@ pub const fn pending(rc: i32) -> bool {
 /// Answers the provider's rc: `>= 0` once the entry is durable,
 /// [`pending`] while it is not decided (re-ask with the same `path` on a
 /// later step), any other negative a failure.
+///
+/// # Safety
+/// `call` is the runtime's `provider_call` entry.
 pub unsafe fn fsync_name(call: ProviderCall, path: &[u8]) -> i32 {
     call(
         -1,
@@ -137,7 +131,10 @@ pub const RENAME_ARG_LEN: usize = RENAME_FRAMING + RENAME_PATHS_MAX;
 /// Answers the provider's rc, as [`fsync_name`]: `>= 0` once both parent
 /// directories are durable, [`pending`] while undecided (re-ask with the
 /// same `src` and `dst`, which frame the same bytes), any other negative
-/// a failure. A pair longer than [`RENAME_PATHS_MAX`] is `EINVAL`.
+/// a failure. A pair longer than [`RENAME_PATHS_MAX`] is `INVALID`.
+///
+/// # Safety
+/// `call` is the runtime's `provider_call` entry.
 pub unsafe fn rename(call: ProviderCall, src: &[u8], dst: &[u8]) -> i32 {
     let mut arg = [0u8; RENAME_ARG_LEN];
     let needed = RENAME_FRAMING + src.len() + dst.len();
@@ -164,8 +161,11 @@ pub unsafe fn rename(call: ProviderCall, src: &[u8], dst: &[u8]) -> i32 {
 /// after a power cut.
 ///
 /// Answers the provider's rc, as [`fsync_name`]: `>= 0` removed,
-/// [`pending`] undecided (re-ask with the same `path`), `ENOENT` already
+/// [`pending`] undecided (re-ask with the same `path`), `NOT_FOUND` already
 /// gone, any other negative a failure.
+///
+/// # Safety
+/// `call` is the runtime's `provider_call` entry.
 pub unsafe fn unlink(call: ProviderCall, path: &[u8]) -> i32 {
     call(
         -1,
@@ -178,12 +178,15 @@ pub unsafe fn unlink(call: ProviderCall, path: &[u8]) -> i32 {
 }
 
 /// Whether `path` still resolves: `Some(true)` it does, `Some(false)` it
-/// does not, `None` not known yet — the provider answered `EAGAIN`, and
+/// does not, `None` not known yet — the provider answered `RETRY`, and
 /// the caller asks again on a later step. Tells "already gone" from
-/// "could not remove" without depending on a provider's errno mapping
+/// "could not remove" without depending on a provider's answer mapping
 /// beyond that: a pending answer is never read as absence.
+///
+/// # Safety
+/// `call` is the runtime's `provider_call` entry.
 pub unsafe fn name_present(call: ProviderCall, path: &[u8]) -> Option<bool> {
-    let fd = call(
+    let file = call(
         -1,
         FS_OPEN,
         path.as_ptr() as *mut u8,
@@ -191,14 +194,14 @@ pub unsafe fn name_present(call: ProviderCall, path: &[u8]) -> Option<bool> {
         core::ptr::null_mut(),
         0,
     );
-    if pending(fd) {
+    if pending(file) {
         return None;
     }
-    if fd < 0 {
+    if file < 0 {
         return Some(false);
     }
     let _ = call(
-        fd,
+        file,
         FS_CLOSE,
         core::ptr::null_mut(),
         0,

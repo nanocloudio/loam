@@ -22,11 +22,6 @@
 // from the channel's point of view and must not be re-sent, so `sent`
 // tracks how much of the answer has landed.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 /// The kernel's channel-write entry point, taken by pointer so this
 /// file names no type from its includer's module tree.
 pub type ChannelWrite = unsafe extern "C" fn(i32, *const u8, usize) -> i32;

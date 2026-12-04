@@ -38,21 +38,21 @@
 // same log order, and every `HEAD` reports the binding's.
 //
 // A dispatch returns now and answers when the gate has: writes answer
-// `EINPROGRESS` and reads `EAGAIN` until then, and the caller asks
+// `IN_PROGRESS` and reads `RETRY` until then, and the caller asks
 // again. An ask is recognised by who asked and what it names, so asking
 // again is a second look at the same request, never a second request.
 // `PUT_STREAMED_OPEN` and `PUT_STREAMED_WRITE` decide inside the call.
 //
-// The spool is fs work, and no fs call waits: each answers now, `EAGAIN`
-// (ask again), or `EINPROGRESS` (taken; ask again, byte-identical). A
+// The spool is fs work, and no fs call waits: each answers now, `RETRY`
+// (ask again), or `IN_PROGRESS` (taken; ask again, byte-identical). A
 // spool's sequence — clear a stale file of its name, create it, write it,
 // rewind it, read it back, remove it — is therefore a state held with it
 // (`Spool`) that the step resumes where it stopped. `PUT_STREAMED_OPEN`
 // answers its handle while the file is still being made; the bytes a
 // write hands over before the file can take them wait in the module's
 // spill, in order. A write the file and the spill both cannot take now
-// answers `EAGAIN` with nothing taken. `PUT_STREAMED_COMMIT` answers
-// `EINPROGRESS` meanwhile, as it does for the gate. The spool is scratch
+// answers `RETRY` with nothing taken. `PUT_STREAMED_COMMIT` answers
+// `IN_PROGRESS` meanwhile, as it does for the gate. The spool is scratch
 // the upload reads back on this node; nothing relies on it surviving a
 // crash, so it is never fenced.
 //
@@ -65,17 +65,12 @@
 // (loam_admin_wire), `body_wire`, `hash`, `limits`, `Sha256` and
 // `sha256` (the SDK's SHA-256).
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included body; each includer drives a subset"
-)]
-
 use super::abi::contracts::mesh::capability as cap;
 use super::abi::contracts::storage::object as obj;
 use super::admin as aw;
 use fluxor_rt::StepReturn;
 
-pub const CONTRACT_STORAGE_OBJECT: u32 = super::abi::registry::storage_object::ID as u32;
+use fluxor_abi::answer;
 
 const GRANTS: usize = super::limits::OBJECT_GRANTS;
 const PENDING: usize = super::limits::OBJECT_PENDING;
@@ -116,22 +111,6 @@ const _: () = assert!(
         && obj::hold::SET == aw::RETAIN_HOLD_SET
         && obj::hold::CLEAR == aw::RETAIN_HOLD_CLEAR
 );
-
-// errno
-const E_NOENT: i32 = -2;
-const E_IO: i32 = -5;
-const E_NXIO: i32 = -6;
-const E_AGAIN: i32 = -11;
-const E_NOMEM: i32 = -12;
-const E_ACCES: i32 = -13;
-const E_BUSY: i32 = -16;
-const E_EXIST: i32 = -17;
-const E_INVAL: i32 = -22;
-const E_NOSPC: i32 = -28;
-const E_INPROGRESS: i32 = -36;
-const E_NOSYS: i32 = -38;
-const E_OVERFLOW: i32 = -75;
-const E_RETAINED: i32 = super::abi::kernel_abi::errno::ERETAINED;
 
 // fs
 const FS_READ: u32 = super::abi::registry::fs::READ;
@@ -279,7 +258,7 @@ pub struct Spool {
     pub doomed: u8,
     /// Holds the module's spill.
     pub spill: u8,
-    pub fd: i32,
+    pub file: i32,
     pub name: [u8; SPOOL_NAME_MAX],
     pub len: u16,
 }
@@ -483,10 +462,6 @@ fn eq(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?]))
-}
-
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes([
         *b.get(at)?,
@@ -494,12 +469,6 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
         *b.get(at + 2)?,
         *b.get(at + 3)?,
     ]))
-}
-
-fn u64_at(b: &[u8], at: usize) -> Option<u64> {
-    let lo = u32_at(b, at)? as u64;
-    let hi = u32_at(b, at + 4)? as u64;
-    Some(lo | (hi << 32))
 }
 
 /// The SHA-256 a scope's object is computed with.
@@ -535,7 +504,7 @@ pub unsafe fn module_new_impl(
         return -2;
     }
     if spool_dir.is_empty() || spool_dir.len() > SPOOL_DIR_MAX {
-        return E_INVAL;
+        return answer::INVALID;
     }
     core::ptr::write_bytes(state_ptr, 0, state_size);
     let s = &mut *(state_ptr as *mut ModuleState);
@@ -546,12 +515,12 @@ pub unsafe fn module_new_impl(
     s.spool_dir_len = spool_dir.len() as u16;
     let mut i = 0;
     while i < STREAMS {
-        s.streams[i].spool.fd = -1;
+        s.streams[i].spool.file = -1;
         i += 1;
     }
     let mut i = 0;
     while i < PENDING {
-        s.ops[i].spool.fd = -1;
+        s.ops[i].spool.file = -1;
         i += 1;
     }
     0
@@ -697,31 +666,31 @@ fn nibble(c: u8) -> Option<u8> {
     }
 }
 
-/// The admin status a write answered, as the contract's errno.
+/// The admin status a write answered, as the contract's answer.
 fn write_errno(status: u8) -> i32 {
     match status {
         aw::STATUS_OK => 0,
-        aw::STATUS_EXISTS => E_EXIST,
-        aw::STATUS_CONFLICT => E_AGAIN,
-        aw::STATUS_NOT_FOUND => E_NXIO,
-        aw::STATUS_BUSY => E_BUSY,
-        aw::STATUS_QUOTA => E_NOSPC,
-        aw::STATUS_FORBIDDEN => E_ACCES,
-        aw::STATUS_RETAINED => E_RETAINED,
-        _ => E_IO,
+        aw::STATUS_EXISTS => answer::EXISTS,
+        aw::STATUS_CONFLICT => answer::RETRY,
+        aw::STATUS_NOT_FOUND => answer::NOT_FOUND,
+        aw::STATUS_BUSY => answer::BUSY,
+        aw::STATUS_QUOTA => answer::NO_SPACE,
+        aw::STATUS_FORBIDDEN => answer::DENIED,
+        aw::STATUS_RETAINED => answer::RETAINED,
+        _ => answer::IO_FAILED,
     }
 }
 
-/// The admin status a read answered, as the contract's errno.
+/// The admin status a read answered, as the contract's answer.
 fn read_errno(status: u8) -> i32 {
     match status {
         aw::STATUS_OK => 0,
-        aw::STATUS_NOT_FOUND => E_NXIO,
-        aw::STATUS_BUSY => E_BUSY,
-        aw::STATUS_FORBIDDEN => E_ACCES,
+        aw::STATUS_NOT_FOUND => answer::NOT_FOUND,
+        aw::STATUS_BUSY => answer::BUSY,
+        aw::STATUS_FORBIDDEN => answer::DENIED,
         // A pinned read whose key was rebound mid-read.
-        aw::STATUS_CONFLICT => E_IO,
-        _ => E_IO,
+        aw::STATUS_CONFLICT => answer::IO_FAILED,
+        _ => answer::IO_FAILED,
     }
 }
 
@@ -743,7 +712,7 @@ fn write_fence(arg: &mut [u8], fence: &[u8]) {
 // ── Grants ─────────────────────────────────────────────────────────────────
 
 /// The grant `handle` names for `owner`, admitted for `need` on `key`
-/// (a key, or a listing prefix): its index, or the errno refusing it.
+/// (a key, or a listing prefix): its index, or the answer refusing it.
 unsafe fn admit(
     s: &ModuleState,
     handle: i32,
@@ -753,14 +722,14 @@ unsafe fn admit(
 ) -> Result<usize, i32> {
     let (kind, gen, i) = handle_parts(handle);
     if handle < 0 || kind != KIND_GRANT || i >= GRANTS {
-        return Err(E_ACCES);
+        return Err(answer::DENIED);
     }
     let g = &s.grants[i];
     if g.state != G_GRANTED || g.collected == 0 || !gen_is(g.gen, gen) || g.owner != owner {
-        return Err(E_ACCES);
+        return Err(answer::DENIED);
     }
     if !grant_live(s, i) {
-        return Err(E_ACCES);
+        return Err(answer::DENIED);
     }
     let need = if write {
         cap::perm::SEND_COMMAND
@@ -768,10 +737,10 @@ unsafe fn admit(
         cap::perm::READ_STATE
     };
     if g.permissions & need != need {
-        return Err(E_ACCES);
+        return Err(answer::DENIED);
     }
     if !obj::grant::in_scope(&g.scope[..g.scope_len as usize], key) {
-        return Err(E_ACCES);
+        return Err(answer::DENIED);
     }
     Ok(i)
 }
@@ -792,7 +761,7 @@ unsafe fn present(s: &mut ModuleState, owner: Owner, arg: &mut [u8], chain: &[u8
             put(&mut scope_buf, sc);
             sc.len()
         }
-        _ => return E_INVAL,
+        _ => return answer::INVALID,
     };
     let scope = &scope_buf[..scope_len];
     arg[obj::grant::REFUSAL_AT] = 0;
@@ -812,7 +781,7 @@ unsafe fn present(s: &mut ModuleState, owner: Owner, arg: &mut [u8], chain: &[u8
                     free_grant(s, i);
                     rc
                 }
-                _ => E_AGAIN,
+                _ => answer::RETRY,
             };
         }
         i += 1;
@@ -824,7 +793,7 @@ unsafe fn present(s: &mut ModuleState, owner: Owner, arg: &mut [u8], chain: &[u8
         i += 1;
     }
     if i == GRANTS {
-        return E_NOMEM;
+        return answer::NO_MEMORY;
     }
     let gen = next_gen(s);
     let now = s.now_ms;
@@ -844,7 +813,7 @@ unsafe fn present(s: &mut ModuleState, owner: Owner, arg: &mut [u8], chain: &[u8
     g.permissions = 0;
     g.not_after = 0;
     g.decided_ms = now;
-    E_AGAIN
+    answer::RETRY
 }
 
 /// Release grant `i`; the gate's session ends when the outbox can say so.
@@ -880,7 +849,7 @@ fn grant_answered(s: &mut ModuleState, i: usize, payload: &[u8]) {
             }
             _ => {
                 g.state = G_REFUSED;
-                g.result = E_ACCES;
+                g.result = answer::DENIED;
                 g.refusal = cap::Refusal::ObjectMismatch as u8;
             }
         }
@@ -889,9 +858,9 @@ fn grant_answered(s: &mut ModuleState, i: usize, payload: &[u8]) {
     g.state = G_REFUSED;
     g.refusal = payload[5];
     g.result = if status == cap::status::GRANTS_FULL {
-        E_NOMEM
+        answer::NO_MEMORY
     } else {
-        E_ACCES
+        answer::DENIED
     };
 }
 
@@ -1035,11 +1004,11 @@ pub unsafe fn provider_dispatch_impl(
     data_len: usize,
 ) -> i32 {
     if state_ptr.is_null() {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let s = &mut *(state_ptr as *mut ModuleState);
     if s.syscalls.is_null() {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let a: &mut [u8] = if arg.is_null() || arg_len == 0 {
         &mut []
@@ -1065,7 +1034,7 @@ pub unsafe fn provider_dispatch_impl(
     }
     s.now_ms = now_ms(s);
     let Some(owner) = caller(s) else {
-        return E_ACCES;
+        return answer::DENIED;
     };
     match opcode {
         obj::PRESENT => present(s, owner, a, d),
@@ -1081,7 +1050,7 @@ pub unsafe fn provider_dispatch_impl(
         obj::PUT_STREAMED_WRITE => stream_write(s, handle, owner, a, d),
         obj::PUT_STREAMED_COMMIT => stream_commit(s, handle, owner, a),
         obj::PUT_STREAMED_ABORT => stream_abort(s, handle, owner),
-        _ => E_NOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -1090,14 +1059,14 @@ pub unsafe fn provider_dispatch_impl(
 /// staged by the ask that finds the outbox free.
 unsafe fn op_put(s: &mut ModuleState, handle: i32, owner: Owner, a: &mut [u8], body: &[u8]) -> i32 {
     let Some(req) = obj::put::parse(a) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let key = req.key;
     if split_key(key).is_none() || req.content_type.len() > CTYPE_MAX {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if body.len() as u64 > super::body_wire::MAX_STREAM_TOTAL {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let g = match admit(s, handle, owner, true, key) {
         Ok(g) => g,
@@ -1109,10 +1078,10 @@ unsafe fn op_put(s: &mut ModuleState, handle: i32, owner: Owner, a: &mut [u8], b
         if s.ops[i].state != O_DECIDED {
             if s.ops[i].total != body.len() as u64 {
                 // Not the body this write was asked with.
-                return E_INVAL;
+                return answer::INVALID;
             }
             stage_from(s, i, body);
-            return E_INPROGRESS;
+            return answer::IN_PROGRESS;
         }
         let rc = s.ops[i].result;
         if rc == 0 {
@@ -1124,13 +1093,13 @@ unsafe fn op_put(s: &mut ModuleState, handle: i32, owner: Owner, a: &mut [u8], b
     }
     let mut expect = [0u8; OID_LEN];
     let Some((mode, elen)) = condition(req.precondition, req.etag, &mut expect) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     if mode == MODE_NEVER {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     let Some(i) = alloc_op(s, K_PUT, g, owner, ask) else {
-        return E_BUSY;
+        return answer::BUSY;
     };
     let o = &mut s.ops[i];
     set_write(o, key, req.content_type, mode, &expect[..elen]);
@@ -1145,7 +1114,7 @@ unsafe fn op_put(s: &mut ModuleState, handle: i32, owner: Owner, a: &mut [u8], b
         U_OPEN
     };
     stage_from(s, i, body);
-    E_INPROGRESS
+    answer::IN_PROGRESS
 }
 
 /// Stage write `i`'s next record from `body`, the caller's buffer for this
@@ -1162,11 +1131,11 @@ unsafe fn stage_from(s: &mut ModuleState, i: usize, body: &[u8]) {
 /// `delete::Request`, then the fence trailer.
 unsafe fn op_delete(s: &mut ModuleState, handle: i32, owner: Owner, a: &mut [u8]) -> i32 {
     let Some(req) = obj::delete::parse_request(a) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let (key, pre, etag) = (req.key, req.precondition, req.etag);
     if split_key(key).is_none() {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let g = match admit(s, handle, owner, true, key) {
         Ok(g) => g,
@@ -1176,7 +1145,7 @@ unsafe fn op_delete(s: &mut ModuleState, handle: i32, owner: Owner, a: &mut [u8]
     let ask = ask_of(owner, K_DELETE, &[record]);
     if let Some(i) = find_op(s, owner, &ask) {
         if s.ops[i].state != O_DECIDED {
-            return E_INPROGRESS;
+            return answer::IN_PROGRESS;
         }
         let rc = s.ops[i].result;
         if rc == 0 {
@@ -1188,30 +1157,30 @@ unsafe fn op_delete(s: &mut ModuleState, handle: i32, owner: Owner, a: &mut [u8]
     }
     let mut expect = [0u8; OID_LEN];
     let Some((mode, elen)) = condition(pre, etag, &mut expect) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     if mode == MODE_NEVER {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     // Deleting on condition of absence deletes nothing.
     if mode == aw::WRITE_ABSENT {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let Some(i) = alloc_op(s, K_DELETE, g, owner, ask) else {
-        return E_BUSY;
+        return answer::BUSY;
     };
     set_write(&mut s.ops[i], key, &[], mode, &expect[..elen]);
-    E_INPROGRESS
+    answer::IN_PROGRESS
 }
 
 /// `retain::Request`: change a live object's retention or hold. A write, so
-/// it answers `EINPROGRESS` until the namespace has decided it in log order.
+/// it answers `IN_PROGRESS` until the namespace has decided it in log order.
 unsafe fn op_retain(s: &mut ModuleState, handle: i32, owner: Owner, a: &mut [u8]) -> i32 {
     let Some(req) = obj::retain::parse_request(a) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     if split_key(req.key).is_none() {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let g = match admit(s, handle, owner, true, req.key) {
         Ok(g) => g,
@@ -1221,7 +1190,7 @@ unsafe fn op_retain(s: &mut ModuleState, handle: i32, owner: Owner, a: &mut [u8]
     let ask = ask_of(owner, K_RETAIN, &[record]);
     if let Some(i) = find_op(s, owner, &ask) {
         if s.ops[i].state != O_DECIDED {
-            return E_INPROGRESS;
+            return answer::IN_PROGRESS;
         }
         let rc = s.ops[i].result;
         if rc == 0 {
@@ -1232,18 +1201,18 @@ unsafe fn op_retain(s: &mut ModuleState, handle: i32, owner: Owner, a: &mut [u8]
         return rc;
     }
     let Some(i) = alloc_op(s, K_RETAIN, g, owner, ask) else {
-        return E_BUSY;
+        return answer::BUSY;
     };
     let (until, hold) = (req.retain_until_ms, req.hold);
     let o = &mut s.ops[i];
     set_write(o, req.key, &[], aw::WRITE_ANY, &[]);
     o.retain_until_ms = until;
     o.retain_hold = hold;
-    E_INPROGRESS
+    answer::IN_PROGRESS
 }
 
 /// A lookup's answer for `key`, held for whoever asks it next: the op's
-/// index once decided, or the errno to answer now.
+/// index once decided, or the answer to give now.
 unsafe fn lookup(
     s: &mut ModuleState,
     kind: u8,
@@ -1252,7 +1221,7 @@ unsafe fn lookup(
     key: &[u8],
 ) -> Result<usize, i32> {
     if split_key(key).is_none() {
-        return Err(E_INVAL);
+        return Err(answer::INVALID);
     }
     let g = admit(s, handle, owner, false, key)?;
     let ask = ask_of(owner, kind, &[key]);
@@ -1260,20 +1229,20 @@ unsafe fn lookup(
         return if s.ops[i].state == O_DECIDED {
             Ok(i)
         } else {
-            Err(E_AGAIN)
+            Err(answer::RETRY)
         };
     }
     let Some(i) = alloc_op(s, kind, g, owner, ask) else {
-        return Err(E_BUSY);
+        return Err(answer::BUSY);
     };
     set_write(&mut s.ops[i], key, &[], aw::WRITE_ANY, &[]);
-    Err(E_AGAIN)
+    Err(answer::RETRY)
 }
 
 /// `GET`: the argument is the `key` record.
 unsafe fn op_get(s: &mut ModuleState, handle: i32, owner: Owner, a: &[u8]) -> i32 {
     let Some(key) = obj::key::parse(a) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let i = match lookup(s, K_GET, handle, owner, key) {
         Ok(i) => i,
@@ -1287,7 +1256,7 @@ unsafe fn op_get(s: &mut ModuleState, handle: i32, owner: Owner, a: &[u8]) -> i3
     if s.ops[i].expect_len as usize != OID_LEN {
         // Bound, but not to content: there are no bytes to read.
         free_op(s, i);
-        return E_INVAL;
+        return answer::INVALID;
     }
     let mut r = 0;
     while r < READS && s.reads[r].in_use != 0 {
@@ -1295,7 +1264,7 @@ unsafe fn op_get(s: &mut ModuleState, handle: i32, owner: Owner, a: &[u8]) -> i3
     }
     if r == READS {
         // Keep the answer: the caller asks again once a handle closes.
-        return E_BUSY;
+        return answer::BUSY;
     }
     let gen = next_gen(s);
     let o = s.ops[i];
@@ -1320,7 +1289,7 @@ unsafe fn op_get(s: &mut ModuleState, handle: i32, owner: Owner, a: &[u8]) -> i3
 /// HEAD record is written over the `arg` from byte 0.
 unsafe fn op_head(s: &mut ModuleState, handle: i32, owner: Owner, a: &mut [u8]) -> i32 {
     let Some(key) = obj::head::parse_request(a) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let i = match lookup(s, K_HEAD, handle, owner, key) {
         Ok(i) => i,
@@ -1333,7 +1302,7 @@ unsafe fn op_head(s: &mut ModuleState, handle: i32, owner: Owner, a: &mut [u8]) 
     }
     let Some(out) = obj::head::answer_area(a) else {
         free_op(s, i);
-        return E_INVAL;
+        return answer::INVALID;
     };
     let n = obj::range::encode_head(
         out,
@@ -1353,7 +1322,7 @@ unsafe fn op_head(s: &mut ModuleState, handle: i32, owner: Owner, a: &mut [u8]) 
             write_fence(a, &[]);
             n as i32
         }
-        None => E_NOMEM,
+        None => answer::NO_MEMORY,
     }
 }
 
@@ -1368,18 +1337,18 @@ unsafe fn op_range(
 ) -> i32 {
     let (kind, gen, r) = handle_parts(handle);
     if kind != KIND_READ || r >= READS || s.reads[r].in_use == 0 || !gen_is(s.reads[r].gen, gen) {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.reads[r].owner != owner {
-        return E_ACCES;
+        return answer::DENIED;
     }
     let Some(off) = obj::range_get::parse(a) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let len = out.len();
     let g = s.reads[r].grant as usize;
     if s.grants[g].state != G_GRANTED || !grant_live(s, g) {
-        return E_ACCES;
+        return answer::DENIED;
     }
     let rd = &mut s.reads[r];
     if rd.failed != 0 {
@@ -1409,7 +1378,7 @@ unsafe fn op_range(
         rd.fetch = 1;
         rd.started_ms = s.now_ms;
     }
-    E_AGAIN
+    answer::RETRY
 }
 
 /// `LIST` under a grant: one page from the admin plane's listing.
@@ -1421,7 +1390,7 @@ unsafe fn op_list(
     out: &mut [u8],
 ) -> i32 {
     let Some(req) = obj::list::parse_request(a) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     // The prefix names a root: up to its first `/`.
     let mut cut = 0;
@@ -1433,12 +1402,12 @@ unsafe fn op_list(
         || cut > super::limits::MAX_ROOT
         || !super::hash::utf8_valid(req.prefix)
     {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if !req.cursor.is_empty()
         && (!req.cursor.starts_with(req.prefix) || !super::hash::utf8_valid(req.cursor))
     {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let g = match admit(s, handle, owner, false, req.prefix) {
         Ok(g) => g,
@@ -1451,7 +1420,7 @@ unsafe fn op_list(
     );
     if let Some(i) = find_op(s, owner, &ask) {
         if s.ops[i].state != O_DECIDED {
-            return E_AGAIN;
+            return answer::RETRY;
         }
         let rc = s.ops[i].result;
         if rc != 0 {
@@ -1475,10 +1444,10 @@ unsafe fn op_list(
         l += 1;
     }
     if l == LISTS {
-        return E_BUSY;
+        return answer::BUSY;
     }
     let Some(i) = alloc_op(s, K_LIST, g, owner, ask) else {
-        return E_BUSY;
+        return answer::BUSY;
     };
     s.lists[l].in_use = 1;
     s.lists[l].len = 0;
@@ -1493,14 +1462,14 @@ unsafe fn op_list(
     } else {
         PAGE_KEYS as u16
     };
-    E_AGAIN
+    answer::RETRY
 }
 
 /// Copy a held page into the caller's buffer: as many entries as fit it
 /// and its `max_keys`, the trailer resuming after the last one copied.
 fn deliver_page(held: &[u8], out: &mut [u8], max_keys: u16) -> i32 {
     let Some(page) = obj::list::decode_page(held) else {
-        return E_IO;
+        return answer::IO_FAILED;
     };
     let mut w = obj::list::PageWriter::new(out, max_keys);
     let mut last: &[u8] = &[];
@@ -1513,12 +1482,12 @@ fn deliver_page(held: &[u8], out: &mut [u8], max_keys: u16) -> i32 {
         last = e.key;
     }
     if w.count() == 0 && page.count() != 0 {
-        return E_NOMEM;
+        return answer::NO_MEMORY;
     }
     let cursor = if all { page.cursor() } else { last };
     match w.finish(cursor) {
         Some(n) => n as i32,
-        None => E_NOMEM,
+        None => answer::NO_MEMORY,
     }
 }
 
@@ -1529,7 +1498,7 @@ unsafe fn op_close(s: &mut ModuleState, handle: i32, owner: Owner) -> i32 {
             if i < GRANTS && gen_is(s.grants[i].gen, gen) && s.grants[i].state == G_GRANTED =>
         {
             if s.grants[i].owner != owner {
-                return E_ACCES;
+                return answer::DENIED;
             }
             free_grant(s, i);
             // Handles minted under it die with it.
@@ -1551,19 +1520,19 @@ unsafe fn op_close(s: &mut ModuleState, handle: i32, owner: Owner) -> i32 {
         }
         KIND_READ if i < READS && s.reads[i].in_use != 0 && gen_is(s.reads[i].gen, gen) => {
             if s.reads[i].owner != owner {
-                return E_ACCES;
+                return answer::DENIED;
             }
             s.reads[i].in_use = 0;
             0
         }
         KIND_STREAM if i < STREAMS && s.streams[i].in_use != 0 && gen_is(s.streams[i].gen, gen) => {
             if s.streams[i].owner != owner {
-                return E_ACCES;
+                return answer::DENIED;
             }
             free_stream(s, i);
             0
         }
-        _ => E_INVAL,
+        _ => answer::INVALID,
     }
 }
 
@@ -1572,7 +1541,7 @@ unsafe fn op_close(s: &mut ModuleState, handle: i32, owner: Owner) -> i32 {
 /// `put`'s record, no trailer.
 unsafe fn stream_open(s: &mut ModuleState, handle: i32, owner: Owner, a: &[u8]) -> i32 {
     let Some(req) = obj::put::parse_record(a) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let (key, ctype, pre, etag, kept) = (
         req.key,
@@ -1583,7 +1552,7 @@ unsafe fn stream_open(s: &mut ModuleState, handle: i32, owner: Owner, a: &[u8]) 
     );
     let kl = key.len();
     if split_key(key).is_none() || ctype.len() > CTYPE_MAX {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let g = match admit(s, handle, owner, true, key) {
         Ok(g) => g,
@@ -1591,7 +1560,7 @@ unsafe fn stream_open(s: &mut ModuleState, handle: i32, owner: Owner, a: &[u8]) 
     };
     let mut expect = [0u8; OID_LEN];
     let Some((mode, elen)) = condition(pre, etag, &mut expect) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     // A free slot whose old spool is still being removed is not free yet:
     // "not now" while one is, "no room" when every slot is open.
@@ -1602,7 +1571,11 @@ unsafe fn stream_open(s: &mut ModuleState, handle: i32, owner: Owner, a: &[u8]) 
         i += 1;
     }
     if i == STREAMS {
-        return if removing { E_AGAIN } else { E_NOMEM };
+        return if removing {
+            answer::RETRY
+        } else {
+            answer::NO_MEMORY
+        };
     }
     let gen = next_gen(s);
     let mut name = [0u8; SPOOL_NAME_MAX];
@@ -1618,9 +1591,9 @@ unsafe fn stream_open(s: &mut ModuleState, handle: i32, owner: Owner, a: &[u8]) 
     spool_poll(sys, sp, &mut s.spill, &mut s.spool_faults);
     if sp.st == SP_FAILED {
         // Decided now: the file cannot be made. A failed create holds no
-        // fd and leaves no file to remove.
+        // file and leaves no file to remove.
         *sp = spool_none();
-        return E_IO;
+        return answer::IO_FAILED;
     }
     let st = &mut s.streams[i];
     st.in_use = 1;
@@ -1691,16 +1664,16 @@ fn spool_none() -> Spool {
         sealed: 0,
         doomed: 0,
         spill: 0,
-        fd: -1,
+        file: -1,
         name: [0; SPOOL_NAME_MAX],
         len: 0,
     }
 }
 
-/// An fs answer that is not a decision: `EAGAIN` (ask again) or
-/// `EINPROGRESS` (taken; ask again with the same request).
+/// An fs answer that is not a decision: `RETRY` (ask again) or
+/// `IN_PROGRESS` (taken; ask again with the same request).
 fn fs_pending(rc: i32) -> bool {
-    rc == E_AGAIN || rc == E_INPROGRESS
+    rc == answer::RETRY || rc == answer::IN_PROGRESS
 }
 
 unsafe fn fs_call(
@@ -1798,7 +1771,7 @@ unsafe fn spool_poll(
             return;
         }
         if rc >= 0 {
-            sp.fd = rc;
+            sp.file = rc;
             sp.st = SP_READY;
         } else {
             sp.st = SP_FAILED;
@@ -1816,7 +1789,7 @@ unsafe fn spool_poll(
                 return;
             };
             let want = rest.len();
-            let rc = fs_data(sys, sp.fd, FS_WRITE, rest.as_mut_ptr(), want);
+            let rc = fs_data(sys, sp.file, FS_WRITE, rest.as_mut_ptr(), want);
             if rc > 0 {
                 // A short count moved that much: the rest waits.
                 let moved = if (rc as usize) < want {
@@ -1838,9 +1811,9 @@ unsafe fn spool_poll(
         }
         if sp.sealed != 0 {
             // Back to the start for the read-back: the file was opened
-            // read-write, so the fd that wrote it reads it.
+            // read-write, so the file that wrote it reads it.
             let mut at = [0u8; 8];
-            let rc = fs_call(sys, sp.fd, FS_SEEK, at.as_mut_ptr(), at.len());
+            let rc = fs_call(sys, sp.file, FS_SEEK, at.as_mut_ptr(), at.len());
             if fs_pending(rc) {
                 return;
             }
@@ -1853,19 +1826,19 @@ unsafe fn spool_poll(
         if fs_pending(rc) {
             return;
         }
-        if rc < 0 && rc != E_NOENT {
+        if rc < 0 && rc != answer::NOT_FOUND {
             *faults = faults.wrapping_add(1);
         }
         *sp = spool_none();
     }
 }
 
-/// Close the spool's fd, if it holds one. `CLOSE` never waits and always
+/// Close the spool's file, if it holds one. `CLOSE` never waits and always
 /// releases it; nothing here needs the bytes to have reached the device.
 unsafe fn spool_close(sys: *const super::SyscallTable, sp: &mut Spool) {
-    if sp.fd >= 0 {
-        let _ = fs_call(sys, sp.fd, FS_CLOSE, core::ptr::null_mut(), 0);
-        sp.fd = -1;
+    if sp.file >= 0 {
+        let _ = fs_call(sys, sp.file, FS_CLOSE, core::ptr::null_mut(), 0);
+        sp.file = -1;
     }
 }
 
@@ -1934,14 +1907,14 @@ unsafe fn stream_of(s: &ModuleState, handle: i32, owner: Owner) -> Result<usize,
         || s.streams[i].in_use == 0
         || !gen_is(s.streams[i].gen, gen)
     {
-        return Err(E_INVAL);
+        return Err(answer::INVALID);
     }
     if s.streams[i].owner != owner {
-        return Err(E_ACCES);
+        return Err(answer::DENIED);
     }
     let g = s.streams[i].grant as usize;
     if s.grants[g].state != G_GRANTED || !grant_live(s, g) {
-        return Err(E_ACCES);
+        return Err(answer::DENIED);
     }
     Ok(i)
 }
@@ -1955,7 +1928,7 @@ unsafe fn stream_write(
     a: &[u8],
 ) -> i32 {
     if !arg.is_empty() {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let i = match stream_of(s, handle, owner) {
         Ok(i) => i,
@@ -1964,13 +1937,13 @@ unsafe fn stream_write(
     let sys = s.syscalls;
     let st = &mut s.streams[i];
     if st.op != 0xFF || st.decided != 0 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if a.is_empty() {
         return 0;
     }
     if st.written + a.len() as u64 > super::body_wire::MAX_STREAM_TOTAL {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let spill = &mut s.spill;
     // What the file still owes goes in first: bytes taken earlier stay
@@ -1978,12 +1951,12 @@ unsafe fn stream_write(
     spool_poll(sys, &mut st.spool, spill, &mut s.spool_faults);
     let sp = &mut st.spool;
     match sp.st {
-        SP_FAILED => return E_IO,
+        SP_FAILED => return answer::IO_FAILED,
         SP_UNLINK | SP_CREATE | SP_READY => {}
-        _ => return E_INVAL,
+        _ => return answer::INVALID,
     }
     if sp.st == SP_READY && sp.spill == 0 {
-        let rc = fs_data(sys, sp.fd, FS_WRITE, a.as_ptr() as *mut u8, a.len());
+        let rc = fs_data(sys, sp.file, FS_WRITE, a.as_ptr() as *mut u8, a.len());
         let moved = if rc > 0 {
             if (rc as usize) < a.len() {
                 rc as usize
@@ -1994,25 +1967,25 @@ unsafe fn stream_write(
             0
         } else {
             spool_fail(sp, spill);
-            return E_IO;
+            return answer::IO_FAILED;
         };
         // The prefix the file took is the file's; the rest waits in the
         // spill, or nothing was taken and the caller asks again.
         if let Some(rest) = a.get(moved..) {
             if !rest.is_empty() && !spill_take(sp, spill, rest) {
                 if moved == 0 {
-                    return E_AGAIN;
+                    return answer::RETRY;
                 }
                 // Part of the chunk is in the file and the rest has
                 // nowhere to wait: the spool can no longer hold what was
                 // written, so it is not committed.
                 spool_fail(sp, spill);
-                return E_IO;
+                return answer::IO_FAILED;
             }
         }
     } else if !spill_take(sp, spill, a) {
         // The file cannot take them yet and the spill has no room.
-        return E_AGAIN;
+        return answer::RETRY;
     }
     st.hash.update(a);
     st.written += a.len() as u64;
@@ -2026,7 +1999,7 @@ unsafe fn stream_commit(s: &mut ModuleState, handle: i32, owner: Owner, a: &mut 
         Err(e) => return e,
     };
     if a.len() != obj::COMMIT_ARG_LEN {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.streams[i].decided != 0 {
         let rc = s.streams[i].result;
@@ -2039,7 +2012,7 @@ unsafe fn stream_commit(s: &mut ModuleState, handle: i32, owner: Owner, a: &mut 
     if s.streams[i].op != 0xFF {
         let o = s.streams[i].op as usize;
         if s.ops[o].state != O_DECIDED {
-            return E_INPROGRESS;
+            return answer::IN_PROGRESS;
         }
         let rc = s.ops[o].result;
         let (f, fl) = (s.ops[o].fence, s.ops[o].fence_len);
@@ -2057,13 +2030,13 @@ unsafe fn stream_commit(s: &mut ModuleState, handle: i32, owner: Owner, a: &mut 
     }
     if s.streams[i].mode == MODE_NEVER {
         s.streams[i].decided = 1;
-        s.streams[i].result = E_AGAIN;
-        return E_AGAIN;
+        s.streams[i].result = answer::RETRY;
+        return answer::RETRY;
     }
     if s.streams[i].spool.st == SP_FAILED {
         s.streams[i].decided = 1;
-        s.streams[i].result = E_IO;
-        return E_IO;
+        s.streams[i].result = answer::IO_FAILED;
+        return answer::IO_FAILED;
     }
     let ask = [0u8; 32];
     let g = s.streams[i].grant as usize;
@@ -2071,8 +2044,8 @@ unsafe fn stream_commit(s: &mut ModuleState, handle: i32, owner: Owner, a: &mut 
         // Not taken: the write is refused, and the caller backs off and
         // writes it again.
         s.streams[i].decided = 1;
-        s.streams[i].result = E_BUSY;
-        return E_BUSY;
+        s.streams[i].result = answer::BUSY;
+        return answer::BUSY;
     };
     let st = &mut s.streams[i];
     let digest = core::mem::take(&mut st.hash).finalize();
@@ -2111,7 +2084,7 @@ unsafe fn stream_commit(s: &mut ModuleState, handle: i32, owner: Owner, a: &mut 
     };
     let sys = s.syscalls;
     spool_poll(sys, &mut s.ops[o].spool, &mut s.spill, &mut s.spool_faults);
-    E_INPROGRESS
+    answer::IN_PROGRESS
 }
 
 unsafe fn stream_abort(s: &mut ModuleState, handle: i32, owner: Owner) -> i32 {
@@ -2121,10 +2094,10 @@ unsafe fn stream_abort(s: &mut ModuleState, handle: i32, owner: Owner) -> i32 {
         || s.streams[i].in_use == 0
         || !gen_is(s.streams[i].gen, gen)
     {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.streams[i].owner != owner {
-        return E_ACCES;
+        return answer::DENIED;
     }
     free_stream(s, i);
     0
@@ -2238,7 +2211,7 @@ unsafe fn stage_next(s: &mut ModuleState) -> bool {
             let key = &rd.key[..rd.key_len as usize];
             let Some((root, path)) = split_key(key) else {
                 s.reads[r].fetch = 0;
-                s.reads[r].failed = E_INVAL;
+                s.reads[r].failed = answer::INVALID;
                 r += 1;
                 continue;
             };
@@ -2262,7 +2235,7 @@ unsafe fn stage_next(s: &mut ModuleState) -> bool {
                 }
                 Err(_) => {
                     s.reads[r].fetch = 0;
-                    s.reads[r].failed = E_IO;
+                    s.reads[r].failed = answer::IO_FAILED;
                 }
             }
         }
@@ -2286,7 +2259,7 @@ unsafe fn stage_op(s: &mut ModuleState, i: usize) -> bool {
     let g = s.ops[i].grant as usize;
     if s.grants[g].state != G_GRANTED {
         // The grant went; nothing it admitted may be sent.
-        decide(s, i, E_ACCES);
+        decide(s, i, answer::DENIED);
         return false;
     }
     let session = s.grants[g].session;
@@ -2303,7 +2276,7 @@ unsafe fn stage_op(s: &mut ModuleState, i: usize) -> bool {
     let encoded = match o.kind {
         K_PUT | K_COMMIT => {
             let Some((root, path)) = split_key(key) else {
-                decide(s, i, E_INVAL);
+                decide(s, i, answer::INVALID);
                 return false;
             };
             match o.stage {
@@ -2321,7 +2294,7 @@ unsafe fn stage_op(s: &mut ModuleState, i: usize) -> bool {
                     ),
                     Bytes::NotYet => return false,
                     Bytes::Failed => {
-                        decide(s, i, E_IO);
+                        decide(s, i, answer::IO_FAILED);
                         return false;
                     }
                 },
@@ -2348,7 +2321,7 @@ unsafe fn stage_op(s: &mut ModuleState, i: usize) -> bool {
                         Bytes::Ready(bytes) => aw::encode_put_file_chunk(out, cid, o.pfid, bytes),
                         Bytes::NotYet => return false,
                         Bytes::Failed => {
-                            decide(s, i, E_IO);
+                            decide(s, i, answer::IO_FAILED);
                             return false;
                         }
                     }
@@ -2359,7 +2332,7 @@ unsafe fn stage_op(s: &mut ModuleState, i: usize) -> bool {
         K_DELETE => match split_key(key) {
             Some((root, path)) => aw::encode_admin_delete_file(out, cid, root, path, &cond),
             None => {
-                decide(s, i, E_INVAL);
+                decide(s, i, answer::INVALID);
                 return false;
             }
         },
@@ -2368,14 +2341,14 @@ unsafe fn stage_op(s: &mut ModuleState, i: usize) -> bool {
                 aw::encode_admin_retain(out, cid, root, path, o.retain_until_ms, o.retain_hold)
             }
             None => {
-                decide(s, i, E_INVAL);
+                decide(s, i, answer::INVALID);
                 return false;
             }
         },
         K_HEAD | K_GET => match split_key(key) {
             Some((root, path)) => aw::encode_admin_lookup(out, cid, root, path),
             None => {
-                decide(s, i, E_INVAL);
+                decide(s, i, answer::INVALID);
                 return false;
             }
         },
@@ -2401,7 +2374,7 @@ unsafe fn stage_op(s: &mut ModuleState, i: usize) -> bool {
             )
         }
         _ => {
-            decide(s, i, E_IO);
+            decide(s, i, answer::IO_FAILED);
             return false;
         }
     };
@@ -2415,7 +2388,7 @@ unsafe fn stage_op(s: &mut ModuleState, i: usize) -> bool {
             true
         }
         Err(_) => {
-            decide(s, i, E_INVAL);
+            decide(s, i, answer::INVALID);
             false
         }
     }
@@ -2458,14 +2431,14 @@ unsafe fn upload_bytes(s: &mut ModuleState, i: usize, n: usize) -> Bytes {
         return Bytes::NotYet;
     }
     s.chunk_holder = me;
-    let fd = o.spool.fd;
+    let file = o.spool.file;
     let got = s.chunk_len as usize;
     if got < n {
         let Some(dst) = s.chunk.get_mut(got..n) else {
             return Bytes::Failed;
         };
         let want = dst.len();
-        let rc = fs_data(s.syscalls, fd, FS_READ, dst.as_mut_ptr(), want);
+        let rc = fs_data(s.syscalls, file, FS_READ, dst.as_mut_ptr(), want);
         if fs_pending(rc) {
             return Bytes::NotYet;
         }
@@ -2547,17 +2520,17 @@ unsafe fn answer(s: &mut ModuleState, cid: u32, frame: &[u8]) {
                     rd.win_len = bytes.len() as u32;
                     if bytes.is_empty() {
                         // Shorter than the binding said: the bytes ended.
-                        rd.failed = E_IO;
+                        rd.failed = answer::IO_FAILED;
                     }
                 }
                 Ok((_, status, _)) => {
                     rd.failed = if status == aw::STATUS_OK {
-                        E_IO
+                        answer::IO_FAILED
                     } else {
                         read_errno(status)
                     }
                 }
-                Err(_) => rd.failed = E_IO,
+                Err(_) => rd.failed = answer::IO_FAILED,
             }
             return;
         }
@@ -2579,11 +2552,11 @@ unsafe fn op_answered(s: &mut ModuleState, i: usize, frame: &[u8]) {
         K_PUT | K_COMMIT => upload_answered(s, i, frame),
         K_DELETE => match aw::decode_admin_delete_file_ack(frame) {
             Ok((_, status, fence)) => decide_write(s, i, write_errno(status), fence),
-            Err(_) => decide(s, i, E_IO),
+            Err(_) => decide(s, i, answer::IO_FAILED),
         },
         K_RETAIN => match aw::decode_admin_retain_ack(frame) {
             Ok((_, status, fence)) => decide_write(s, i, write_errno(status), fence),
-            Err(_) => decide(s, i, E_IO),
+            Err(_) => decide(s, i, answer::IO_FAILED),
         },
         K_HEAD | K_GET => match aw::decode_admin_lookup_ack(frame) {
             Ok((_, aw::STATUS_OK, Some(b))) => {
@@ -2625,10 +2598,10 @@ unsafe fn op_answered(s: &mut ModuleState, i: usize, frame: &[u8]) {
                     status
                 }),
             ),
-            Err(_) => decide(s, i, E_IO),
+            Err(_) => decide(s, i, answer::IO_FAILED),
         },
         K_LIST => list_answered(s, i, frame),
-        _ => decide(s, i, E_IO),
+        _ => decide(s, i, answer::IO_FAILED),
     }
 }
 
@@ -2644,7 +2617,7 @@ unsafe fn upload_answered(s: &mut ModuleState, i: usize, frame: &[u8]) {
                 o.state = O_SEND;
             }
             Ok((_, status, _)) => decide(s, i, write_errno(status)),
-            Err(_) => decide(s, i, E_IO),
+            Err(_) => decide(s, i, answer::IO_FAILED),
         },
         U_CHUNK => match aw::decode_put_file_chunk_ack(frame) {
             Ok((_, aw::STATUS_OK)) => {
@@ -2659,16 +2632,16 @@ unsafe fn upload_answered(s: &mut ModuleState, i: usize, frame: &[u8]) {
                 o.state = O_SEND;
             }
             Ok((_, status)) => decide(s, i, write_errno(status)),
-            Err(_) => decide(s, i, E_IO),
+            Err(_) => decide(s, i, answer::IO_FAILED),
         },
         _ => match aw::decode_admin_put_file_ack(frame) {
             Ok((_, aw::STATUS_OK, Some(d), fence)) if eq(d, &s.ops[i].digest) => {
                 decide_write(s, i, 0, fence)
             }
             // Stored under another digest than the bytes hashed to.
-            Ok((_, aw::STATUS_OK, _, _)) => decide(s, i, E_IO),
+            Ok((_, aw::STATUS_OK, _, _)) => decide(s, i, answer::IO_FAILED),
             Ok((_, status, _, _)) => decide(s, i, write_errno(status)),
-            Err(_) => decide(s, i, E_IO),
+            Err(_) => decide(s, i, answer::IO_FAILED),
         },
     }
 }
@@ -2697,7 +2670,7 @@ unsafe fn list_answered(s: &mut ModuleState, i: usize, frame: &[u8]) {
         }
         let klen = root_len + 1 + path.len();
         if klen > KEY_MAX {
-            fault = E_OVERFLOW;
+            fault = answer::OVERFLOW;
             return;
         }
         let mut key = [0u8; KEY_MAX];
@@ -2712,7 +2685,7 @@ unsafe fn list_answered(s: &mut ModuleState, i: usize, frame: &[u8]) {
             b.stamp_ms.saturating_mul(1_000_000),
             &etag[..el],
         ) {
-            fault = E_IO;
+            fault = answer::IO_FAILED;
             return;
         }
         put(&mut last, &key[..klen]);
@@ -2727,11 +2700,11 @@ unsafe fn list_answered(s: &mut ModuleState, i: usize, frame: &[u8]) {
                     s.lists[l].len = n as u32;
                     0
                 }
-                None => E_IO,
+                None => answer::IO_FAILED,
             }
         }
         Ok((_, status, _)) => read_errno(status),
-        Err(_) => E_IO,
+        Err(_) => answer::IO_FAILED,
     };
     decide(s, i, result);
 }
@@ -2758,7 +2731,7 @@ unsafe fn expire(s: &mut ModuleState) {
             if s.ops[i].state == O_DECIDED {
                 free_op(s, i);
             } else {
-                decide(s, i, E_IO);
+                decide(s, i, answer::IO_FAILED);
             }
         }
         i += 1;
@@ -2784,7 +2757,7 @@ unsafe fn expire(s: &mut ModuleState) {
             && now.saturating_sub(rd.started_ms) > super::limits::OBJECT_HOLD_MS
         {
             rd.fetch = 0;
-            rd.failed = E_IO;
+            rd.failed = answer::IO_FAILED;
         }
         r += 1;
     }

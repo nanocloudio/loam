@@ -19,8 +19,8 @@
 // content path, read to EOF, digest-verified, and the slot is
 // rehydrated. Content addressing makes the verification exact.
 //
-// No fs call waits on the device. A call answers now, or `EAGAIN`
-// (not now, nothing moved), or `EINPROGRESS` (taken, re-ask the
+// No fs call waits on the device. A call answers now, or `RETRY`
+// (not now, nothing moved), or `IN_PROGRESS` (taken, re-ask the
 // identical request for the decision). So every request that touches
 // the disk runs as a resumable sequence held in `ModuleState::job`:
 // a pending answer parks it, the request record stays held in the
@@ -77,7 +77,7 @@ const SWEEP_ENTRIES_PER_STEP: u32 = 256;
 /// `MAX_STREAM_TOTAL`, far more than one step should move.
 const COPY_ROUNDS_PER_STEP: u32 = 8;
 
-/// True when `rc` is not an answer yet — `EAGAIN` or `EINPROGRESS`.
+/// True when `rc` is not an answer yet — `RETRY` or `IN_PROGRESS`.
 /// Either way the sequence parks and asks again on a later step; it is
 /// never a failure, an end of data or an absence.
 fn pending(rc: i32) -> bool {
@@ -155,7 +155,7 @@ pub struct WriteSession {
     /// owed unlink removes. See `retire_sessions`. Every other session
     /// writes a name of its own: `<wid>` is the full id.
     pub unlink_owed: u8,
-    pub fd: i32,
+    pub file: i32,
     pub expect: [u8; super::wire::DIGEST_LEN],
     pub total_len: u64,
     pub written: u64,
@@ -174,7 +174,7 @@ pub struct WriteFence {
     /// `WF_*`. Zeroed is `WF_CREATE`, so a reset job starts here.
     pub phase: u8,
     /// Valid in `WF_WRITE` and `WF_FENCE` only.
-    pub fd: i32,
+    pub file: i32,
     /// Bytes the provider has accepted. A short count is progress, not
     /// failure: the rest is offered from here on a later poll.
     pub done: u32,
@@ -194,7 +194,7 @@ pub struct Probe {
     pub phase: u8,
     /// Magic bytes read so far.
     pub got: u8,
-    pub fd: i32,
+    pub file: i32,
     pub stat: [u8; crate::abi::contracts::storage::fs::stat::LEN],
     pub magic: [u8; 4],
 }
@@ -206,7 +206,7 @@ const PR_MAGIC: u8 = 2;
 /// What one poll of a resumable sequence decided.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Poll {
-    /// An answer was `EAGAIN` or `EINPROGRESS`: ask again next step.
+    /// An answer was `RETRY` or `IN_PROGRESS`: ask again next step.
     Pending,
     Done,
     Failed,
@@ -242,8 +242,8 @@ pub struct Job {
     pub wid: u8,
     /// A file this job opened and must close: the GET / RANGE source,
     /// or a streamed commit's copy target.
-    pub fd: i32,
-    pub dir_fd: i32,
+    pub file: i32,
+    pub dir_file: i32,
     /// GET: the read cap. RANGE: the byte count to serve. SCAN: `max`.
     pub size: u32,
     /// Bytes read into `scratch`, or written of a WAPPEND chunk.
@@ -323,6 +323,9 @@ pub struct ModuleState {
     pub apply_errors: u32,
 }
 
+/// # Safety
+/// `state_ptr` is null or points to `state_size` writable bytes that outlive the module, and
+/// `syscalls` is null or points to the runtime's syscall table, live for the module's whole life.
 pub unsafe fn module_new_impl(
     in_chan: i32,
     out_chan: i32,
@@ -347,6 +350,9 @@ pub unsafe fn module_new_impl(
 /// Set the root directory after init. Bodies will be stored at
 /// `<root_dir>/<hex_digest>`. Returns false if `path` is longer
 /// than the inline buffer.
+///
+/// # Safety
+/// `state_ptr` is null or points to the `ModuleState` a `module_new_*` call initialised.
 pub unsafe fn set_root_dir(state_ptr: *mut u8, path: &[u8]) -> bool {
     if state_ptr.is_null() || path.is_empty() || path.len() > ROOT_DIR_BUF {
         return false;
@@ -357,6 +363,9 @@ pub unsafe fn set_root_dir(state_ptr: *mut u8, path: &[u8]) -> bool {
     true
 }
 
+/// # Safety
+/// `state_ptr` is null or points to the `ModuleState` a `module_new_*` call initialised, whose
+/// syscall table is still live.
 pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     if state_ptr.is_null() {
         return StepReturn::error(-1);
@@ -504,12 +513,12 @@ fn digest_from(bytes: &[u8]) -> [u8; super::wire::DIGEST_LEN] {
     d
 }
 
-unsafe fn close_fd(sys: &super::SyscallTable, fd: i32) {
+unsafe fn close_file(sys: &super::SyscallTable, file: i32) {
     // CLOSE never waits and always releases the descriptor; it reports
     // no writeback outcome, so every durability claim is fenced before
     // it.
     let _ = (sys.provider_call)(
-        fd,
+        file,
         FS_CLOSE,
         core::ptr::null_mut(),
         0,
@@ -537,7 +546,7 @@ unsafe fn poll_write_fence(
     loop {
         match wf.phase {
             WF_CREATE => {
-                let fd = (sys.provider_call)(
+                let file = (sys.provider_call)(
                     -1,
                     FS_OPEN_CREATE,
                     path.as_ptr() as *mut u8,
@@ -545,13 +554,13 @@ unsafe fn poll_write_fence(
                     core::ptr::null_mut(),
                     0,
                 );
-                if pending(fd) {
+                if pending(file) {
                     return Poll::Pending;
                 }
-                if fd < 0 {
+                if file < 0 {
                     return Poll::Failed;
                 }
-                wf.fd = fd;
+                wf.file = file;
                 wf.done = 0;
                 wf.phase = WF_WRITE;
             }
@@ -569,7 +578,7 @@ unsafe fn poll_write_fence(
                     continue;
                 }
                 let n = (sys.provider_call)(
-                    wf.fd,
+                    wf.file,
                     FS_WRITE,
                     core::ptr::null_mut(),
                     0,
@@ -580,7 +589,7 @@ unsafe fn poll_write_fence(
                     return Poll::Pending;
                 }
                 if n <= 0 || n as usize > rest.len() {
-                    close_fd(sys, wf.fd);
+                    close_file(sys, wf.file);
                     wf.phase = WF_CREATE;
                     return Poll::Failed;
                 }
@@ -590,7 +599,7 @@ unsafe fn poll_write_fence(
                 // The fence is re-asked, identically, until it decides;
                 // only then is the file closed.
                 let rc = (sys.provider_call)(
-                    wf.fd,
+                    wf.file,
                     FS_FSYNC,
                     core::ptr::null_mut(),
                     0,
@@ -600,7 +609,7 @@ unsafe fn poll_write_fence(
                 if pending(rc) {
                     return Poll::Pending;
                 }
-                close_fd(sys, wf.fd);
+                close_file(sys, wf.file);
                 wf.phase = WF_CREATE;
                 return if rc >= 0 { Poll::Done } else { Poll::Failed };
             }
@@ -615,7 +624,7 @@ unsafe fn poll_probe(p: &mut Probe, sys: &super::SyscallTable, path: &[u8]) -> P
     loop {
         match p.phase {
             PR_OPEN => {
-                let fd = (sys.provider_call)(
+                let file = (sys.provider_call)(
                     -1,
                     FS_OPEN,
                     path.as_ptr() as *mut u8,
@@ -623,18 +632,18 @@ unsafe fn poll_probe(p: &mut Probe, sys: &super::SyscallTable, path: &[u8]) -> P
                     core::ptr::null_mut(),
                     0,
                 );
-                if pending(fd) {
+                if pending(file) {
                     return ProbePoll::Pending;
                 }
-                if fd < 0 {
+                if file < 0 {
                     return ProbePoll::Absent;
                 }
-                p.fd = fd;
+                p.file = file;
                 p.phase = PR_STAT;
             }
             PR_STAT => {
                 let rc = (sys.provider_call)(
-                    p.fd,
+                    p.file,
                     FS_STAT,
                     p.stat.as_mut_ptr(),
                     p.stat.len(),
@@ -645,7 +654,7 @@ unsafe fn poll_probe(p: &mut Probe, sys: &super::SyscallTable, path: &[u8]) -> P
                     return ProbePoll::Pending;
                 }
                 if rc < 0 {
-                    close_fd(sys, p.fd);
+                    close_file(sys, p.file);
                     p.phase = PR_OPEN;
                     return ProbePoll::Absent;
                 }
@@ -662,7 +671,7 @@ unsafe fn poll_probe(p: &mut Probe, sys: &super::SyscallTable, path: &[u8]) -> P
                     let at = p.got as usize;
                     let want = p.magic.len() - at;
                     let n = (sys.provider_call)(
-                        p.fd,
+                        p.file,
                         FS_READ,
                         core::ptr::null_mut(),
                         0,
@@ -677,7 +686,7 @@ unsafe fn poll_probe(p: &mut Probe, sys: &super::SyscallTable, path: &[u8]) -> P
                     }
                     p.got = (at + (n as usize).min(want)) as u8;
                 }
-                close_fd(sys, p.fd);
+                close_file(sys, p.file);
                 p.phase = PR_OPEN;
                 let size = crate::abi::contracts::storage::fs::Stat::decode(&p.stat)
                     .map_or(0, |st| u32::try_from(st.size).unwrap_or(u32::MAX));
@@ -772,6 +781,9 @@ unsafe fn respond_put(s: &mut ModuleState, digest: &[u8; super::wire::DIGEST_LEN
 /// probe is not an answer either — the caller parks and asks again,
 /// rather than refusing a publication over a question nobody has
 /// answered.
+///
+/// # Safety
+/// `s.syscalls` is null or the module's live syscall table.
 pub unsafe fn publish_tier(s: &mut ModuleState) -> Option<PublishTier> {
     if s.caps_known == 0 {
         let probed = match s.syscalls.as_ref() {
@@ -814,6 +826,9 @@ pub const TIER_REPORT_LEN: usize = 40;
 /// it. Selecting between `&'static [u8]` literals instead can lower to
 /// a `.rodata` table of absolute pointers that the PIC loader never
 /// relocates, and the module wedges silently on the first report.
+///
+/// # Safety
+/// `state_ptr` points to the `ModuleState` a `module_new_*` call initialised.
 pub unsafe fn take_tier_report(state_ptr: *mut u8, out: &mut [u8; TIER_REPORT_LEN]) -> usize {
     let s = &mut *(state_ptr as *mut ModuleState);
     if s.caps_known == 0 || s.tier_reported != 0 {
@@ -1179,7 +1194,7 @@ unsafe fn handle_get(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[u8
         match s.job.phase {
             GET_OPEN => {
                 let path = held(&s.job.path, s.job.plen);
-                let fd = (sys.provider_call)(
+                let file = (sys.provider_call)(
                     -1,
                     FS_OPEN,
                     path.as_ptr() as *mut u8,
@@ -1187,23 +1202,23 @@ unsafe fn handle_get(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[u8
                     core::ptr::null_mut(),
                     0,
                 );
-                if pending(fd) {
+                if pending(file) {
                     return false;
                 }
-                if fd < 0 {
+                if file < 0 {
                     nak(s, super::wire::ERR_NOT_FOUND);
                     return true;
                 }
-                s.job.fd = fd;
+                s.job.file = file;
                 s.job.phase = GET_SEEK;
             }
             GET_SEEK => {
-                // Seek to 0 in case the FD was reused (slot table may
+                // Seek to 0 in case the file was reused (slot table may
                 // have been recreated; provider seeks to 0 on open, but
                 // be safe).
                 let mut zero = crate::abi::contracts::storage::fs::seek::encode(0);
                 if pending((sys.provider_call)(
-                    s.job.fd,
+                    s.job.file,
                     FS_SEEK,
                     zero.as_mut_ptr(),
                     zero.len(),
@@ -1227,7 +1242,7 @@ unsafe fn handle_get(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[u8
         let at = READ_DST_OFF + s.job.filled as usize;
         let want = cap - s.job.filled as usize;
         let n = (sys.provider_call)(
-            s.job.fd,
+            s.job.file,
             FS_READ,
             core::ptr::null_mut(),
             0,
@@ -1242,7 +1257,7 @@ unsafe fn handle_get(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[u8
         }
         s.job.filled = s.job.filled.wrapping_add((n as usize).min(want) as u32);
     }
-    close_fd(sys, s.job.fd);
+    close_file(sys, s.job.file);
     let filled = s.job.filled as usize;
     let digest = s.job.digest;
     let size = if s.job.flags & GET_SIZED != 0 {
@@ -1451,7 +1466,7 @@ unsafe fn handle_delete(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &
             DEL_PROBE => {
                 // Unlink failed. Deleting a blob that was never there
                 // is a retirement that has already happened, so probe
-                // the name rather than trust an errno mapping: absent
+                // the name rather than trust an answer mapping: absent
                 // is success, present is failure, unknown is asked
                 // again.
                 return match super::fs_names::name_present(
@@ -1516,7 +1531,7 @@ const SCAN_PAGE: u8 = 6;
 /// The sweep keeps a resumable cursor in the job — the open directory,
 /// the READDIR answer being worked through and the position in it — so
 /// a pending answer anywhere in it parks the SCAN and the next step
-/// carries on from the same entry. A READDIR that answers `EAGAIN` is
+/// carries on from the same entry. A READDIR that answers `RETRY` is
 /// re-asked as it was; nothing has been consumed.
 unsafe fn handle_scan(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[u8]) -> bool {
     if s.job.phase == 0 {
@@ -1544,7 +1559,7 @@ unsafe fn handle_scan(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[u
                     Some(d) => d,
                     None => &[],
                 };
-                let fd = (sys.provider_call)(
+                let file = (sys.provider_call)(
                     -1,
                     FS_OPENDIR,
                     dir.as_ptr() as *mut u8,
@@ -1552,21 +1567,21 @@ unsafe fn handle_scan(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[u
                     core::ptr::null_mut(),
                     0,
                 );
-                if pending(fd) {
+                if pending(file) {
                     return false;
                 }
-                if fd < 0 {
+                if file < 0 {
                     s.job.phase = SCAN_PAGE;
                     continue;
                 }
-                s.job.dir_fd = fd;
+                s.job.dir_file = file;
                 s.job.phase = SCAN_READDIR;
             }
             SCAN_READDIR => {
                 // READDIR output: [count: u16 LE][ [len: u8][is_dir: u8][name] ]*
                 // repeated until the provider returns 0 ("drained").
                 let n = (sys.provider_call)(
-                    s.job.dir_fd,
+                    s.job.dir_file,
                     FS_READDIR,
                     core::ptr::null_mut(),
                     0,
@@ -1578,7 +1593,7 @@ unsafe fn handle_scan(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[u
                 }
                 let count = u16::from_le_bytes([s.job.dir[0], s.job.dir[1]]);
                 if n < 2 || count == 0 {
-                    close_fd(sys, s.job.dir_fd);
+                    close_file(sys, s.job.dir_file);
                     s.job.phase = SCAN_PAGE;
                     continue;
                 }
@@ -1630,7 +1645,7 @@ unsafe fn handle_scan(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[u
                                 }
                                 // The table is full: the sweep stops.
                                 None => {
-                                    close_fd(sys, s.job.dir_fd);
+                                    close_file(sys, s.job.dir_file);
                                     s.job.phase = SCAN_PAGE;
                                 }
                             }
@@ -1918,13 +1933,13 @@ unsafe fn session_cleanup(s: &mut ModuleState, wid: usize) {
         Some(sess) => sess,
         None => return,
     };
-    if sess.fd >= 0 {
+    if sess.file >= 0 {
         if let Some(sys) = sys {
-            close_fd(sys, sess.fd);
+            close_file(sys, sess.file);
         }
     }
     sess.in_use = 0;
-    sess.fd = -1;
+    sess.file = -1;
     sess.unlink_owed = 1;
     if let Some(sys) = sys {
         retire_one(s, sys, wid);
@@ -2030,7 +2045,7 @@ unsafe fn handle_wopen(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[
         s.job.phase = WOPEN_CREATE;
     }
     let path = held(&s.job.tmp, s.job.tlen);
-    let fd = (sys.provider_call)(
+    let file = (sys.provider_call)(
         -1,
         FS_OPEN_CREATE,
         path.as_ptr() as *mut u8,
@@ -2038,10 +2053,10 @@ unsafe fn handle_wopen(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[
         core::ptr::null_mut(),
         0,
     );
-    if pending(fd) {
+    if pending(file) {
         return false;
     }
-    if fd < 0 {
+    if file < 0 {
         nak(s, super::wire::ERR_IO);
         return true;
     }
@@ -2052,13 +2067,13 @@ unsafe fn handle_wopen(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[
     let sess = match s.wsessions.get_mut(wid) {
         Some(sess) => sess,
         None => {
-            close_fd(sys, fd);
+            close_file(sys, file);
             nak(s, super::wire::ERR_IO);
             return true;
         }
     };
     sess.in_use = 1;
-    sess.fd = fd;
+    sess.file = file;
     sess.expect = expect;
     sess.total_len = total_len;
     sess.written = 0;
@@ -2098,8 +2113,8 @@ unsafe fn handle_wappend(s: &mut ModuleState, sys: &super::SyscallTable, bytes: 
         s.job.filled = 0;
         s.job.phase = WAPPEND_WRITE;
     }
-    let fd = match s.wsessions.get(wid) {
-        Some(sess) => sess.fd,
+    let file = match s.wsessions.get(wid) {
+        Some(sess) => sess.file,
         None => {
             nak(s, super::wire::ERR_BAD_REQ);
             return true;
@@ -2118,7 +2133,7 @@ unsafe fn handle_wappend(s: &mut ModuleState, sys: &super::SyscallTable, bytes: 
             break;
         }
         let n = (sys.provider_call)(
-            fd,
+            file,
             FS_WRITE,
             core::ptr::null_mut(),
             0,
@@ -2200,7 +2215,7 @@ unsafe fn handle_wcommit(s: &mut ModuleState, sys: &super::SyscallTable, bytes: 
         s.job.tlen = tlen as u16;
         s.job.digest = digest;
         s.job.wid = wid as u8;
-        s.job.fd = -1;
+        s.job.file = -1;
         s.job.phase = WC_TIER;
     }
     let wid = s.job.wid as usize;
@@ -2242,7 +2257,7 @@ unsafe fn handle_wcommit(s: &mut ModuleState, sys: &super::SyscallTable, bytes: 
                 // verified the digest; this fences those bytes, and only
                 // the name is left.
                 let rc = (sys.provider_call)(
-                    s.wsessions[wid].fd,
+                    s.wsessions[wid].file,
                     FS_FSYNC,
                     core::ptr::null_mut(),
                     0,
@@ -2263,8 +2278,8 @@ unsafe fn handle_wcommit(s: &mut ModuleState, sys: &super::SyscallTable, bytes: 
                     // onto its content path, one provider call, and no
                     // partial final artefact is ever observable. Its
                     // descriptor is done with.
-                    close_fd(sys, s.wsessions[wid].fd);
-                    s.wsessions[wid].fd = -1;
+                    close_file(sys, s.wsessions[wid].file);
+                    s.wsessions[wid].file = -1;
                     s.job.phase = WC_RENAME;
                 } else {
                     // `NameFence` has no atomic replace, so the bytes
@@ -2294,7 +2309,7 @@ unsafe fn handle_wcommit(s: &mut ModuleState, sys: &super::SyscallTable, bytes: 
             }
             WC_CREATE => {
                 let path = held(&s.job.path, s.job.plen);
-                let fd = (sys.provider_call)(
+                let file = (sys.provider_call)(
                     -1,
                     FS_OPEN_CREATE,
                     path.as_ptr() as *mut u8,
@@ -2302,21 +2317,21 @@ unsafe fn handle_wcommit(s: &mut ModuleState, sys: &super::SyscallTable, bytes: 
                     core::ptr::null_mut(),
                     0,
                 );
-                if pending(fd) {
+                if pending(file) {
                     return false;
                 }
-                if fd < 0 {
+                if file < 0 {
                     session_cleanup(s, wid);
                     nak(s, super::wire::ERR_IO);
                     return true;
                 }
-                s.job.fd = fd;
+                s.job.file = file;
                 s.job.phase = WC_SEEK;
             }
             WC_SEEK => {
                 let mut zero = crate::abi::contracts::storage::fs::seek::encode(0);
                 let rc = (sys.provider_call)(
-                    s.wsessions[wid].fd,
+                    s.wsessions[wid].file,
                     FS_SEEK,
                     zero.as_mut_ptr(),
                     zero.len(),
@@ -2343,7 +2358,7 @@ unsafe fn handle_wcommit(s: &mut ModuleState, sys: &super::SyscallTable, bytes: 
                         return fail_wcommit_copy(s, sys, wid);
                     }
                     let w = (sys.provider_call)(
-                        s.job.fd,
+                        s.job.file,
                         FS_WRITE,
                         core::ptr::null_mut(),
                         0,
@@ -2372,7 +2387,7 @@ unsafe fn handle_wcommit(s: &mut ModuleState, sys: &super::SyscallTable, bytes: 
                     .min((written - s.job.copied) as usize)
                     .min(s.scratch.len());
                 let n = (sys.provider_call)(
-                    s.wsessions[wid].fd,
+                    s.wsessions[wid].file,
                     FS_READ,
                     core::ptr::null_mut(),
                     0,
@@ -2391,7 +2406,7 @@ unsafe fn handle_wcommit(s: &mut ModuleState, sys: &super::SyscallTable, bytes: 
             }
             WC_FENCE_OUT => {
                 let rc = (sys.provider_call)(
-                    s.job.fd,
+                    s.job.file,
                     FS_FSYNC,
                     core::ptr::null_mut(),
                     0,
@@ -2401,8 +2416,8 @@ unsafe fn handle_wcommit(s: &mut ModuleState, sys: &super::SyscallTable, bytes: 
                 if pending(rc) {
                     return false;
                 }
-                close_fd(sys, s.job.fd);
-                s.job.fd = -1;
+                close_file(sys, s.job.file);
+                s.job.file = -1;
                 if rc < 0 {
                     session_cleanup(s, wid);
                     nak(s, super::wire::ERR_IO);
@@ -2437,8 +2452,8 @@ unsafe fn handle_wcommit(s: &mut ModuleState, sys: &super::SyscallTable, bytes: 
 /// A streamed commit's copy failed: release the half-written target and
 /// the session, and refuse the commit.
 unsafe fn fail_wcommit_copy(s: &mut ModuleState, sys: &super::SyscallTable, wid: usize) -> bool {
-    close_fd(sys, s.job.fd);
-    s.job.fd = -1;
+    close_file(sys, s.job.file);
+    s.job.file = -1;
     session_cleanup(s, wid);
     nak(s, super::wire::ERR_IO);
     true
@@ -2516,7 +2531,7 @@ unsafe fn handle_range(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[
         match s.job.phase {
             RANGE_OPEN => {
                 let path = held(&s.job.path, s.job.plen);
-                let fd = (sys.provider_call)(
+                let file = (sys.provider_call)(
                     -1,
                     FS_OPEN,
                     path.as_ptr() as *mut u8,
@@ -2524,21 +2539,21 @@ unsafe fn handle_range(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[
                     core::ptr::null_mut(),
                     0,
                 );
-                if pending(fd) {
+                if pending(file) {
                     return false;
                 }
-                if fd < 0 {
+                if file < 0 {
                     nak(s, super::wire::ERR_NOT_FOUND);
                     return true;
                 }
-                s.job.fd = fd;
+                s.job.file = file;
                 s.job.phase = RANGE_STAT;
             }
             RANGE_STAT => {
                 // File size via STAT so a past-EOF range answers empty
                 // rather than a short read being ambiguous.
                 let rc = (sys.provider_call)(
-                    s.job.fd,
+                    s.job.file,
                     FS_STAT,
                     s.job.stat.as_mut_ptr(),
                     s.job.stat.len(),
@@ -2549,19 +2564,19 @@ unsafe fn handle_range(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[
                     return false;
                 }
                 if rc < 0 {
-                    close_fd(sys, s.job.fd);
+                    close_file(sys, s.job.file);
                     nak(s, super::wire::ERR_IO);
                     return true;
                 }
                 let Some(st) = crate::abi::contracts::storage::fs::Stat::decode(&s.job.stat) else {
-                    close_fd(sys, s.job.fd);
+                    close_file(sys, s.job.file);
                     nak(s, super::wire::ERR_IO);
                     return true;
                 };
                 let size = st.size;
                 let off = s.job.off;
                 if off >= size {
-                    close_fd(sys, s.job.fd);
+                    close_file(sys, s.job.file);
                     let n = match super::wire::encode_range_resp(&mut s.scratch, &[]) {
                         Ok(n) => n,
                         Err(_) => return true,
@@ -2578,7 +2593,7 @@ unsafe fn handle_range(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[
             RANGE_SEEK => {
                 let mut at = crate::abi::contracts::storage::fs::seek::encode(s.job.off);
                 if pending((sys.provider_call)(
-                    s.job.fd,
+                    s.job.file,
                     FS_SEEK,
                     at.as_mut_ptr(),
                     at.len(),
@@ -2600,7 +2615,7 @@ unsafe fn handle_range(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[
         let at = 5 + s.job.filled as usize;
         let want = take - s.job.filled as usize;
         let n = (sys.provider_call)(
-            s.job.fd,
+            s.job.file,
             FS_READ,
             core::ptr::null_mut(),
             0,
@@ -2615,7 +2630,7 @@ unsafe fn handle_range(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[
         }
         s.job.filled = s.job.filled.wrapping_add((n as usize).min(want) as u32);
     }
-    close_fd(sys, s.job.fd);
+    close_file(sys, s.job.file);
     let filled = s.job.filled as usize;
     let hdr = (filled as u32).to_le_bytes();
     s.scratch[0] = super::wire::OP_RANGE;
@@ -2662,7 +2677,7 @@ unsafe fn flush_resp(s: &mut ModuleState) -> bool {
 
 #[allow(
     clippy::manual_find,
-    reason = "an explicit scan keeps the PIC build panic-free: iterator adapters pull core::panicking paths the bare-metal SDK does not carry"
+    reason = "find_slot returns the in-use slot holding a digest as a mutable borrow; the explicit loop keeps Iterator::find's panic paths out of the PIC link"
 )]
 fn find_slot<'a>(
     s: &'a mut ModuleState,
@@ -2678,7 +2693,7 @@ fn find_slot<'a>(
 
 #[allow(
     clippy::manual_find,
-    reason = "an explicit scan keeps the PIC build panic-free: iterator adapters pull core::panicking paths the bare-metal SDK does not carry"
+    reason = "find_empty_slot returns the first free disk slot; the explicit loop keeps Iterator::find's panic paths out of the PIC link"
 )]
 fn find_empty_slot(s: &mut ModuleState) -> Option<&mut DiskSlot> {
     for slot in s.slots.iter_mut() {

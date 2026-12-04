@@ -34,17 +34,15 @@
 // The includer's scope provides `SyscallTable`, `body_frame` and
 // `limits`.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 use super::body_frame::{Inbox, Pull, Sender, RECORD_MAX};
 
 /// `TIMER::MILLIS`: monotonic milliseconds.
 const TIMER_MILLIS: u32 = crate::abi::registry::timer::MILLIS;
 
 /// The monotonic clock, in milliseconds.
+///
+/// # Safety
+/// `sys` is the module's live syscall table.
 pub unsafe fn now_ms(sys: &super::SyscallTable) -> u64 {
     let mut buf = [0u8; 8];
     (sys.provider_call)(
@@ -88,6 +86,12 @@ impl Expect {
 pub struct Inflight<const CAP: usize> {
     slots: [Expect; CAP],
     next_cid: u32,
+}
+
+impl<const CAP: usize> Default for Inflight<CAP> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<const CAP: usize> Inflight<CAP> {
@@ -192,6 +196,16 @@ impl<const CAP: usize> Inflight<CAP> {
             }
         }
         n
+    }
+
+    /// No answer is awaited from any member.
+    pub fn is_empty(&self) -> bool {
+        for i in 0..CAP {
+            if self.slots[i].in_use != 0 {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -320,6 +334,10 @@ impl<const M: usize> Members<M> {
 
     /// Send one framed record to member `t`. False, with nothing sent,
     /// when `can_send(t)` is false or the record is too large.
+    ///
+    /// # Safety
+    /// `sys` is the module's live syscall table, and the channels the members were bound with are
+    /// the module's.
     pub unsafe fn send(
         &mut self,
         sys: &super::SyscallTable,
@@ -342,6 +360,10 @@ impl<const M: usize> Members<M> {
 
     /// Offer every owed frame. A member whose frame has been owed past
     /// `deadline_ms` is marked stalled; one that drains is not.
+    ///
+    /// # Safety
+    /// `sys` is the module's live syscall table, and the channels the members were bound with are
+    /// the module's.
     pub unsafe fn flush(&mut self, sys: &super::SyscallTable, now_ms: u64, deadline_ms: u64) {
         for i in 0..self.count as usize {
             if self.req[i] < 0 {
@@ -359,6 +381,10 @@ impl<const M: usize> Members<M> {
     /// Assemble the next answer. Finishes the frame in hand before
     /// looking at another member, then searches from where it left off
     /// so no member is starved.
+    ///
+    /// # Safety
+    /// `sys` is the module's live syscall table, and the channels the members were bound with are
+    /// the module's.
     pub unsafe fn pull(&mut self, sys: &super::SyscallTable) -> MemberPull {
         let n = self.count as usize;
         if n == 0 {

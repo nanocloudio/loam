@@ -2,10 +2,10 @@
 # device: fluxor's `crypt_block` between the export and the volume, so
 # the node holding the volume stores only ciphertext.
 #
-#   fluxor run loam-crypt-nbd --param cert=node.der --param key=node.key.der \
+#   fluxor run loam-crypt-nbd --param ca=ca.pem --param cert=node.der --param key=node.key.der \
 #     --param <name>=<value> …
 #
-# Its params are the graph's (linux.yaml). Its TLS identity — the
+# Its params are the graph's (linux.yaml). Its TLS identity — the CA,
 # certificate and key — is `file` params: files the caller supplies, which
 # the run checks are there and renders as absolute paths; `tls` reads them
 # at runtime and re-reads them when they change, so a rotated certificate
@@ -18,6 +18,12 @@
 # trusted CAs (`fluxor run --ca <pem>` adds anchors for a run) — and works under
 # the capabilities in `capability`. The volume must exist (`loam volume
 # create`).
+#
+# The export itself is behind mutual TLS: `nbd_serve` authenticates
+# nothing, so it is reached only through a `tls` server presenting `cert`
+# and admitting a client whose certificate chains to `ca`. A plain NBD
+# client attaches through a local TLS tunnel holding its client
+# certificate (docs/running.md, "Block volumes over NBD").
 [workload]
 name = "loam-crypt-nbd"
 version = "0.1.0"

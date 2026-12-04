@@ -1,8 +1,4 @@
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts the shared bodies and cores from modules/common whole; each shim drives a subset"
-)]
 
 // Loam's operator applet: `fluxor exec loam -- <command> …`. Step body in
 // `modules/common/mechanics/loam_cli_body.rs`; ports in `manifest.toml`;
@@ -19,25 +15,25 @@ use fluxor_rt::*;
 use fluxor_sdk::crypto::sha256::*;
 
 #[path = "../../common/mechanics/loam_limits.rs"]
-mod limits;
+pub mod limits;
 
 #[path = "../../common/mechanics/loam_body_wire.rs"]
-mod body_wire;
+pub mod body_wire;
 
 #[path = "../../common/mechanics/loam_admin_wire.rs"]
-mod admin;
+pub mod admin;
 
 #[path = "../../common/mechanics/loam_volume_map_wire.rs"]
-mod map_wire;
+pub mod map_wire;
 
 #[path = "../../common/mechanics/loam_manifest_wire.rs"]
-mod manifest;
+pub mod manifest;
 
 #[path = "../../common/mechanics/admin_client.rs"]
-mod admin_client;
+pub mod admin_client;
 
 #[path = "../../common/mechanics/loam_cli_body.rs"]
-mod body;
+pub mod body;
 
 /// `net_in` after `args`; `exit` and `net_out` after `stdout`.
 const NET_IN: u8 = 1;
@@ -53,10 +49,6 @@ fluxor_rt::module_facts! {
         out 2 NET_OUT_MAX_RECORD = 8197,
     ],
 }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// The module ABI's constructor: `state_ptr` points to `state_size`

@@ -8,7 +8,7 @@ hardware_targets = ["bcm2712", "linux"]
 # object bytes — and this module holds
 # DESCRIPTORS: id, size, placement, content digest. It has no bytes to
 # return, so a consumer resolving `storage.object` by contract would
-# bind to a provider that must ENOSYS the surface's whole reason for
+# bind to a provider that must UNKNOWN_OP the surface's whole reason for
 # existing. A declaration nothing can honour is worse than no
 # declaration: by-contract resolution is exactly the mechanism that
 # would route a real consumer here.

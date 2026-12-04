@@ -53,7 +53,7 @@ access = "write"
 # arena (`base`, `SUB_ARENA_BASE` in namespace_pic_body.rs: two pages)
 # plus `bytes_each` (`SUB_RECORD_HEAP_BYTES`, one record's share of a
 # page) per subscription the graph plans for `store_subs`. A spent heap
-# is SUBSCRIBE's counted ENOMEM. `namespace_provider.rs` holds both
+# is SUBSCRIBE's counted NO_MEMORY. `namespace_provider.rs` holds both
 # figures to the source.
 [capacities]
 heap_per_demand = { pool = "store_subs", bytes_each = 289, base = 9248 }

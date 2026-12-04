@@ -317,8 +317,20 @@ $L volume create tenant /vols/db0 1073741824 32768
 fluxor run loam-nbd \
   --param port=10809 --param admin=storage-node:7443 --param capability=/etc/loam/ops.cap \
   --param root=tenant --param path=/vols/db0 --param block_size=4096 --param lease_ttl_ms=30000 \
-  --param cert=/etc/loam/client.der --param key=/etc/loam/client.key.der
-nbd-client 127.0.0.1 10809 /dev/nbd0
+  --param ca=/etc/loam/ca.pem --param cert=/etc/loam/client.der --param key=/etc/loam/client.key.der
+```
+
+NBD authenticates nothing, so the export is behind mutual TLS: a `tls`
+server in the graph presents `cert` and admits only a client whose
+certificate chains to `ca`; `nbd_serve` sees the authenticated stream
+and nothing else. The TLS session is the transport from the first byte
+(NBD's own `STARTTLS` is not spoken), so a plain NBD client attaches
+through a local TLS tunnel holding its client certificate, as root:
+
+```sh
+socat TCP-LISTEN:10810,bind=127.0.0.1,reuseaddr,fork \
+  OPENSSL:127.0.0.1:10809,cert=/etc/loam/nbd-client.pem,cafile=/etc/loam/ca.pem &
+nbd-client 127.0.0.1 10810 /dev/nbd0
 ```
 
 `loam_volume` takes the volume's writer lease when it starts and
@@ -336,7 +348,7 @@ The loam-crypt-nbd service
 ([`packaging/service/loam-crypt-nbd/`](../packaging/service/loam-crypt-nbd/))
 puts fluxor's `crypt_block` between the device and the volume, so the
 node holding the volume stores only ciphertext; it takes loam-nbd's
-params, `crypt_key`, the vault label of the volume's master key, and
+params (its export behind the same mutual TLS), `crypt_key`, the vault label of the volume's master key, and
 `vault` (default `vault.img`), the host file the graph's key vault
 keeps that master in, sealed under a key derived from the host's
 `FLUXOR_SEAL_KEY`. The master is made at the first mount; the same

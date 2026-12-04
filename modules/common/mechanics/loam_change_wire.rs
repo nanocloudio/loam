@@ -11,11 +11,6 @@
 //
 // Same include discipline as the other mechanics sources.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 /// Does `key` fall under `prefix`? An empty prefix matches everything,
 /// which is how a subscriber asks for the whole namespace.
 pub fn under_prefix(key: &[u8], prefix: &[u8]) -> bool {

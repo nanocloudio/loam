@@ -32,11 +32,6 @@
 // Same include discipline as the other mechanics sources: no_std,
 // no dependencies, `#[path]`-included by every consumer.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 // ── The selector ──────────────────────────────────────────────────
 //
 // Exactly one profile feature. None, or more than one, is refused by
@@ -483,7 +478,7 @@ pub const ADMIN_SCOPE_DEPTH: usize = 32;
 /// Grants one `object_provider` holds: each is a capability a consumer
 /// presented for a scope, and a session of its own on the gate's link,
 /// so scopes never share authority. An S3 server presents one per
-/// credential, at most sixteen. Past it `PRESENT` answers `ENOMEM`.
+/// credential, at most sixteen. Past it `PRESENT` answers `NO_MEMORY`.
 pub const OBJECT_GRANTS: usize = if MINIMAL { 4 } else { 16 };
 const _: () = assert!(OBJECT_GRANTS <= ADMIN_LINK_SESSIONS);
 // Every streamed upload the provider holds open can commit at once: each
@@ -495,7 +490,7 @@ const _: () = assert!(OBJECT_STREAMS <= WRITE_SESSIONS);
 
 /// Requests the provider holds at once: writes and reads in flight to
 /// the gate, and answers decided but not yet collected by the module
-/// that asked. Past it a new request answers `EBUSY`, which a consumer
+/// that asked. Past it a new request answers `BUSY`, which a consumer
 /// backs off from.
 pub const OBJECT_PENDING: usize = if MINIMAL {
     8
@@ -509,7 +504,7 @@ pub const OBJECT_PENDING: usize = if MINIMAL {
 
 /// Open read handles (`GET`), each holding one read-ahead window of up
 /// to `MAX_BODY` bytes — the largest allocation per handle, so profiled.
-/// Past it `GET` answers `EBUSY`.
+/// Past it `GET` answers `BUSY`.
 pub const OBJECT_READS: usize = if MINIMAL {
     1
 } else if CONSTRAINED {
@@ -521,7 +516,7 @@ pub const OBJECT_READS: usize = if MINIMAL {
 };
 
 /// Open streamed writes (`PUT_STREAMED_OPEN`), each spooled to a file
-/// until it commits. Past it `PUT_STREAMED_OPEN` answers `ENOMEM`.
+/// until it commits. Past it `PUT_STREAMED_OPEN` answers `NO_MEMORY`.
 pub const OBJECT_STREAMS: usize = if MINIMAL {
     1
 } else if CONSTRAINED {
@@ -546,7 +541,7 @@ pub const OBJECT_LISTS: usize = if MINIMAL {
 /// asked to collect it, in milliseconds. A module that stops asking does
 /// not undo what was decided; only the answer is dropped, so the table
 /// is not held by callers that went away. Also how long a request may
-/// wait for the gate's answer before it is answered `EIO`. A protocol
+/// wait for the gate's answer before it is answered `IO_FAILED`. A protocol
 /// bound, not an arena size.
 pub const OBJECT_HOLD_MS: u64 = 60_000;
 

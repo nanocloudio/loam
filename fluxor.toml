@@ -15,6 +15,12 @@ wave    = "0.0.1"
 
 [ci]
 targets = ["bcm2712"]
+# The limit register lives at docs/limit_register.md, beside the other
+# loam docs, rather than at the default docs/architecture/ path. It covers
+# every ceiling-shaped constant in the files it names, so the phase fails
+# on one that is neither registered nor exempt.
+limit_register = "docs/limit_register.md"
+limit_register_coverage = "fail"
 [ci.hygiene]
 # Inline tests are banned in modules: PIC modules are no_std (test code
 # cannot compile there), and every unit test lives in tests/harness
@@ -22,32 +28,16 @@ targets = ["bcm2712"]
 forbid_inline_tests = ["modules"]
 mode                = "strict"
 
-# Crate-root suppressions, per standards/lints.md §4. Each prefix names
-# ONE cause, and every file under it was checked to need the attribute:
-# a suppression that no longer fired was deleted rather than kept, so
-# these cover live causes only.
+# A crate-root (or module-level) `#![allow(...)]` / `#![expect(...)]` is
+# banned. Each row below names the exact files and lints where one is
+# permitted, and why: a `(file, lint)` pair no row names fails, and so does a
+# named pair no file carries any more.
 
 [[ci.hygiene.allow_crate_root]]
-prefix = "modules/app/"
-reason = """A PIC module mounts the shared step bodies and cores under \
-modules/common/ whole, and each shim drives a subset of them. The unused items \
-are not in the module's own source, so there is no item to move the attribute \
-onto: it is a property of how a PIC module is built."""
-
-[[ci.hygiene.allow_crate_root]]
-prefix = "modules/common/"
-reason = """Shared step bodies and wire vocabularies, #[path]-mounted into several \
-PIC modules and into the test harness. Each consumer uses a different \
-subset, so an item dead in one consumer is live in another. A per-item \
-#[expect] cannot express that — it errors in every consumer where the item is \
-used — and a per-item #[allow] on several hundred items would say less than one \
-statement of what these files are."""
-
-[[ci.hygiene.allow_crate_root]]
-prefix = "tests/harness/tests/common/"
-reason = """The PIC harness, #[path]-mounted into every test crate. Each suite \
-drives the channels and syscalls it needs and none drives all of them — the \
-same multi-consumer cause as modules/common/, on the test side."""
+files = ["tests/harness/tests/common/pic_harness.rs"]
+lints = ["dead_code"]
+reason = """The PIC harness, #[path]-mounted into every test crate. Each suite drives the \
+channels and syscalls it needs and none drives all of them."""
 
 [ci.test]
 # Module harness tests (tests/harness) are not listed: `fluxor ci` runs

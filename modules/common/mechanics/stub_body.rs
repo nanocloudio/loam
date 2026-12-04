@@ -42,10 +42,6 @@ struct ModuleState {
 fluxor_rt::module_facts! { state: ModuleState }
 
 #[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
-#[no_mangle]
 #[link_section = ".text.module_new"]
 pub extern "C" fn module_new(
     in_chan: i32,

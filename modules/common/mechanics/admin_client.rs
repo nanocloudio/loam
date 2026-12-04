@@ -25,14 +25,11 @@
 // The includer's scope provides `SyscallTable`, `abi` and `admin`
 // (loam_admin_wire).
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 use super::abi::contracts::mesh::capability as cap;
 use super::abi::contracts::net::net_proto;
 use super::admin as aw;
+
+use fluxor_abi::answer;
 
 /// Chains one client presents: a key scope and the body plane, with room
 /// for a client that holds several scopes. Bounded by what one session
@@ -49,8 +46,6 @@ pub const SETUP_TIMEOUT_MS: u64 = 10_000;
 /// now. A dial is refused only while another is in flight, which is one
 /// TCP handshake; retries stay inside `SETUP_TIMEOUT_MS`.
 const DIAL_RETRY_MS: u64 = 20;
-/// `EAGAIN`, as a transport's `MSG_ERROR` carries it.
-const EAGAIN: i32 = -11;
 
 pub const NET_FRAME_MAX: usize = crate::NET_IN_ACCEPTS_RECORD;
 /// The data one transport frame carries.
@@ -106,7 +101,7 @@ pub struct Client {
     pub conn: u16,
     pub connected: u8,
     pub dialed: u8,
-    /// The transport refused the dial for now (`EAGAIN`: `tls` makes one
+    /// The transport refused the dial for now (`RETRY`: `tls` makes one
     /// outbound connection at a time): 1 until the next poll schedules
     /// the redial, 2 until `redial_at_ms`.
     pub redial: u8,
@@ -139,7 +134,7 @@ pub struct Client {
 /// length pulls panic paths the PIC link does not carry.
 #[allow(
     clippy::manual_memcpy,
-    reason = "a slice copy of a runtime length pulls panic paths the PIC link does not carry"
+    reason = "the admin client's put writes a request field of runtime length into its frame by index, since copy_from_slice of that length is not PIC-linkable"
 )]
 fn put(dst: &mut [u8], src: &[u8]) {
     for i in 0..src.len() {
@@ -187,31 +182,34 @@ pub fn load_chains(c: &mut Client, text: &[u8]) -> bool {
 const FS_OPEN: u32 = super::abi::registry::fs::OPEN;
 const FS_READ: u32 = super::abi::registry::fs::READ;
 const FS_CLOSE: u32 = super::abi::registry::fs::CLOSE;
-/// `EINPROGRESS`: taken, not answered yet — like `EAGAIN`, ask again on
-/// a later step.
-const EINPROGRESS: i32 = -36;
 
 const LOAD_IDLE: u8 = 0;
 const LOAD_READ: u8 = 1;
 const LOAD_PROBE: u8 = 2;
 
 /// A capability-file read in flight. No `fs` call waits on the device:
-/// `OPEN` answers `EAGAIN` while the mount is not up, and a `READ` over
-/// sectors not yet cached answers `EAGAIN` (or the short count of what
+/// `OPEN` answers `RETRY` while the mount is not up, and a `READ` over
+/// sectors not yet cached answers `RETRY` (or the short count of what
 /// was). So the read resumes across steps where it stopped. Zeroed
 /// memory is a valid idle load.
 #[repr(C)]
 pub struct ChainFileLoad {
     phase: u8,
-    fd: i32,
+    file: i32,
     filled: u32,
+}
+
+impl Default for ChainFileLoad {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ChainFileLoad {
     pub const fn new() -> Self {
         Self {
             phase: LOAD_IDLE,
-            fd: -1,
+            file: -1,
             filled: 0,
         }
     }
@@ -261,7 +259,7 @@ pub unsafe fn load_chain_file(
     ld: &mut ChainFileLoad,
 ) -> LoadPoll {
     if ld.phase == LOAD_IDLE {
-        let fd = (sys.provider_call)(
+        let file = (sys.provider_call)(
             -1,
             FS_OPEN,
             path.as_ptr() as *mut u8,
@@ -269,17 +267,17 @@ pub unsafe fn load_chain_file(
             core::ptr::null_mut(),
             0,
         );
-        if fd == EAGAIN || fd == EINPROGRESS {
+        if file == answer::RETRY || file == answer::IN_PROGRESS {
             return LoadPoll::Pending;
         }
-        if fd < 0 {
+        if file < 0 {
             return LoadPoll::Failed(LOAD_UNOPENABLE);
         }
-        ld.fd = fd;
+        ld.file = file;
         ld.filled = 0;
         ld.phase = LOAD_READ;
     }
-    // Read while bytes keep moving; `EAGAIN` defers the rest to a later
+    // Read while bytes keep moving; `RETRY` defers the rest to a later
     // step with nothing consumed, and only a `READ` answering 0 is EOF.
     let mut over = false;
     loop {
@@ -290,14 +288,14 @@ pub unsafe fn load_chain_file(
             ld.phase = LOAD_PROBE;
             let mut probe = [0u8; 1];
             let n = (sys.provider_call)(
-                ld.fd,
+                ld.file,
                 FS_READ,
                 core::ptr::null_mut(),
                 0,
                 probe.as_mut_ptr(),
                 1,
             );
-            if n == EAGAIN || n == EINPROGRESS {
+            if n == answer::RETRY || n == answer::IN_PROGRESS {
                 return LoadPoll::Pending;
             }
             if n < 0 {
@@ -307,14 +305,14 @@ pub unsafe fn load_chain_file(
             break;
         }
         let n = (sys.provider_call)(
-            ld.fd,
+            ld.file,
             FS_READ,
             core::ptr::null_mut(),
             0,
             scratch.as_mut_ptr().add(filled),
             scratch.len() - filled,
         );
-        if n == EAGAIN || n == EINPROGRESS {
+        if n == answer::RETRY || n == answer::IN_PROGRESS {
             return LoadPoll::Pending;
         }
         if n < 0 {
@@ -344,9 +342,9 @@ pub unsafe fn load_chain_file(
 
 /// Close the load's descriptor and re-arm it, answering `out`.
 unsafe fn end_load(sys: &super::SyscallTable, ld: &mut ChainFileLoad, out: LoadPoll) -> LoadPoll {
-    if ld.fd >= 0 {
+    if ld.file >= 0 {
         (sys.provider_call)(
-            ld.fd,
+            ld.file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
@@ -354,7 +352,7 @@ unsafe fn end_load(sys: &super::SyscallTable, ld: &mut ChainFileLoad, out: LoadP
             0,
         );
     }
-    ld.fd = -1;
+    ld.file = -1;
     ld.filled = 0;
     ld.phase = LOAD_IDLE;
     out
@@ -414,6 +412,10 @@ fn fail(c: &mut Client, why: u8) {
 
 /// Hand over one whole admin request. False, with nothing taken, unless
 /// `can_send`.
+///
+/// # Safety
+/// `sys` is the module's live syscall table, and the channels `c` was initialised with are the
+/// module's.
 pub unsafe fn send(c: &mut Client, sys: &super::SyscallTable, frame: &[u8]) -> bool {
     if !can_send(c) || frame.len() > aw::REQUEST_MAX {
         return false;
@@ -437,6 +439,10 @@ fn stage(c: &mut Client, frame: &[u8]) {
 }
 
 /// Drive the client: dial, present, send what is owed, read what came.
+///
+/// # Safety
+/// `sys` is the module's live syscall table, and the channels `c` was initialised with are the
+/// module's.
 pub unsafe fn poll(c: &mut Client, sys: &super::SyscallTable, now_ms: u64) {
     if c.status == ST_FAILED {
         return;
@@ -780,7 +786,7 @@ unsafe fn net_event(c: &mut Client, sys: &super::SyscallTable, ty: u8, p: &[u8])
             let Some((conn, errno, tag)) = net_proto::error_parts(p) else {
                 return;
             };
-            if c.connected == 0 && tag == c.tag && errno as i32 == EAGAIN {
+            if c.connected == 0 && tag == c.tag && errno as i32 == answer::RETRY {
                 // Another dial over the same transport is in flight: dial
                 // again once it has had time to finish.
                 c.dialed = 0;
@@ -813,6 +819,10 @@ pub fn has_room(c: &Client) -> bool {
 }
 
 /// Hand `c` one transport event.
+///
+/// # Safety
+/// `sys` is the module's live syscall table, and the channels `c` was initialised with are the
+/// module's.
 pub unsafe fn feed(c: &mut Client, sys: &super::SyscallTable, ty: u8, payload: &[u8]) {
     if c.status != ST_FAILED {
         net_event(c, sys, ty, payload);
@@ -826,6 +836,10 @@ pub unsafe fn feed(c: &mut Client, sys: &super::SyscallTable, ty: u8, payload: &
 /// `tls` makes one outbound connection at a time, so a close naming no
 /// client's connection belongs to the one client whose dial is still
 /// out, and that client fails as a refused connection.
+///
+/// # Safety
+/// `sys` is the module's live syscall table, and the channels every client was initialised with are
+/// the module's.
 pub unsafe fn feed_all(clients: &mut [Client], sys: &super::SyscallTable, ty: u8, payload: &[u8]) {
     let mut k = 0;
     while k < clients.len() {
@@ -871,6 +885,9 @@ pub enum Frame<'a> {
 }
 
 /// Read toward the next whole frame on `net_in`.
+///
+/// # Safety
+/// `sys` is the module's live syscall table and `net_in` a channel the module reads.
 pub unsafe fn read_frame<'a>(
     r: &'a mut NetReader,
     sys: &super::SyscallTable,
@@ -915,6 +932,10 @@ unsafe fn net_cmd(c: &Client, sys: &super::SyscallTable, ty: u8, payload: &[u8])
 
 /// End the client's session: a link record with an empty frame, or a
 /// network close. The gate forgets the session's grants either way.
+///
+/// # Safety
+/// `sys` is the module's live syscall table, and the channels `c` was initialised with are the
+/// module's.
 pub unsafe fn close(c: &mut Client, sys: &super::SyscallTable) {
     match c.transport {
         T_LINK => {

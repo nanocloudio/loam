@@ -25,6 +25,8 @@
 
 use fluxor_rt::StepReturn;
 
+use fluxor_abi::answer;
+
 const READ_BUF: usize = 4200; // header + MAX_INNER
 /// Reassembly capacity for `metadata_ops`. Holds one maximal record
 /// plus a read's worth of the next, so a record that straddles reads
@@ -79,7 +81,7 @@ pub struct ModuleState {
     pub clustor_out_chan: i32, // clustor_requests (to Clustor PIC; -1 in single-replica)
     pub results_out_chan: i32, // metadata_results (downstream consumers)
     pub clustor_in_chan: i32,  // commits from Clustor PIC (-1 in single-replica)
-    pub wal_fd: i32,
+    pub wal_file: i32,
     pub append_scratch: [u8; super::wal::APPEND_SCRATCH],
     pub wal_path: [u8; WAL_PATH_BUF],
     pub wal_path_len: u16,
@@ -106,7 +108,7 @@ pub struct ModuleState {
     /// The provider's return code from the last WAL open attempt. The
     /// code is what distinguishes "no such path" from "the provider
     /// refused the name" from "the device errored", and none of those
-    /// are guessable from the outside. `EAGAIN` (-11) while the open is
+    /// are guessable from the outside. `RETRY` (-11) while the open is
     /// still undecided, so the heartbeat tells a slow device from a
     /// refusal.
     pub wal_open_rc: i32,
@@ -129,7 +131,7 @@ pub struct ModuleState {
     /// with it.
     pub rotator: super::wal::WalRotator,
     /// Resumable WAL append. Owns the staged frame, so a device that
-    /// answers `E_AGAIN` costs a later step rather than a refused
+    /// answers `answer::RETRY` costs a later step rather than a refused
     /// proposal.
     pub appender: super::wal::WalAppender,
     /// The Propose still owed to the Clustor channel. A channel may
@@ -181,18 +183,16 @@ pub const BOOT_REPLAY: u8 = 2;
 /// step's work; a long log spans more steps rather than one long one.
 const WAL_REPLAY_PER_STEP: u32 = 64;
 
-/// `EAGAIN`, reported in `wal_open_rc` while the open is undecided.
-const E_AGAIN: i32 = -11;
-/// `EIO`, reported in `wal_open_rc` when a rotation replaced the log
-/// but could not reopen it.
-const E_IO: i32 = -5;
-
 /// Channel-only init (no WAL, no Clustor commits channel). The
 /// PIC mod.rs is responsible for wiring `mode`, `wal_path`, and
 /// `clustor_in_chan` after this returns; if they're left at
 /// defaults the proposer runs in single-replica mode against a
 /// volatile WAL (Committed events still emit; durability is lost
 /// across restart).
+///
+/// # Safety
+/// `state_ptr` is null or points to `state_size` writable bytes that outlive the module, and
+/// `syscalls` is null or points to the runtime's syscall table, live for the module's whole life.
 pub unsafe fn module_new_impl(
     ops_in_chan: i32,
     results_out_chan: i32,
@@ -213,6 +213,10 @@ pub unsafe fn module_new_impl(
 
 /// Full init with explicit Clustor channels (call from mod.rs
 /// after looking up the upstream/downstream channel handles).
+///
+/// # Safety
+/// `state_ptr` is null or points to `state_size` writable bytes that outlive the module, and
+/// `syscalls` is null or points to the runtime's syscall table, live for the module's whole life.
 pub unsafe fn module_new_full_impl(
     ops_in_chan: i32,
     clustor_out_chan: i32,
@@ -257,7 +261,7 @@ unsafe fn init_state(
     s.clustor_out_chan = clustor_out_chan;
     s.results_out_chan = results_out_chan;
     s.clustor_in_chan = clustor_in_chan;
-    s.wal_fd = -1;
+    s.wal_file = -1;
     s.wal_staged = 0;
     core::ptr::write_bytes(
         core::ptr::addr_of_mut!(s.appender) as *mut u8,
@@ -280,29 +284,14 @@ unsafe fn init_state(
     0
 }
 
-/// See `namespace_pic_body::decode_wal_path_params`.
-pub unsafe fn decode_wal_path_params(
-    state_ptr: *mut u8,
-    params: *const u8,
-    params_len: usize,
-) -> i32 {
-    if state_ptr.is_null() {
-        return -22;
-    }
-    let s = &mut *(state_ptr as *mut ModuleState);
-    match super::wal::decode_wal_path(params, params_len, &mut s.wal_path) {
-        Ok(n) => {
-            s.wal_path_len = n as u16;
-            0
-        }
-        Err(()) => -22,
-    }
-}
-
 /// Arm the boot of the WAL named in `wal_path` (decoded from params);
 /// a proposer with no `wal_path` runs against no log and boots at once.
 /// Nothing is opened here: the open and the replay run from
 /// `module_step_impl`, which reads no proposal until both are done.
+///
+/// # Safety
+/// `state_ptr` is null or points to the `ModuleState` a `module_new_*` call initialised, whose
+/// syscall table is still live.
 pub unsafe fn begin_wal_boot_from_state(state_ptr: *mut u8) -> i32 {
     if state_ptr.is_null() {
         return -1;
@@ -317,10 +306,10 @@ pub unsafe fn begin_wal_boot_from_state(state_ptr: *mut u8) -> i32 {
         // abandoned open holds.
         s.opener.abandon(sys);
     }
-    s.wal_fd = -1;
+    s.wal_file = -1;
     s.wal_unavailable = 0;
-    s.wal_open_rc = E_AGAIN;
-    // The appender's tail knowledge belongs to the previous fd.
+    s.wal_open_rc = answer::RETRY;
+    // The appender's tail knowledge belongs to the previous file.
     s.appender.reset();
     s.wal_staged = 0;
     s.replay.reset();
@@ -332,12 +321,15 @@ pub unsafe fn begin_wal_boot_from_state(state_ptr: *mut u8) -> i32 {
 /// Record `wal_path` as this proposer's WAL and arm its boot; see
 /// `begin_wal_boot_from_state`. A path that does not fit is refused now,
 /// since no later step could open it.
+///
+/// # Safety
+/// `state_ptr` is null or points to the `ModuleState` a `module_new_*` call initialised.
 pub unsafe fn begin_wal_boot(state_ptr: *mut u8, wal_path: &[u8]) -> i32 {
     if state_ptr.is_null() {
         return -1;
     }
     if wal_path.is_empty() || wal_path.len() > WAL_PATH_BUF {
-        return -3;
+        return answer::INVALID;
     }
     let s = &mut *(state_ptr as *mut ModuleState);
     for (d, b) in s.wal_path.iter_mut().zip(wal_path.iter()) {
@@ -353,7 +345,7 @@ pub unsafe fn begin_wal_boot(state_ptr: *mut u8, wal_path: &[u8]) -> i32 {
 /// failure there is — but `wal_unavailable` refuses every proposal, and
 /// `wal_open_rc` carries the provider's code to the heartbeat.
 fn wal_failed(s: &mut ModuleState, rc: i32) {
-    s.wal_fd = -1;
+    s.wal_file = -1;
     s.wal_unavailable = 1;
     s.wal_open_rc = rc;
     s.boot = BOOT_READY;
@@ -375,8 +367,8 @@ unsafe fn boot(state_ptr: *mut u8, sys: &super::SyscallTable) -> bool {
             // filesystem sits over a real device, creating a file and
             // fencing its name need I/O that does not fit in one step.
             super::wal::OpenPoll::Pending => return false,
-            super::wal::OpenPoll::Ready(fd) => {
-                s.wal_fd = fd;
+            super::wal::OpenPoll::Ready(file) => {
+                s.wal_file = file;
                 s.wal_open_rc = 0;
                 s.replay.reset();
                 s.replay_errors = 0;
@@ -384,12 +376,12 @@ unsafe fn boot(state_ptr: *mut u8, sys: &super::SyscallTable) -> bool {
             }
             super::wal::OpenPoll::Failed(e) => {
                 let rc = match e {
-                    super::wal::WalOpenError::NotFound => -19,
+                    super::wal::WalOpenError::NotFound => answer::NO_DEVICE,
                     super::wal::WalOpenError::OpenFailed(rc) => rc,
-                    // No durable name for the log: EROFS, because the
+                    // No durable name for the log: READ_ONLY, because the
                     // artefact cannot be published on this provider and
                     // retrying will not change that.
-                    super::wal::WalOpenError::NameUnfenceable => -30,
+                    super::wal::WalOpenError::NameUnfenceable => answer::READ_ONLY,
                 };
                 wal_failed(s, rc);
                 return true;
@@ -400,13 +392,13 @@ unsafe fn boot(state_ptr: *mut u8, sys: &super::SyscallTable) -> bool {
         // Replay every Propose record back into the pending table so a
         // restart-after-crash retries downstream emission for any
         // proposal that didn't make it to its consumer.
-        let fd = s.wal_fd;
+        let file = s.wal_file;
         // The idle frame outlives the step, as a replay's buffer must;
         // the callback reaches the rest of the state through the
         // pointer, never the appender.
         let scratch: &mut [u8] = &mut *(s.appender.idle_buffer() as *mut [u8]);
         let replay: &mut super::wal::WalReplay = &mut *(&mut s.replay as *mut _);
-        let polled = replay.poll(sys, fd, scratch, WAL_REPLAY_PER_STEP, |payload| {
+        let polled = replay.poll(sys, file, scratch, WAL_REPLAY_PER_STEP, |payload| {
             let s_cb = &mut *(state_ptr as *mut ModuleState);
             if let Ok(p) = super::wire::decode_propose(payload) {
                 // The WAL holds the Propose verbatim, so a replayed entry
@@ -438,7 +430,7 @@ unsafe fn boot(state_ptr: *mut u8, sys: &super::SyscallTable) -> bool {
                     | super::wal::WalReplayError::ReadFailed(rc)
                     | super::wal::WalReplayError::StatFailed(rc) => rc,
                 };
-                let _ = super::wal::wal_close(sys, fd);
+                let _ = super::wal::wal_close(sys, file);
                 s.apply_errors = s.replay_errors;
                 wal_failed(s, rc);
             }
@@ -461,13 +453,13 @@ unsafe fn poll_rotation(s: &mut ModuleState, sys: &super::SyscallTable) {
     let len = (s.wal_path_len as usize).min(WAL_PATH_BUF);
     // The same path on every poll of one rotation.
     let path = core::slice::from_raw_parts(s.wal_path.as_ptr(), len);
-    match s.rotator.rotate(sys, s.wal_fd, path) {
+    match s.rotator.rotate(sys, s.wal_file, path) {
         // Undecided: intake stays gated on `rotator.busy()`.
         super::wal::RotateOutcome::Pending => {}
-        super::wal::RotateOutcome::Rotated(fd) => {
-            s.wal_fd = fd;
+        super::wal::RotateOutcome::Rotated(file) => {
+            s.wal_file = file;
             // Fresh, empty file: the appender's tail knowledge belongs
-            // to the rotated-away fd.
+            // to the rotated-away file.
             s.appender.reset();
             s.wal_rotated = 1;
         }
@@ -483,7 +475,7 @@ unsafe fn poll_rotation(s: &mut ModuleState, sys: &super::SyscallTable) {
             // the attempt does not thrash.
             s.appender.reset();
             s.wal_rotated = 1;
-            wal_failed(s, E_IO);
+            wal_failed(s, answer::IO_FAILED);
         }
     }
 }
@@ -548,6 +540,9 @@ unsafe fn emit_aborted_for(s: &mut ModuleState, origin_correlation_id: u32) {
 /// How many proposals the plane is currently carrying unresolved.
 /// The shim reports this: in-flight that stays bounded under load is
 /// backpressure working, and in-flight that climbs is a leak.
+///
+/// # Safety
+/// `state_ptr` is null or points to the `ModuleState` a `module_new_*` call initialised.
 pub unsafe fn in_flight(state_ptr: *const u8) -> u32 {
     if state_ptr.is_null() {
         return 0;
@@ -564,7 +559,7 @@ pub unsafe fn in_flight(state_ptr: *const u8) -> u32 {
 
 #[allow(
     clippy::manual_find,
-    reason = "an explicit scan keeps the PIC build panic-free: iterator adapters pull core::panicking paths the bare-metal SDK does not carry"
+    reason = "find_pending hands back a mutable borrow of the pending entry; iter_mut().find() pulls core::panicking paths the bare-metal SDK does not carry"
 )]
 unsafe fn find_pending(s: &mut ModuleState, correlation_id: u32) -> Option<&mut PendingEntry> {
     for slot in s.pending.iter_mut() {
@@ -791,6 +786,9 @@ unsafe fn resolve_staged(s: &mut ModuleState, durable: bool) {
     admit_proposal(s, plane, origin, &inner[..inner_len]);
 }
 
+/// # Safety
+/// `state_ptr` is null or points to the `ModuleState` a `module_new_*` call initialised, whose
+/// syscall table is still live.
 pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     if state_ptr.is_null() {
         return StepReturn::error(-1);
@@ -834,7 +832,7 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     // describes has left `metadata_ops` and no other work may overtake
     // it, reuse the frame buffer, or be admitted ahead of it.
     if s.wal_staged != 0 {
-        match s.appender.poll(syscalls, s.wal_fd) {
+        match s.appender.poll(syscalls, s.wal_file) {
             super::wal::AppendState::Pending => return StepReturn::Continue,
             super::wal::AppendState::Durable => resolve_staged(s, true),
             _ => resolve_staged(s, false),
@@ -915,8 +913,8 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         // proposal staged and the step returns. If the append fails
         // the proposal has not been accepted, and the producer is
         // told so.
-        if s.wal_fd >= 0 {
-            match s.appender.begin(syscalls, s.wal_fd, bytes) {
+        if s.wal_file >= 0 {
+            match s.appender.begin(syscalls, s.wal_file, bytes) {
                 super::wal::AppendState::Durable => {}
                 super::wal::AppendState::Pending => {
                     s.wal_staged = 1;
@@ -1045,7 +1043,7 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     // rotate so the next boot replays only its own tail.
     if s.wal_rotated == 0
         && s.replay_marker_sent == 1
-        && s.wal_fd >= 0
+        && s.wal_file >= 0
         && s.wal_staged == 0
         && !s.rotator.busy()
     {

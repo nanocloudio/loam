@@ -80,7 +80,7 @@ fluxor run loam-s3 \
 |---|---|
 | [`loam-s3`](packaging/service/loam-s3/) | An S3 endpoint: wave's `http` and `s3_serve` over the `loam-node` stack (loam's `storage.object` provider, the admin plane and one body store). Every request is SigV4-signed; the credentials file maps an access key to its secret, its bucket scope and the capability it acts under |
 | [`loam-admin`](packaging/service/loam-admin/) | A node's admin plane over mutual TLS: the session layer (`admin_gate`) in front of `admin_router`, the namespace, the object index and a body store. Clients present capabilities before anything else; the mesh root they chain to is configuration |
-| [`loam-nbd`](packaging/service/loam-nbd/) | A loam volume as an NBD block device: `nbd_serve` over `loam_volume`, which reaches its node over mutual TLS and holds the volume's writer lease |
+| [`loam-nbd`](packaging/service/loam-nbd/) | A loam volume as an NBD block device behind mutual TLS: `nbd_serve` over `loam_volume`, which reaches its node over mutual TLS and holds the volume's writer lease; the export admits only a client whose certificate chains to its `ca` |
 | [`loam-body`](packaging/service/loam-body/) | A body store behind one mutually authenticated `remote_channel` session: a node of another graph's body fleet |
 | [`loam-crypt-nbd`](packaging/service/loam-crypt-nbd/) | loam-nbd with fluxor's `crypt_block` between the export and the volume: the node holding the volume stores only ciphertext |
 

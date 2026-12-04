@@ -1,8 +1,4 @@
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts the shared bodies and cores from modules/common whole; each shim drives a subset"
-)]
 
 // Loam's body_store PIC module. Disk-backed content-addressed
 // object body store; bodies live at `<root_dir>/<hex(sha256)>`.
@@ -20,32 +16,28 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/mechanics/loam_hash.rs"]
-mod hash;
+pub mod hash;
 
 #[path = "../../common/mechanics/loam_limits.rs"]
-mod limits;
+pub mod limits;
 
 #[path = "../../common/mechanics/fs_names.rs"]
-mod fs_names;
+pub mod fs_names;
 
 #[path = "../../common/mechanics/loam_body_wire.rs"]
-mod wire;
+pub mod wire;
 use wire as body_wire;
 
 #[path = "../../common/mechanics/body_frame.rs"]
-mod body_frame;
+pub mod body_frame;
 
 use fluxor_sdk::crypto::sha256;
 
 #[path = "../../common/mechanics/loam_ec_wire.rs"]
-mod ec_wire;
+pub mod ec_wire;
 
-#[allow(
-    dead_code,
-    reason = "shared PIC body; each module shim drives a subset"
-)]
 #[path = "../../common/mechanics/body_store_body.rs"]
-mod body;
+pub mod body;
 
 mod params_def {
     use super::body::{ModuleState, ROOT_DIR_BUF};
@@ -66,10 +58,6 @@ mod params_def {
 }
 
 fluxor_rt::module_facts! { state: body::ModuleState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// The module ABI's constructor: `state_ptr` points to `state_size`
@@ -98,9 +86,8 @@ pub unsafe extern "C" fn module_new(
     }
 }
 
-/// Decode the `root_dir` param: either a TLV blob (`[0xFE, 0x01, …]`)
-/// with `tag = 1` entry, or a raw byte slice. Mirrors the dual-mode
-/// decoder in `namespace_pic_body::decode_wal_path_params`.
+/// Decode the `root_dir` param: either a TLV blob (`[0xFE, 0x01, …]`),
+/// through the generated `params_def::parse_tlv`, or a raw byte slice.
 unsafe fn decode_root_dir_params(state_ptr: *mut u8, params: *const u8, params_len: usize) {
     if params.is_null() || params_len == 0 {
         return;

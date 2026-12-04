@@ -1,8 +1,4 @@
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts the shared bodies and cores from modules/common whole; each shim drives a subset"
-)]
 
 // Loam's admin_router PIC module: composes the admin wire's
 // operations over the namespace, object and body planes. Step body in
@@ -24,38 +20,30 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/mechanics/loam_admin_wire.rs"]
-mod admin;
+pub mod admin;
 
 #[path = "../../common/mechanics/loam_limits.rs"]
-mod limits;
+pub mod limits;
 
 #[path = "../../common/mechanics/loam_wire.rs"]
-mod ns_wire;
+pub mod ns_wire;
 
 #[path = "../../common/mechanics/loam_body_wire.rs"]
-mod body_wire;
+pub mod body_wire;
 
 #[path = "../../common/mechanics/body_frame.rs"]
-mod body_frame;
+pub mod body_frame;
 
 #[path = "../../common/mechanics/loam_object_wire.rs"]
-mod obj_wire;
+pub mod obj_wire;
 
 #[path = "../../common/mechanics/loam_volume_map_wire.rs"]
-mod map_wire;
+pub mod map_wire;
 
-#[allow(
-    dead_code,
-    reason = "shared PIC body; each module shim drives a subset"
-)]
 #[path = "../../common/mechanics/admin_router_body.rs"]
-mod body;
+pub mod body;
 
 fluxor_rt::module_facts! { state: body::ModuleState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// Input indices after `admin_in`.
 const NS_RESP_IN: u8 = 1;

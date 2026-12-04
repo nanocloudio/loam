@@ -15,9 +15,9 @@
 // `wal_io`. Replay validates CRCs and stops on a torn tail.
 //
 // No `fs` call waits on the device: `OPEN_CREATE`, `FSYNC_NAME` and
-// `FSYNC` may answer `EINPROGRESS` (taken, not decided — re-asked
+// `FSYNC` may answer `IN_PROGRESS` (taken, not decided — re-asked
 // byte-identically on a later step), `CAPS`, `SEEK` and `READ` may
-// answer `EAGAIN` (nothing consumed — asked again later), and `WRITE` /
+// answer `RETRY` (nothing consumed — asked again later), and `WRITE` /
 // `READ` move short counts. So opening the log, each append and each
 // replay are step machines held in the state, resumed where they
 // stopped. One job runs at a time; while it is undecided no further
@@ -34,6 +34,8 @@
 
 use fluxor_rt::StepReturn;
 
+use fluxor_abi::answer;
+
 const READ_BUF: usize = 4200;
 const SCRATCH: usize = 4200;
 pub const LOG_PATH_BUF: usize = 256;
@@ -44,17 +46,11 @@ const FS_OPEN_CREATE: u32 = crate::abi::registry::fs::OPEN_CREATE;
 const FS_READ: u32 = crate::abi::registry::fs::READ;
 const FS_SEEK: u32 = crate::abi::registry::fs::SEEK;
 const FS_CLOSE: u32 = crate::abi::registry::fs::CLOSE;
-const FS_STAT: u32 = crate::abi::registry::fs::STAT;
 const FS_FSYNC: u32 = crate::abi::registry::fs::FSYNC;
 const FS_WRITE: u32 = crate::abi::registry::fs::WRITE;
 
-/// `EAGAIN`: not now, nothing consumed. `EINPROGRESS`: taken, not yet
-/// decided. Neither is ever a failure, an end of data or an absence.
-const EAGAIN: i32 = -11;
-const EINPROGRESS: i32 = -36;
-
 const fn pending(rc: i32) -> bool {
-    rc == EAGAIN || rc == EINPROGRESS
+    rc == answer::RETRY || rc == answer::IN_PROGRESS
 }
 
 /// Boot: the log is being opened, then scanned for its clean tail.
@@ -68,11 +64,6 @@ const PHASE_CAPS: u8 = 4;
 /// The log's name is being fenced (`FSYNC_NAME`, re-asked until it
 /// decides).
 const PHASE_NAME: u8 = 5;
-
-/// `fail_rc` for a log that did not open.
-const FAIL_OPEN: i32 = -4;
-/// `fail_rc` for a log whose name cannot be made durable.
-const FAIL_NAME: i32 = -5;
 
 const JOB_NONE: u8 = 0;
 const JOB_APPEND: u8 = 1;
@@ -100,7 +91,7 @@ pub struct ModuleState {
     pub out_chan: i32,
     pub log_path: [u8; LOG_PATH_BUF],
     pub log_path_len: u16,
-    pub log_fd: i32,
+    pub log_file: i32,
     pub current_offset: u64,
     pub scratch: [u8; SCRATCH],
     pub ticks: u32,
@@ -132,6 +123,9 @@ pub struct ModuleState {
     pub rd_buf: [u8; super::wire::MAX_RECORD],
 }
 
+/// # Safety
+/// `state_ptr` is null or points to `state_size` writable bytes that outlive the module, and
+/// `syscalls` is null or points to the runtime's syscall table, live for the module's whole life.
 pub unsafe fn module_new_impl(
     in_chan: i32,
     out_chan: i32,
@@ -150,13 +144,16 @@ pub unsafe fn module_new_impl(
     s.syscalls = syscalls;
     s.in_chan = in_chan;
     s.out_chan = out_chan;
-    s.log_fd = -1;
+    s.log_file = -1;
     0
 }
 
 /// Set the log file path after init. Bytes are copied into the
 /// inline buffer; subsequent `open_log_from_state` opens or
 /// creates the file via FS_OPEN_CREATE.
+///
+/// # Safety
+/// `state_ptr` is null or points to the `ModuleState` a `module_new_*` call initialised.
 pub unsafe fn set_log_path(state_ptr: *mut u8, path: &[u8]) -> bool {
     if state_ptr.is_null() || path.is_empty() || path.len() > LOG_PATH_BUF {
         return false;
@@ -171,6 +168,9 @@ pub unsafe fn set_log_path(state_ptr: *mut u8, path: &[u8]) -> bool {
 /// end that sets `current_offset`. Torn-tail tolerant. Neither is done
 /// here: both may take the provider several steps, so the module's
 /// steps drive them, and no request is read until they are done.
+///
+/// # Safety
+/// `state_ptr` is null or points to the `ModuleState` a `module_new_*` call initialised.
 pub unsafe fn open_log_from_state(state_ptr: *mut u8) -> i32 {
     if state_ptr.is_null() {
         return -1;
@@ -180,7 +180,7 @@ pub unsafe fn open_log_from_state(state_ptr: *mut u8) -> i32 {
     if len == 0 || len > LOG_PATH_BUF {
         return -3;
     }
-    s.log_fd = -1;
+    s.log_file = -1;
     s.phase = PHASE_OPEN;
     s.job = JOB_NONE;
     0
@@ -191,7 +191,7 @@ pub unsafe fn open_log_from_state(state_ptr: *mut u8) -> i32 {
 unsafe fn boot(s: &mut ModuleState, sys: &super::SyscallTable) -> bool {
     if s.phase == PHASE_OPEN {
         let len = (s.log_path_len as usize).min(LOG_PATH_BUF);
-        let fd = (sys.provider_call)(
+        let file = (sys.provider_call)(
             -1,
             FS_OPEN_CREATE,
             s.log_path.as_mut_ptr(),
@@ -199,15 +199,15 @@ unsafe fn boot(s: &mut ModuleState, sys: &super::SyscallTable) -> bool {
             core::ptr::null_mut(),
             0,
         );
-        if pending(fd) {
+        if pending(file) {
             return false;
         }
-        if fd < 0 {
-            s.fail_rc = FAIL_OPEN;
+        if file < 0 {
+            s.fail_rc = file;
             s.phase = PHASE_FAILED;
             return true;
         }
-        s.log_fd = fd;
+        s.log_file = file;
         s.phase = PHASE_CAPS;
     }
     if s.phase == PHASE_CAPS {
@@ -256,9 +256,9 @@ unsafe fn boot(s: &mut ModuleState, sys: &super::SyscallTable) -> bool {
 /// The log's name cannot be made durable, so no append over it may be
 /// acknowledged: close it and fail the open closed.
 unsafe fn name_unfenceable(s: &mut ModuleState, sys: &super::SyscallTable) -> bool {
-    if s.log_fd >= 0 {
+    if s.log_file >= 0 {
         let _ = (sys.provider_call)(
-            s.log_fd,
+            s.log_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
@@ -266,8 +266,8 @@ unsafe fn name_unfenceable(s: &mut ModuleState, sys: &super::SyscallTable) -> bo
             0,
         );
     }
-    s.log_fd = -1;
-    s.fail_rc = FAIL_NAME;
+    s.log_file = -1;
+    s.fail_rc = answer::READ_ONLY;
     s.phase = PHASE_FAILED;
     true
 }
@@ -283,12 +283,12 @@ enum ReadSome {
 }
 
 /// Fill `buf[at..end]` with `READ`s while bytes keep moving. Stops at
-/// the first `EAGAIN` (resume later from the count it answers), at EOF
+/// the first `RETRY` (resume later from the count it answers), at EOF
 /// or an error, or once full. Bounded: every further call has moved at
 /// least one byte.
 unsafe fn read_some(
     sys: &super::SyscallTable,
-    fd: i32,
+    file: i32,
     buf: *mut u8,
     at: usize,
     end: usize,
@@ -296,7 +296,14 @@ unsafe fn read_some(
     let mut filled = at;
     while filled < end {
         let want = end - filled;
-        let n = (sys.provider_call)(fd, FS_READ, core::ptr::null_mut(), 0, buf.add(filled), want);
+        let n = (sys.provider_call)(
+            file,
+            FS_READ,
+            core::ptr::null_mut(),
+            0,
+            buf.add(filled),
+            want,
+        );
         if pending(n) {
             return ReadSome::Pending(filled);
         }
@@ -316,14 +323,14 @@ unsafe fn read_some(
 /// for `emit` the descriptor is back at the append tail); `None` while
 /// more remains for a later step.
 unsafe fn read_records(s: &mut ModuleState, sys: &super::SyscallTable, emit: bool) -> Option<()> {
-    let fd = s.log_fd;
+    let file = s.log_file;
     let mut records = 0u32;
     loop {
         match s.stage {
             RD_SEEK => {
                 let mut zero = crate::abi::contracts::storage::fs::seek::encode(0);
                 let rc = (sys.provider_call)(
-                    fd,
+                    file,
                     FS_SEEK,
                     zero.as_mut_ptr(),
                     zero.len(),
@@ -344,7 +351,7 @@ unsafe fn read_records(s: &mut ModuleState, sys: &super::SyscallTable, emit: boo
                     return None;
                 }
                 let at = (s.rd_filled as usize).min(8);
-                match read_some(sys, fd, s.rd_hdr.as_mut_ptr(), at, 8) {
+                match read_some(sys, file, s.rd_hdr.as_mut_ptr(), at, 8) {
                     ReadSome::Pending(n) => {
                         s.rd_filled = n as u32;
                         return None;
@@ -368,7 +375,7 @@ unsafe fn read_records(s: &mut ModuleState, sys: &super::SyscallTable, emit: boo
             RD_BODY => {
                 let len = (s.rd_len as usize).min(super::wire::MAX_RECORD);
                 let at = (s.rd_filled as usize).min(len);
-                match read_some(sys, fd, s.rd_buf.as_mut_ptr(), at, len) {
+                match read_some(sys, file, s.rd_buf.as_mut_ptr(), at, len) {
                     ReadSome::Pending(n) => {
                         s.rd_filled = n as u32;
                         return None;
@@ -422,7 +429,7 @@ unsafe fn read_records(s: &mut ModuleState, sys: &super::SyscallTable, emit: boo
                 let mut off_bytes =
                     crate::abi::contracts::storage::fs::seek::encode(s.current_offset);
                 let rc = (sys.provider_call)(
-                    fd,
+                    file,
                     FS_SEEK,
                     off_bytes.as_mut_ptr(),
                     off_bytes.len(),
@@ -438,6 +445,9 @@ unsafe fn read_records(s: &mut ModuleState, sys: &super::SyscallTable, emit: boo
     }
 }
 
+/// # Safety
+/// `state_ptr` is null or points to the `ModuleState` a `module_new_*` call initialised, whose
+/// syscall table is still live.
 pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     if state_ptr.is_null() {
         return StepReturn::error(-1);
@@ -511,7 +521,7 @@ unsafe fn handle_append(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &
             return;
         }
     };
-    if s.log_fd < 0 {
+    if s.log_file < 0 {
         emit_append_nak(s, sys, cid);
         return;
     }
@@ -548,7 +558,7 @@ unsafe fn drive_append(s: &mut ModuleState, sys: &super::SyscallTable) {
                 let mut off_bytes =
                     crate::abi::contracts::storage::fs::seek::encode(s.current_offset);
                 let seek_rc = (sys.provider_call)(
-                    s.log_fd,
+                    s.log_file,
                     FS_SEEK,
                     off_bytes.as_mut_ptr(),
                     off_bytes.len(),
@@ -572,7 +582,7 @@ unsafe fn drive_append(s: &mut ModuleState, sys: &super::SyscallTable) {
                 }
                 let want = end - off;
                 let wrote = (sys.provider_call)(
-                    s.log_fd,
+                    s.log_file,
                     FS_WRITE,
                     core::ptr::null_mut(),
                     0,
@@ -592,7 +602,7 @@ unsafe fn drive_append(s: &mut ModuleState, sys: &super::SyscallTable) {
             _ => {
                 // Re-asked byte-identically until it decides.
                 let rc = (sys.provider_call)(
-                    s.log_fd,
+                    s.log_file,
                     FS_FSYNC,
                     core::ptr::null_mut(),
                     0,
@@ -647,7 +657,7 @@ unsafe fn handle_replay(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &
             return;
         }
     };
-    if s.log_fd < 0 {
+    if s.log_file < 0 {
         let _ = emit_replay_end(s, sys, cid, 0);
         return;
     }

@@ -34,11 +34,6 @@
 //
 // The includer's scope provides `SyscallTable` and `body_wire`.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 /// `[len:u32]`.
 pub const LEN_HDR: usize = 4;
 /// `[cid:u32]`.
@@ -66,6 +61,10 @@ pub const PIECE_MIN: usize = 64;
 /// Offer `len` bytes at `src` to `chan`. A write the channel cannot take
 /// whole is offered again a quarter the size, down to `PIECE_MIN`.
 /// Returns the bytes taken; 0 when the channel took none.
+///
+/// # Safety
+/// `sys` is the module's live syscall table, `chan` a channel the module writes, and `src` points
+/// to `len` readable bytes.
 pub unsafe fn offer(sys: &super::SyscallTable, chan: i32, src: *const u8, len: usize) -> usize {
     let mut n = len;
     loop {
@@ -142,6 +141,12 @@ pub struct Inbox<const N: usize> {
     pub buf: [u8; N],
 }
 
+impl<const N: usize> Default for Inbox<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<const N: usize> Inbox<N> {
     pub const fn new() -> Self {
         Self {
@@ -159,6 +164,10 @@ impl<const N: usize> Inbox<N> {
 
     /// Read toward the next whole record. Reads only what the current
     /// frame still owes, so the channel keeps every byte after it.
+    ///
+    /// # Safety
+    /// `sys` is the module's live syscall table, and `chan` a channel the module reads (or
+    /// negative).
     pub unsafe fn pull(&mut self, sys: &super::SyscallTable, chan: i32) -> Pull {
         if self.broken != 0 {
             return Pull::Malformed;
@@ -265,6 +274,12 @@ pub struct Sender {
     owed: u8,
 }
 
+impl Default for Sender {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Sender {
     pub const fn new() -> Self {
         Self {
@@ -291,6 +306,10 @@ impl Sender {
     /// Offer what is owed. `record` is the staged record (at least
     /// `record_len` bytes). True once the whole frame has been taken, and
     /// when nothing is owed.
+    ///
+    /// # Safety
+    /// `sys` is the module's live syscall table, and `chan` a channel the module writes (or
+    /// negative).
     pub unsafe fn flush(&mut self, sys: &super::SyscallTable, chan: i32, record: &[u8]) -> bool {
         if self.owed == 0 {
             return true;
@@ -325,6 +344,12 @@ pub struct Ring<const N: usize> {
     head: u32,
     len: u32,
     pub buf: [u8; N],
+}
+
+impl<const N: usize> Default for Ring<N> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<const N: usize> Ring<N> {
@@ -383,6 +408,10 @@ impl<const N: usize> Ring<N> {
     }
 
     /// Offer the queued bytes. True once the ring is empty.
+    ///
+    /// # Safety
+    /// `sys` is the module's live syscall table, and `chan` a channel the module writes (or
+    /// negative).
     pub unsafe fn flush(&mut self, sys: &super::SyscallTable, chan: i32) -> bool {
         if chan < 0 {
             return self.len == 0;

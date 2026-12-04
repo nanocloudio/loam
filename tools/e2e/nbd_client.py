@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """A minimal NBD client for the loam-nbd gate: fixed-newstyle negotiation
 and the transmission phase's READ, WRITE (optionally FUA), FLUSH and DISC.
+The export is behind mutual TLS, the session the transport from the first
+byte: `--tls` names the CA the server's certificate must chain to and the
+client certificate and key (PEM) presented to it.
 
-usage: nbd_client.py <host:port> <command> [args...]
+usage: nbd_client.py [--tls <ca.pem> <cert.pem> <key.pem>] <host:port> <command> [args...]
 
   size                         print the export's size in bytes
   write <offset> <file> [fua]  write the file's bytes at offset
@@ -16,6 +19,7 @@ Exits non-zero, naming the error, on any refusal.
 """
 
 import socket
+import ssl
 import struct
 import sys
 
@@ -46,8 +50,13 @@ def recv_exact(s, n):
 
 
 class Nbd:
-    def __init__(self, host, port):
+    def __init__(self, host, port, tls=None):
         self.s = socket.create_connection((host, port), timeout=60)
+        if tls:
+            ca, cert, key = tls
+            ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=ca)
+            ctx.load_cert_chain(cert, key)
+            self.s = ctx.wrap_socket(self.s, server_hostname=host)
         magic, opt = struct.unpack(">QQ", recv_exact(self.s, 16))
         if magic != MAGIC or opt != IHAVEOPT:
             raise SystemExit("nbd: not a newstyle server")
@@ -107,14 +116,18 @@ class Nbd:
 
 
 def main():
-    host, port = sys.argv[1].rsplit(":", 1)
-    n = Nbd(host, int(port))
-    if sys.argv[2] == "script":
-        for line in open(sys.argv[3]):
+    args = sys.argv[1:]
+    tls = None
+    if args and args[0] == "--tls":
+        tls, args = tuple(args[1:4]), args[4:]
+    host, port = args[0].rsplit(":", 1)
+    n = Nbd(host, int(port), tls)
+    if args[1] == "script":
+        for line in open(args[2]):
             if line.strip():
                 n.run(line.split())
     else:
-        n.run(sys.argv[2:])
+        n.run(args[1:])
     n.close()
 
 

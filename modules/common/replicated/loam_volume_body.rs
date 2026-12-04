@@ -17,7 +17,7 @@
 //
 // - `EXEC` completes inside the call when it can: a read of resident
 //   extents, a write that stages without a fetch, a flush with nothing
-//   left to commit. Anything that needs the store answers `EAGAIN` and
+//   left to commit. Anything that needs the store answers `RETRY` and
 //   arranges what it needs — the fetch, or the commit — so a retry
 //   after the module has stepped completes. A retried write of the same
 //   bytes changes nothing and so owes no new commit, which is what lets
@@ -37,7 +37,7 @@
 // Failure is closed. A commit refused `CONFLICT` or `LEASE_LOST`, a
 // lease that cannot be renewed before its deadline, a store that loses a
 // committed body, or a peer that stops answering ends the device: every
-// request after it fails `EIO`, staged writes are dropped, and nothing is
+// request after it fails `IO_FAILED`, staged writes are dropped, and nothing is
 // merged. A new instance reopens the volume at its committed revision.
 //
 // The includer's scope provides `SyscallTable`, `abi` (block contract
@@ -55,6 +55,8 @@ use super::abi::contracts::storage::block::{self as blk, Cpl, Description, Req};
 use super::abi::fence::Fence;
 use super::admin as aw;
 use super::map_wire as map;
+
+use fluxor_abi::answer;
 
 /// Largest extent this module holds: the largest power of two one body
 /// carries (`MAX_EXTENT_SIZE` is 60 KiB). The module moves through a
@@ -88,14 +90,6 @@ const TTL_MIN_MS: u32 = 100;
 const KIND_VOLUME: u8 = 3;
 const DIGEST: usize = 32;
 const SOURCE_DOMAIN: &[u8] = b"loam-volume-block\x01";
-
-const EIO: i32 = -5;
-const ENOENT: i32 = -2;
-const EAGAIN: i32 = -11;
-const EACCES: i32 = -13;
-const EBUSY: i32 = -16;
-const EINVAL: i32 = -22;
-const ENOSYS: i32 = -38;
 
 const P_LEASE: u8 = 0;
 const P_LOOKUP: u8 = 1;
@@ -219,7 +213,7 @@ pub struct ModuleState {
     /// lease is released, and the module reports itself done.
     pub draining: u8,
     pub drained: u8,
-    /// Negative errno once the device has failed; every request gets it.
+    /// Negative answer once the device has failed; every request gets it.
     pub fail: i32,
     pub ready_reported: u8,
     pub fail_reported: u8,
@@ -330,6 +324,10 @@ pub const CAP_PATH_MAX: usize = 255;
 /// Zero the state and bind the block channel. The admin transport
 /// (`connect_link` / `connect_net`) and the parameters are set after
 /// this, and checked on the first step.
+///
+/// # Safety
+/// `state_ptr` is null or points to `state_size` writable bytes that outlive the module, and
+/// `syscalls` is null or points to the runtime's syscall table, live for the module's whole life.
 pub unsafe fn module_new_impl(
     blocks_chan: i32,
     state_ptr: *mut u8,
@@ -363,7 +361,7 @@ pub unsafe fn module_new_impl(
     );
     if rc < 0 {
         s.phase = P_FAILED;
-        s.fail = EIO;
+        s.fail = answer::IO_FAILED;
     }
     s.holder.copy_from_slice(&seed[..aw::LEASE_HOLDER_LEN]);
     s.next_cid = u32::from_le_bytes([seed[16], seed[17], seed[18], seed[19]]).max(1);
@@ -371,6 +369,9 @@ pub unsafe fn module_new_impl(
 }
 
 /// Set the parameters directly, as the TLV parser does.
+///
+/// # Safety
+/// `state_ptr` points to the `ModuleState` a `module_new_*` call initialised.
 pub unsafe fn configure(
     state_ptr: *mut u8,
     root: &[u8],
@@ -388,6 +389,10 @@ pub unsafe fn configure(
 /// Bring up the admin transport the parameters chose: the network
 /// through a client-mode `tls` when an `admin` authority is set, else an
 /// in-graph link as `link_session`.
+///
+/// # Safety
+/// `state_ptr` points to the `ModuleState` `module_new_impl` initialised, whose syscall table is
+/// still live, and `admin_in` / `admin_out` are channels the module holds.
 pub unsafe fn connect(
     state_ptr: *mut u8,
     admin_in: i32,
@@ -408,7 +413,7 @@ pub unsafe fn connect(
 /// first step.
 #[allow(
     clippy::manual_memcpy,
-    reason = "a slice copy of a runtime length pulls panic paths the PIC link does not carry"
+    reason = "set_admin copies a parameter of runtime length into the fixed authority buffer; copy_from_slice of that length pulls panic paths the PIC link does not carry"
 )]
 pub fn set_admin(s: &mut ModuleState, v: &[u8]) {
     if v.len() > s.admin.len() {
@@ -425,7 +430,7 @@ pub fn set_admin(s: &mut ModuleState, v: &[u8]) {
 /// refused at the first step.
 #[allow(
     clippy::manual_memcpy,
-    reason = "a slice copy of a runtime length pulls panic paths the PIC link does not carry"
+    reason = "set_capability copies the capability path, a parameter of runtime length, into its fixed buffer by index for the same PIC-link reason as set_admin"
 )]
 pub fn set_capability(s: &mut ModuleState, v: &[u8]) {
     if v.len() > CAP_PATH_MAX {
@@ -605,14 +610,26 @@ unsafe fn timeout_check(s: &mut ModuleState, t: u64) {
         // One call per arm: a match yielding the message would lower to a
         // table of absolute pointers, which a PIC module cannot hold.
         match s.job {
-            J_ACQUIRE | J_RENEW => fail(s, EIO, b"[loam_volume] the node stopped answering: lease"),
-            J_LOOKUP | J_ROOT | J_LEAF | J_EXTENT => {
-                fail(s, EIO, b"[loam_volume] the node stopped answering: fetch")
-            }
-            J_PUT_BODIES | J_PUT_LEAF | J_PUT_ROOT => {
-                fail(s, EIO, b"[loam_volume] the node stopped answering: put")
-            }
-            _ => fail(s, EIO, b"[loam_volume] the node stopped answering: commit"),
+            J_ACQUIRE | J_RENEW => fail(
+                s,
+                answer::IO_FAILED,
+                b"[loam_volume] the node stopped answering: lease",
+            ),
+            J_LOOKUP | J_ROOT | J_LEAF | J_EXTENT => fail(
+                s,
+                answer::IO_FAILED,
+                b"[loam_volume] the node stopped answering: fetch",
+            ),
+            J_PUT_BODIES | J_PUT_LEAF | J_PUT_ROOT => fail(
+                s,
+                answer::IO_FAILED,
+                b"[loam_volume] the node stopped answering: put",
+            ),
+            _ => fail(
+                s,
+                answer::IO_FAILED,
+                b"[loam_volume] the node stopped answering: commit",
+            ),
         }
     }
 }
@@ -664,7 +681,11 @@ unsafe fn bodies_pump(s: &mut ModuleState, t: u64) {
             }
         }
         let Some(k) = found else {
-            fail(s, EIO, b"[loam_volume] ack for another request");
+            fail(
+                s,
+                answer::IO_FAILED,
+                b"[loam_volume] ack for another request",
+            );
             return;
         };
         let slot = s.pipe_slots[k] as usize;
@@ -749,7 +770,11 @@ unsafe fn on_ack(s: &mut ModuleState, t: u64, frame: &[u8]) {
     s.io_len = 0;
     s.io_sent = 0;
     if cid_of(frame) != s.job_cid {
-        fail(s, EIO, b"[loam_volume] ack for another request");
+        fail(
+            s,
+            answer::IO_FAILED,
+            b"[loam_volume] ack for another request",
+        );
         return;
     }
     match job {
@@ -763,7 +788,11 @@ unsafe fn on_ack(s: &mut ModuleState, t: u64, frame: &[u8]) {
         // Released or not, the writer is done with the volume: a lease it
         // could not release lapses at its TTL.
         J_RELEASE => s.drained = 1,
-        _ => fail(s, EIO, b"[loam_volume] ack with nothing in flight"),
+        _ => fail(
+            s,
+            answer::IO_FAILED,
+            b"[loam_volume] ack with nothing in flight",
+        ),
     }
 }
 
@@ -772,26 +801,30 @@ unsafe fn on_ack(s: &mut ModuleState, t: u64, frame: &[u8]) {
 fn open_error(s: &ModuleState) -> i32 {
     let bs = s.block_size;
     if s.root_len == 0 || s.path_len == 0 || s.bad_param != 0 {
-        return EINVAL;
+        return answer::INVALID;
     }
     if bs < 512 || !bs.is_power_of_two() || bs as usize > EXTENT_CAP {
-        return EINVAL;
+        return answer::INVALID;
     }
     if s.ttl_ms < TTL_MIN_MS || s.ttl_ms > super::limits::LEASE_TTL_MAX_MS {
-        return EINVAL;
+        return answer::INVALID;
     }
     0
 }
 
 unsafe fn on_lease(s: &mut ModuleState, t: u64, job: u8, frame: &[u8]) {
     let Ok((_, status, fence, _)) = aw::decode_admin_lease_ack(frame) else {
-        fail(s, EIO, b"[loam_volume] lease ack does not decode");
+        fail(
+            s,
+            answer::IO_FAILED,
+            b"[loam_volume] lease ack does not decode",
+        );
         return;
     };
     match (job, status) {
         (J_ACQUIRE, aw::STATUS_OK) if s.expect_fence != 0 && fence != s.expect_fence => fail(
             s,
-            EACCES,
+            answer::DENIED,
             b"[loam_volume] the lease is not under the fence the key was released for",
         ),
         (J_ACQUIRE, aw::STATUS_OK) => {
@@ -800,21 +833,29 @@ unsafe fn on_lease(s: &mut ModuleState, t: u64, job: u8, frame: &[u8]) {
             s.phase = P_LOOKUP;
         }
         (J_RENEW, aw::STATUS_OK) if fence == s.lease_fence => s.lease_at = s.job_at,
-        (J_ACQUIRE, aw::STATUS_LEASE_HELD) => {
-            fail(s, EBUSY, b"[loam_volume] the volume has another writer")
-        }
+        (J_ACQUIRE, aw::STATUS_LEASE_HELD) => fail(
+            s,
+            answer::BUSY,
+            b"[loam_volume] the volume has another writer",
+        ),
         (J_ACQUIRE, aw::STATUS_BUSY) => s.retry_at = t + ACQUIRE_RETRY_MS,
         // A renew refused busy is asked again next step; the deadline
         // decides whether it came in time.
         (J_RENEW, aw::STATUS_BUSY) => {}
-        (_, aw::STATUS_FORBIDDEN) => fail(s, EACCES, b"[loam_volume] no grant for the volume"),
-        _ => fail(s, EIO, b"[loam_volume] writer lease lost"),
+        (_, aw::STATUS_FORBIDDEN) => {
+            fail(s, answer::DENIED, b"[loam_volume] no grant for the volume")
+        }
+        _ => fail(s, answer::IO_FAILED, b"[loam_volume] writer lease lost"),
     }
 }
 
 unsafe fn on_lookup(s: &mut ModuleState, frame: &[u8]) {
     let Ok((_, status, binding)) = aw::decode_admin_lookup_ack(frame) else {
-        fail(s, EIO, b"[loam_volume] lookup ack does not decode");
+        fail(
+            s,
+            answer::IO_FAILED,
+            b"[loam_volume] lookup ack does not decode",
+        );
         return;
     };
     match (status, binding) {
@@ -824,12 +865,24 @@ unsafe fn on_lookup(s: &mut ModuleState, frame: &[u8]) {
                 s.revision = b.revision;
                 s.phase = P_ROOT;
             }
-            None => fail(s, EIO, b"[loam_volume] volume binding names no digest"),
+            None => fail(
+                s,
+                answer::IO_FAILED,
+                b"[loam_volume] volume binding names no digest",
+            ),
         },
-        (aw::STATUS_OK, _) => fail(s, EINVAL, b"[loam_volume] the path is not a volume"),
-        (aw::STATUS_NOT_FOUND, _) => fail(s, ENOENT, b"[loam_volume] no volume at the path"),
-        (aw::STATUS_FORBIDDEN, _) => fail(s, EACCES, b"[loam_volume] no grant for the volume"),
-        _ => fail(s, EIO, b"[loam_volume] lookup refused"),
+        (aw::STATUS_OK, _) => fail(
+            s,
+            answer::INVALID,
+            b"[loam_volume] the path is not a volume",
+        ),
+        (aw::STATUS_NOT_FOUND, _) => {
+            fail(s, answer::NOT_FOUND, b"[loam_volume] no volume at the path")
+        }
+        (aw::STATUS_FORBIDDEN, _) => {
+            fail(s, answer::DENIED, b"[loam_volume] no grant for the volume")
+        }
+        _ => fail(s, answer::IO_FAILED, b"[loam_volume] lookup refused"),
     }
 }
 
@@ -885,28 +938,40 @@ unsafe fn on_root(s: &mut ModuleState, frame: &[u8]) {
         _ => {
             fail(
                 s,
-                EIO,
+                answer::IO_FAILED,
                 b"[loam_volume] the committed map root is unreadable",
             );
             return;
         }
     };
     if sha(page) != s.root_digest {
-        fail(s, EIO, b"[loam_volume] map root does not match its digest");
+        fail(
+            s,
+            answer::IO_FAILED,
+            b"[loam_volume] map root does not match its digest",
+        );
         return;
     }
     let Ok(root) = map::decode_root(page) else {
-        fail(s, EIO, b"[loam_volume] map root does not decode");
+        fail(
+            s,
+            answer::IO_FAILED,
+            b"[loam_volume] map root does not decode",
+        );
         return;
     };
     let es = root.extent_size;
     if !es.is_power_of_two() || es as usize > EXTENT_CAP || es < s.block_size {
-        fail(s, EINVAL, b"[loam_volume] extent size unsupported here");
+        fail(
+            s,
+            answer::INVALID,
+            b"[loam_volume] extent size unsupported here",
+        );
         return;
     }
     let count = root.count();
     if count > map::PAGE_ENTRIES {
-        fail(s, EIO, b"[loam_volume] map root too wide");
+        fail(s, answer::IO_FAILED, b"[loam_volume] map root too wide");
         return;
     }
     for i in 0..count {
@@ -922,7 +987,11 @@ unsafe fn on_root(s: &mut ModuleState, frame: &[u8]) {
     s.block_count = root.size_bytes >> s.block_shift;
     s.extent_count = (root.size_bytes + (es as u64 - 1)) >> s.extent_shift;
     if s.block_count == 0 {
-        fail(s, EINVAL, b"[loam_volume] volume smaller than one block");
+        fail(
+            s,
+            answer::INVALID,
+            b"[loam_volume] volume smaller than one block",
+        );
         return;
     }
     let mut h = super::sha256::Sha256::new();
@@ -1062,7 +1131,11 @@ unsafe fn leaf_ready(s: &mut ModuleState, child: u64) -> Option<usize> {
     let cid = take_cid(s);
     match aw::encode_admin_get_body(&mut s.io, cid, &digest) {
         Ok(n) => issue(s, J_LEAF, n),
-        Err(_) => fail(s, EIO, b"[loam_volume] leaf request does not encode"),
+        Err(_) => fail(
+            s,
+            answer::IO_FAILED,
+            b"[loam_volume] leaf request does not encode",
+        ),
     }
     None
 }
@@ -1071,26 +1144,42 @@ unsafe fn on_leaf(s: &mut ModuleState, frame: &[u8]) {
     let page = match got_body(frame) {
         Ok(Some(p)) => p,
         _ => {
-            fail(s, EIO, b"[loam_volume] a committed leaf page is unreadable");
+            fail(
+                s,
+                answer::IO_FAILED,
+                b"[loam_volume] a committed leaf page is unreadable",
+            );
             return;
         }
     };
     let child = s.job_child;
     let k = s.job_slot as usize;
     let Some(want_digest) = s.children.get(child as usize).copied() else {
-        fail(s, EIO, b"[loam_volume] leaf past the map");
+        fail(s, answer::IO_FAILED, b"[loam_volume] leaf past the map");
         return;
     };
     if k >= LEAF_SLOTS || sha(page) != want_digest {
-        fail(s, EIO, b"[loam_volume] leaf page does not match its digest");
+        fail(
+            s,
+            answer::IO_FAILED,
+            b"[loam_volume] leaf page does not match its digest",
+        );
         return;
     }
     let Ok(leaf) = map::decode_leaf(page) else {
-        fail(s, EIO, b"[loam_volume] leaf page does not decode");
+        fail(
+            s,
+            answer::IO_FAILED,
+            b"[loam_volume] leaf page does not decode",
+        );
         return;
     };
     if !map::leaf_fits(&leaf, child, s.size_bytes, s.extent_size) {
-        fail(s, EIO, b"[loam_volume] leaf page does not fit the map");
+        fail(
+            s,
+            answer::IO_FAILED,
+            b"[loam_volume] leaf page does not fit the map",
+        );
         return;
     }
     let count = leaf.count().min(map::PAGE_ENTRIES);
@@ -1155,7 +1244,11 @@ unsafe fn fetch_next(s: &mut ModuleState) {
         let cid = take_cid(s);
         match aw::encode_admin_get_body(&mut s.io, cid, &digest) {
             Ok(n) => issue(s, J_EXTENT, n),
-            Err(_) => fail(s, EIO, b"[loam_volume] extent request does not encode"),
+            Err(_) => fail(
+                s,
+                answer::IO_FAILED,
+                b"[loam_volume] extent request does not encode",
+            ),
         }
         return;
     }
@@ -1164,19 +1257,31 @@ unsafe fn fetch_next(s: &mut ModuleState) {
 unsafe fn on_extent(s: &mut ModuleState, frame: &[u8]) {
     let i = s.job_slot as usize;
     if i >= EXTENT_SLOTS || s.slots[i].state != S_FETCHING {
-        fail(s, EIO, b"[loam_volume] extent ack for no slot");
+        fail(
+            s,
+            answer::IO_FAILED,
+            b"[loam_volume] extent ack for no slot",
+        );
         return;
     }
     let body = match got_body(frame) {
         Ok(Some(b)) => b,
         _ => {
-            fail(s, EIO, b"[loam_volume] a committed extent is unreadable");
+            fail(
+                s,
+                answer::IO_FAILED,
+                b"[loam_volume] a committed extent is unreadable",
+            );
             return;
         }
     };
     let len = extent_len(s, s.slots[i].idx);
     if body.len() > len || sha(body) != s.slots[i].digest {
-        fail(s, EIO, b"[loam_volume] extent does not match its digest");
+        fail(
+            s,
+            answer::IO_FAILED,
+            b"[loam_volume] extent does not match its digest",
+        );
         return;
     }
     s.ext[i][..body.len()].copy_from_slice(body);
@@ -1405,7 +1510,7 @@ unsafe fn run(
                 *target = s.write_gen;
             }
             blk::op::FLUSH => {}
-            _ => return Some(Cpl::bare(r.tag, EINVAL)),
+            _ => return Some(Cpl::bare(r.tag, answer::INVALID)),
         }
         *stage = 2;
     }
@@ -1417,13 +1522,13 @@ unsafe fn run(
 }
 
 /// Wait for a commit — unless the last one was abandoned and nobody has
-/// been told. The first request to ask gets `EIO`, so a consumer that
-/// retries in `EXEC` hears the store's refusal instead of `EAGAIN`
+/// been told. The first request to ask gets `IO_FAILED`, so a consumer that
+/// retries in `EXEC` hears the store's refusal instead of `RETRY`
 /// forever; its retry then starts a fresh commit.
 fn commit_wait(s: &mut ModuleState, tag: u64) -> Option<Cpl> {
     if s.refused != 0 {
         s.refused = 0;
-        return Some(Cpl::bare(tag, EIO));
+        return Some(Cpl::bare(tag, answer::IO_FAILED));
     }
     s.flush_wanted = 1;
     None
@@ -1486,7 +1591,7 @@ unsafe fn fail_waiters(s: &mut ModuleState) {
         if bound {
             s.pending[i].used = 0;
             give_back(s, &p);
-            push_done(s, Cpl::bare(p.req.tag, EIO));
+            push_done(s, Cpl::bare(p.req.tag, answer::IO_FAILED));
             s.refused = 0;
         }
     }
@@ -1641,7 +1746,11 @@ unsafe fn issue_volume(s: &mut ModuleState, job: u8, mode: u8, expected: u64, wi
     };
     match aw::encode_admin_volume(&mut s.io, &req) {
         Ok(n) => issue(s, job, n),
-        Err(_) => fail(s, EIO, b"[loam_volume] volume request does not encode"),
+        Err(_) => fail(
+            s,
+            answer::IO_FAILED,
+            b"[loam_volume] volume request does not encode",
+        ),
     }
 }
 
@@ -1683,7 +1792,11 @@ unsafe fn on_put(s: &mut ModuleState, job: u8, frame: &[u8]) {
 
 unsafe fn on_volume(s: &mut ModuleState, t: u64, job: u8, frame: &[u8]) {
     let Ok((_, status, revision)) = aw::decode_admin_volume_ack(frame) else {
-        fail(s, EIO, b"[loam_volume] volume ack does not decode");
+        fail(
+            s,
+            answer::IO_FAILED,
+            b"[loam_volume] volume ack does not decode",
+        );
         return;
     };
     match (job, status) {
@@ -1705,7 +1818,9 @@ unsafe fn on_volume(s: &mut ModuleState, t: u64, job: u8, frame: &[u8]) {
                 s.retry_at = t + RETRY_MS;
             }
         }
-        (J_BEGIN, aw::STATUS_LEASE_LOST) => fail(s, EIO, b"[loam_volume] writer lease lost"),
+        (J_BEGIN, aw::STATUS_LEASE_LOST) => {
+            fail(s, answer::IO_FAILED, b"[loam_volume] writer lease lost")
+        }
         (J_BEGIN, st) => {
             s.abandon_status = st;
             give_up(s)
@@ -1714,7 +1829,11 @@ unsafe fn on_volume(s: &mut ModuleState, t: u64, job: u8, frame: &[u8]) {
         // Another commit landed, or the lease passed on: this writer's
         // view is no longer the volume, and writing over what it has not
         // read is the corruption the commit exists to refuse.
-        (J_COMMIT, _) => fail(s, EIO, b"[loam_volume] commit refused; device closed"),
+        (J_COMMIT, _) => fail(
+            s,
+            answer::IO_FAILED,
+            b"[loam_volume] commit refused; device closed",
+        ),
         _ => give_up(s),
     }
 }
@@ -1726,7 +1845,7 @@ fn begin_abort(s: &mut ModuleState) {
 }
 
 /// The commit is abandoned; its writes stay staged. The waiter that asks
-/// next hears EIO; the log says what the node answered, at the 1st, 2nd,
+/// next hears IO_FAILED; the log says what the node answered, at the 1st, 2nd,
 /// 4th, … abandon, so a store that keeps refusing cannot flood it.
 unsafe fn give_up(s: &mut ModuleState) {
     s.abandoned = s.abandoned.wrapping_add(1);
@@ -1834,7 +1953,11 @@ unsafe fn issue_lease(s: &mut ModuleState, job: u8, mode: u8) {
         s.ttl_ms,
     ) {
         Ok(n) => issue(s, job, n),
-        Err(_) => fail(s, EINVAL, b"[loam_volume] lease request does not encode"),
+        Err(_) => fail(
+            s,
+            answer::INVALID,
+            b"[loam_volume] lease request does not encode",
+        ),
     }
 }
 
@@ -1852,7 +1975,7 @@ unsafe fn schedule(s: &mut ModuleState, t: u64) {
             let pl = s.path_len as usize;
             match aw::encode_admin_lookup(&mut s.io, cid, &s.root[..rl], &s.path[..pl]) {
                 Ok(n) => issue(s, J_LOOKUP, n),
-                Err(_) => fail(s, EINVAL, b"[loam_volume] lookup does not encode"),
+                Err(_) => fail(s, answer::INVALID, b"[loam_volume] lookup does not encode"),
             }
         }
         P_ROOT => {
@@ -1860,7 +1983,11 @@ unsafe fn schedule(s: &mut ModuleState, t: u64) {
             let digest = s.root_digest;
             match aw::encode_admin_get_body(&mut s.io, cid, &digest) {
                 Ok(n) => issue(s, J_ROOT, n),
-                Err(_) => fail(s, EIO, b"[loam_volume] root request does not encode"),
+                Err(_) => fail(
+                    s,
+                    answer::IO_FAILED,
+                    b"[loam_volume] root request does not encode",
+                ),
             }
         }
         P_READY => {
@@ -1903,7 +2030,7 @@ unsafe fn lease_guard(s: &mut ModuleState, t: u64) {
     if t >= s.lease_at + ttl - (ttl >> 2) {
         fail(
             s,
-            EIO,
+            answer::IO_FAILED,
             b"[loam_volume] lease not renewed in time; device closed",
         );
     }
@@ -1919,13 +2046,17 @@ unsafe fn admin_up(s: &mut ModuleState, t: u64) -> bool {
         if !super::admin_client::load_chains(&mut s.client, text) {
             fail(
                 s,
-                EINVAL,
+                answer::INVALID,
                 b"[loam_volume] capability_chains holds a line that is not a chain, or too many",
             );
             return false;
         }
         if s.client.chain_count == 0 {
-            fail(s, EINVAL, b"[loam_volume] capability_chains holds no chain");
+            fail(
+                s,
+                answer::INVALID,
+                b"[loam_volume] capability_chains holds no chain",
+            );
             return false;
         }
         s.cap_loaded = 1;
@@ -1934,7 +2065,7 @@ unsafe fn admin_up(s: &mut ModuleState, t: u64) -> bool {
         if s.cap_path_len == 0 {
             fail(
                 s,
-                EINVAL,
+                answer::INVALID,
                 b"[loam_volume] the capability parameter is required",
             );
             return false;
@@ -1952,22 +2083,22 @@ unsafe fn admin_up(s: &mut ModuleState, t: u64) -> bool {
                 // lower to a table of absolute pointers.
                 match why {
                     super::admin_client::LOAD_UNOPENABLE => {
-                        fail(s, EINVAL, b"the capability file cannot be opened")
+                        fail(s, answer::INVALID, b"the capability file cannot be opened")
                     }
                     super::admin_client::LOAD_TOO_LARGE => fail(
                         s,
-                        EINVAL,
+                        answer::INVALID,
                         b"the capability file is larger than MAX_CHAINS chains",
                     ),
                     super::admin_client::LOAD_BAD_LINE => fail(
                         s,
-                        EINVAL,
+                        answer::INVALID,
                         b"the capability file holds a line that is not a chain, or too many",
                     ),
                     super::admin_client::LOAD_EMPTY => {
-                        fail(s, EINVAL, b"the capability file holds no chain")
+                        fail(s, answer::INVALID, b"the capability file holds no chain")
                     }
-                    _ => fail(s, EINVAL, b"the capability file cannot be read"),
+                    _ => fail(s, answer::INVALID, b"the capability file cannot be read"),
                 }
                 return false;
             }
@@ -1980,24 +2111,35 @@ unsafe fn admin_up(s: &mut ModuleState, t: u64) -> bool {
         // One call per arm: a match yielding the message would lower to
         // a table of absolute pointers, which a PIC module cannot hold.
         match s.client.why {
-            super::admin_client::WHY_REFUSED => {
-                fail(s, EACCES, b"[loam_volume] the gate refused a capability")
-            }
+            super::admin_client::WHY_REFUSED => fail(
+                s,
+                answer::DENIED,
+                b"[loam_volume] the gate refused a capability",
+            ),
             super::admin_client::WHY_UNAUTHENTICATED => fail(
                 s,
-                EACCES,
+                answer::DENIED,
                 b"[loam_volume] the gate saw no authenticated peer",
             ),
-            super::admin_client::WHY_TIMEOUT => {
-                fail(s, EIO, b"[loam_volume] the admin plane did not answer")
-            }
-            _ => fail(s, EIO, b"[loam_volume] the admin plane connection failed"),
+            super::admin_client::WHY_TIMEOUT => fail(
+                s,
+                answer::IO_FAILED,
+                b"[loam_volume] the admin plane did not answer",
+            ),
+            _ => fail(
+                s,
+                answer::IO_FAILED,
+                b"[loam_volume] the admin plane connection failed",
+            ),
         }
         return false;
     }
     super::admin_client::is_ready(&s.client)
 }
 
+/// # Safety
+/// `state_ptr` is null or points to the `ModuleState` a `module_new_*` call initialised, whose
+/// syscall table is still live.
 pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     if state_ptr.is_null() {
         return StepReturn::error(-1);
@@ -2068,16 +2210,16 @@ pub fn drain(s: &mut ModuleState) {
 
 unsafe fn admitted(s: &ModuleState, body: &[u8]) -> Result<Req, i32> {
     if s.draining != 0 {
-        return Err(EBUSY);
+        return Err(answer::BUSY);
     }
     match s.phase {
         P_READY => {}
         P_FAILED => return Err(s.fail),
-        _ => return Err(EAGAIN),
+        _ => return Err(answer::RETRY),
     }
     match Req::decode(body) {
         Some(r) if caps_of(s).admits(&r) => Ok(r),
-        _ => Err(EINVAL),
+        _ => Err(answer::INVALID),
     }
 }
 
@@ -2099,7 +2241,7 @@ pub unsafe fn provider_dispatch(
 ) -> i32 {
     use super::abi::registry::storage_block as SB;
     if state.is_null() || arg.is_null() {
-        return EINVAL;
+        return answer::INVALID;
     }
     let s = &mut *(state as *mut ModuleState);
     let arg = core::slice::from_raw_parts_mut(arg, arg_len);
@@ -2109,15 +2251,15 @@ pub unsafe fn provider_dispatch(
                 if caps_of(s).encode(arg) {
                     0
                 } else {
-                    EINVAL
+                    answer::INVALID
                 }
             }
             P_FAILED => s.fail,
-            _ => EAGAIN,
+            _ => answer::RETRY,
         },
         SB::EXEC => {
             if arg.len() < blk::exec::ARG_LEN {
-                return EINVAL;
+                return answer::INVALID;
             }
             let r = match admitted(s, arg) {
                 Ok(r) => r,
@@ -2129,7 +2271,7 @@ pub unsafe fn provider_dispatch(
                 0
             };
             if data_len != want || (want != 0 && data.is_null()) {
-                return EINVAL;
+                return answer::INVALID;
             }
             let mut stage = 0u8;
             let mut target = s.write_gen;
@@ -2138,7 +2280,7 @@ pub unsafe fn provider_dispatch(
                     c.encode(&mut arg[blk::exec::CPL..]);
                     c.status
                 }
-                None => EAGAIN,
+                None => answer::RETRY,
             }
         }
         SB::SUBMIT => {
@@ -2147,7 +2289,7 @@ pub unsafe fn provider_dispatch(
                 Err(rc) => return rc,
             };
             if queued(s) >= QUEUE_DEPTH {
-                return EAGAIN;
+                return answer::RETRY;
             }
             let buf = if r.has_buffer() {
                 match fluxor_rt::blk_borrow(sys(s), handle, &r) {
@@ -2188,13 +2330,13 @@ pub unsafe fn provider_dispatch(
             }
             let c = s.done[s.done_head as usize & (QUEUE_DEPTH - 1)];
             if !c.encode(arg) {
-                return EINVAL;
+                return answer::INVALID;
             }
             s.done_head = ((s.done_head as usize + 1) & (QUEUE_DEPTH - 1)) as u32;
             s.done_count -= 1;
             1
         }
-        _ => ENOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 

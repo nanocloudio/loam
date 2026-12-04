@@ -1,8 +1,4 @@
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts the shared bodies and cores from modules/common whole; each shim drives a subset"
-)]
 // Bridge: loam_decision_wire ⇄ Clustor replica group.
 //
 // Proposal path: raw loam Propose records (with correlation_id) arrive
@@ -35,25 +31,25 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/mechanics/loam_limits.rs"]
-mod limits;
+pub mod limits;
 
 #[path = "../../common/mechanics/reply_out.rs"]
-mod reply_out;
+pub mod reply_out;
 
 #[path = "../../common/mechanics/loam_decision_wire.rs"]
-mod wire;
+pub mod wire;
 
 use fluxor_sdk::crypto::sha256;
 
 #[path = "../../common/replicated/commit_proof.rs"]
-mod proof;
+pub mod proof;
 
 // The Clustor consumer facade — the only surface a downstream replicated
 // consumer binds to. It owns the channel envelope (type ids, framing,
 // reassembly) and the committed-entry payload decode, so the bridge holds no
 // copy of Clustor's wire vocabulary and cannot drift from it.
 #[path = "../../../target/fluxor/clustor-common/replica_facade.rs"]
-mod facade;
+pub mod facade;
 
 const BUF: usize = 4400;
 
@@ -117,9 +113,6 @@ pub struct ModuleState {
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
-
-#[no_mangle]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// The module ABI's constructor: `state_ptr` points to `state_size`

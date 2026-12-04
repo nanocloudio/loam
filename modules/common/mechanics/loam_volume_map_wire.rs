@@ -43,11 +43,6 @@
 // Every bound check is a multiplication that cannot overflow at the
 // ceilings below.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 pub const DIGEST_LEN: usize = 32;
 pub const VOLUME_ID_LEN: usize = 16;
 

@@ -1,8 +1,4 @@
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts the shared bodies and cores from modules/common whole; each shim drives a subset"
-)]
 
 // Loam's raft_metadata_client PIC module. Implements the proposer
 // adapter between the public-surface PICs (namespace_router,
@@ -20,29 +16,25 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/mechanics/loam_limits.rs"]
-mod limits;
+pub mod limits;
 
 #[path = "../../common/mechanics/loam_hash.rs"]
-mod hash;
+pub mod hash;
 
 #[path = "../../common/mechanics/loam_decision_wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/mechanics/fs_names.rs"]
-mod fs_names;
+pub mod fs_names;
 
 #[path = "../../common/mechanics/reply_out.rs"]
-mod reply_out;
+pub mod reply_out;
 
 #[path = "../../common/mechanics/wal_io.rs"]
-mod wal;
+pub mod wal;
 
-#[allow(
-    dead_code,
-    reason = "shared PIC body; each module shim drives a subset"
-)]
 #[path = "../../common/replicated/raft_proposer_body.rs"]
-mod body;
+pub mod body;
 
 mod params_def {
     use super::body::{ModuleState, MODE_REPLICATED, MODE_SINGLE_REPLICA, WAL_PATH_BUF};
@@ -74,10 +66,6 @@ mod params_def {
 }
 
 fluxor_rt::module_facts! { state: body::ModuleState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// The module ABI's constructor: `state_ptr` points to `state_size`
@@ -117,21 +105,11 @@ pub unsafe extern "C" fn module_new(
         if rc != 0 {
             return rc;
         }
-        let rc = body::decode_wal_path_params(state_ptr, params, params_len);
-        if rc != 0 {
-            return rc;
-        }
-        // Decode mode from the same TLV blob if present.
-        if !params.is_null() && params_len >= 4 {
-            let is_tlv = *params == 0xFE && *params.add(1) == 0x01;
-            if is_tlv {
-                params_def::parse_tlv(
-                    &mut *(state_ptr as *mut body::ModuleState),
-                    params,
-                    params_len,
-                );
-            }
-        }
+        params_def::parse_tlv(
+            &mut *(state_ptr as *mut body::ModuleState),
+            params,
+            params_len,
+        );
         // Only arms the WAL's open and replay: no `fs` call may wait on
         // the device inside this constructor, so the steps run them. A
         // failed open is reported through the heartbeat and by refusing
@@ -163,7 +141,7 @@ pub unsafe extern "C" fn module_step(state_ptr: *mut u8) -> StepReturn {
 /// nothing to do are both simply silent — which is the pair a bring-up
 /// most needs to tell apart, and telling them apart from outside is
 /// otherwise guesswork. Fields: `w` the WAL descriptor (a leading `-`
-/// means it is not open: `-0000000b`, `EAGAIN`, while the open is still
+/// means it is not open: `-0000000b`, `RETRY`, while the open is still
 /// undecided, otherwise the provider's refusal code), `p`/`c`/`a`
 /// proposals taken in, committed and refused, `e` decode and append
 /// failures, `q` in flight.
@@ -188,8 +166,8 @@ unsafe fn heartbeat(state_ptr: *mut u8) {
     // refusal code when it did not — the code is what separates "no
     // such path" from "the provider rejected the name".
     let (sign_at, hex_at) = (14usize, 15usize);
-    let wal_field = if s.wal_fd >= 0 {
-        s.wal_fd
+    let wal_field = if s.wal_file >= 0 {
+        s.wal_file
     } else {
         s.wal_open_rc
     };

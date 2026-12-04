@@ -34,11 +34,6 @@
 // generation are each resumable across steps (see the sections below).
 // `fs_names` is mounted beside this file by every includer.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 use core::convert::TryInto;
 
 const FS_OPEN: u32 = crate::abi::registry::fs::OPEN;
@@ -263,9 +258,9 @@ pub fn snap_path(wal_path: &[u8], which: u8, out: &mut [u8]) -> usize {
 // ── Non-blocking reads ─────────────────────────────────────────────
 //
 // No `fs` call waits on the device. A `READ` over sectors the provider
-// has not cached starts fetching them and answers `EAGAIN` (or the
+// has not cached starts fetching them and answers `RETRY` (or the
 // short count of what it had), and `SEEK` / `STAT` / `OPEN` answer
-// `EAGAIN` while what they need is being fetched. So every read here is
+// `RETRY` while what they need is being fetched. So every read here is
 // tri-state: a result, `Pending` (ask again on a later step — the
 // provider is fetching meanwhile), or `Failed`. `Pending` is never an
 // absence and never a failure: a lookup that met it is deferred by its
@@ -287,10 +282,10 @@ pub enum SnapRead<T> {
 }
 
 /// SAFETY: `syscalls` must be a valid provider table.
-unsafe fn seek(syscalls: &super::SyscallTable, fd: i32, off: u32) -> SnapRead<()> {
+unsafe fn seek(syscalls: &super::SyscallTable, file: i32, off: u32) -> SnapRead<()> {
     let mut b = crate::abi::contracts::storage::fs::seek::encode(u64::from(off));
     let rc = (syscalls.provider_call)(
-        fd,
+        file,
         FS_SEEK,
         b.as_mut_ptr(),
         b.len(),
@@ -312,12 +307,12 @@ unsafe fn seek(syscalls: &super::SyscallTable, fd: i32, off: u32) -> SnapRead<()
 /// header says is longer — a torn or replaced file, so a failure.
 ///
 /// SAFETY: `syscalls` must be a valid provider table.
-unsafe fn read_exact(syscalls: &super::SyscallTable, fd: i32, buf: &mut [u8]) -> SnapRead<()> {
+unsafe fn read_exact(syscalls: &super::SyscallTable, file: i32, buf: &mut [u8]) -> SnapRead<()> {
     let mut filled = 0usize;
     while filled < buf.len() {
         let want = buf.len() - filled;
         let n = (syscalls.provider_call)(
-            fd,
+            file,
             FS_READ,
             core::ptr::null_mut(),
             0,
@@ -337,10 +332,10 @@ unsafe fn read_exact(syscalls: &super::SyscallTable, fd: i32, buf: &mut [u8]) ->
     SnapRead::Ready(())
 }
 
-/// An open, validated snapshot: fd + record count + generation.
+/// An open, validated snapshot: file + record count + generation.
 #[derive(Clone, Copy)]
 pub struct OpenSnapshot {
-    pub fd: i32,
+    pub file: i32,
     pub count: u32,
     pub generation: u64,
 }
@@ -348,7 +343,7 @@ pub struct OpenSnapshot {
 impl OpenSnapshot {
     pub const fn none() -> Self {
         Self {
-            fd: -1,
+            file: -1,
             count: 0,
             generation: 0,
         }
@@ -363,7 +358,7 @@ pub enum SnapOpenPoll {
     /// Open and validated.
     Opened(OpenSnapshot),
     /// Missing, torn, of another capacity profile, or unreadable. Any
-    /// fd the opener held is closed.
+    /// file the opener held is closed.
     Invalid,
 }
 
@@ -375,7 +370,7 @@ const SO_STAT: u8 = 3;
 /// One generation file being opened and validated. Zeroed memory is a
 /// valid opener that has not started.
 ///
-/// `OPEN`, `SEEK`, `READ` and `STAT` may each answer `EAGAIN`; the
+/// `OPEN`, `SEEK`, `READ` and `STAT` may each answer `RETRY`; the
 /// opener stops there with its place kept and resumes on the next poll.
 /// Only a decided answer moves it on, so a provider still fetching is
 /// never read as a missing file.
@@ -383,29 +378,36 @@ const SO_STAT: u8 = 3;
 pub struct SnapOpener {
     phase: u8,
     /// The descriptor, biased by one so zeroed memory holds none.
-    fd_plus1: i32,
+    file_plus1: i32,
     /// The header, once read whole; validated against the size.
     hdr: [u8; SNAP_HDR],
+}
+
+impl Default for SnapOpener {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SnapOpener {
     pub const fn new() -> Self {
         Self {
             phase: SO_OPEN,
-            fd_plus1: 0,
+            file_plus1: 0,
             hdr: [0u8; SNAP_HDR],
         }
     }
 
     /// Drive the open of `path` one step further.
     ///
-    /// SAFETY: valid syscalls table; `path` is the same on every poll of
+    /// # Safety
+    /// Valid syscalls table; `path` is the same on every poll of
     /// one open.
     pub unsafe fn poll(&mut self, syscalls: &super::SyscallTable, path: &[u8]) -> SnapOpenPoll {
         loop {
             match self.phase {
                 SO_OPEN => {
-                    let fd = (syscalls.provider_call)(
+                    let file = (syscalls.provider_call)(
                         -1,
                         FS_OPEN,
                         path.as_ptr() as *mut u8,
@@ -413,28 +415,28 @@ impl SnapOpener {
                         core::ptr::null_mut(),
                         0,
                     );
-                    if super::fs_names::pending(fd) {
+                    if super::fs_names::pending(file) {
                         return SnapOpenPoll::Pending;
                     }
-                    if fd < 0 {
+                    if file < 0 {
                         // A decided refusal: the generation is absent.
                         *self = Self::new();
                         return SnapOpenPoll::Invalid;
                     }
-                    self.fd_plus1 = fd + 1;
+                    self.file_plus1 = file + 1;
                     self.phase = SO_SEEK;
                 }
-                SO_SEEK => match seek(syscalls, self.fd_plus1 - 1, 0) {
+                SO_SEEK => match seek(syscalls, self.file_plus1 - 1, 0) {
                     SnapRead::Ready(()) => self.phase = SO_HDR,
                     SnapRead::Pending => return SnapOpenPoll::Pending,
                     SnapRead::Failed => return self.invalid(syscalls),
                 },
                 SO_HDR => {
-                    // An `EAGAIN` consumed nothing, but a short count
+                    // An `RETRY` consumed nothing, but a short count
                     // before it moved the offset, so a re-ask starts
                     // again from the seek.
                     let mut hdr = [0u8; SNAP_HDR];
-                    match read_exact(syscalls, self.fd_plus1 - 1, &mut hdr) {
+                    match read_exact(syscalls, self.file_plus1 - 1, &mut hdr) {
                         SnapRead::Ready(()) => {}
                         SnapRead::Pending => {
                             self.phase = SO_SEEK;
@@ -456,7 +458,7 @@ impl SnapOpener {
                     }
                     let mut stat = [0u8; crate::abi::contracts::storage::fs::stat::LEN];
                     let rc = (syscalls.provider_call)(
-                        self.fd_plus1 - 1,
+                        self.file_plus1 - 1,
                         FS_STAT,
                         stat.as_mut_ptr(),
                         stat.len(),
@@ -478,7 +480,7 @@ impl SnapOpener {
                         return self.invalid(syscalls);
                     }
                     let snap = OpenSnapshot {
-                        fd: self.fd_plus1 - 1,
+                        file: self.file_plus1 - 1,
                         count,
                         generation,
                     };
@@ -494,14 +496,15 @@ impl SnapOpener {
         SnapOpenPoll::Invalid
     }
 
-    /// Give up an open in flight, closing any fd it holds. A read-only
+    /// Give up an open in flight, closing any file it holds. A read-only
     /// descriptor owes no fence.
     ///
-    /// SAFETY: valid syscalls table.
+    /// # Safety
+    /// Valid syscalls table.
     pub unsafe fn abandon(&mut self, syscalls: &super::SyscallTable) {
-        if self.fd_plus1 > 0 {
+        if self.file_plus1 > 0 {
             let _ = (syscalls.provider_call)(
-                self.fd_plus1 - 1,
+                self.file_plus1 - 1,
                 FS_CLOSE,
                 core::ptr::null_mut(),
                 0,
@@ -534,6 +537,12 @@ pub struct SnapBestOpener {
     one: SnapOpener,
 }
 
+impl Default for SnapBestOpener {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SnapBestOpener {
     pub const fn new() -> Self {
         Self {
@@ -545,7 +554,8 @@ impl SnapBestOpener {
         }
     }
 
-    /// SAFETY: valid syscalls table; `wal_path` is the same on every
+    /// # Safety
+    /// Valid syscalls table; `wal_path` is the same on every
     /// poll of one open.
     pub unsafe fn poll(&mut self, syscalls: &super::SyscallTable, wal_path: &[u8]) -> BestPoll {
         let mut path = [0u8; SNAP_PATH_MAX];
@@ -561,7 +571,7 @@ impl SnapBestOpener {
                 SnapOpenPoll::Opened(s) => {
                     if self.has_best != 0 && self.best.generation >= s.generation {
                         let _ = (syscalls.provider_call)(
-                            s.fd,
+                            s.file,
                             FS_CLOSE,
                             core::ptr::null_mut(),
                             0,
@@ -571,7 +581,7 @@ impl SnapBestOpener {
                     } else {
                         if self.has_best != 0 {
                             let _ = (syscalls.provider_call)(
-                                self.best.fd,
+                                self.best.file,
                                 FS_CLOSE,
                                 core::ptr::null_mut(),
                                 0,
@@ -598,12 +608,13 @@ impl SnapBestOpener {
 
     /// Give up, closing everything held.
     ///
-    /// SAFETY: valid syscalls table.
+    /// # Safety
+    /// Valid syscalls table.
     pub unsafe fn abandon(&mut self, syscalls: &super::SyscallTable) {
         self.one.abandon(syscalls);
         if self.has_best != 0 {
             let _ = (syscalls.provider_call)(
-                self.best.fd,
+                self.best.file,
                 FS_CLOSE,
                 core::ptr::null_mut(),
                 0,
@@ -617,7 +628,8 @@ impl SnapBestOpener {
 
 /// Read record `idx`. `Failed` for an index past the end.
 ///
-/// SAFETY: valid syscalls table; `snap.fd` open.
+/// # Safety
+/// Valid syscalls table; `snap.file` open.
 pub unsafe fn snap_read_at(
     syscalls: &super::SyscallTable,
     snap: &OpenSnapshot,
@@ -626,13 +638,13 @@ pub unsafe fn snap_read_at(
     if idx >= snap.count {
         return SnapRead::Failed;
     }
-    match seek(syscalls, snap.fd, SNAP_HDR as u32 + idx * REC_SIZE as u32) {
+    match seek(syscalls, snap.file, SNAP_HDR as u32 + idx * REC_SIZE as u32) {
         SnapRead::Ready(()) => {}
         SnapRead::Pending => return SnapRead::Pending,
         SnapRead::Failed => return SnapRead::Failed,
     }
     let mut buf = [0u8; REC_SIZE];
-    match read_exact(syscalls, snap.fd, &mut buf) {
+    match read_exact(syscalls, snap.file, &mut buf) {
         SnapRead::Ready(()) => {}
         SnapRead::Pending => return SnapRead::Pending,
         SnapRead::Failed => return SnapRead::Failed,
@@ -648,7 +660,8 @@ pub unsafe fn snap_read_at(
 /// fetched answers `Pending` for the whole search, which the caller
 /// asks again — the probes before it are cached by then.
 ///
-/// SAFETY: valid syscalls table; `snap.fd` open.
+/// # Safety
+/// Valid syscalls table; `snap.file` open.
 pub unsafe fn snap_search(
     syscalls: &super::SyscallTable,
     snap: &OpenSnapshot,
@@ -675,7 +688,8 @@ pub unsafe fn snap_search(
 /// Index of the first record whose key sorts strictly after
 /// `(root, after)`: where a name-ordered listing resumes.
 ///
-/// SAFETY: valid syscalls table; `snap.fd` open.
+/// # Safety
+/// Valid syscalls table; `snap.file` open.
 pub unsafe fn snap_seek_after(
     syscalls: &super::SyscallTable,
     snap: &OpenSnapshot,
@@ -703,9 +717,9 @@ pub unsafe fn snap_seek_after(
 //
 // Writing a generation is a sequence of calls none of which decides on
 // the device inside the call: `UNLINK`, `OPEN_CREATE`, `FSYNC` and
-// `FSYNC_NAME` may answer `EINPROGRESS` (re-asked byte-identically on a
+// `FSYNC_NAME` may answer `IN_PROGRESS` (re-asked byte-identically on a
 // later step until they decide), `WRITE` moves a short count or answers
-// `EAGAIN`, and `SEEK` may answer `EAGAIN`. So the writer is a step
+// `RETRY`, and `SEEK` may answer `RETRY`. So the writer is a step
 // machine held in the caller's state, and it owns the bytes it has
 // staged: a record handed to `WRITE` is the provider's only for the
 // prefix it accepted, so the rest stays here until it is taken.
@@ -749,7 +763,7 @@ const W_DONE: u8 = 10;
 pub struct SnapWriter {
     /// The generation file's descriptor, biased by one so zeroed memory
     /// holds none.
-    fd_plus1: i32,
+    file_plus1: i32,
     /// Records staged so far, the one in `stage` included.
     pub count: u32,
     pub generation: u64,
@@ -762,10 +776,16 @@ pub struct SnapWriter {
     stage: [u8; REC_SIZE],
 }
 
+impl Default for SnapWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SnapWriter {
     pub const fn new() -> Self {
         Self {
-            fd_plus1: 0,
+            file_plus1: 0,
             count: 0,
             generation: 0,
             phase: W_IDLE,
@@ -793,7 +813,7 @@ impl SnapWriter {
             *d = *b;
         }
         self.path_len = path.len() as u16;
-        self.fd_plus1 = 0;
+        self.file_plus1 = 0;
         self.count = 0;
         self.generation = generation;
         self.stage_len = 0;
@@ -825,14 +845,14 @@ impl SnapWriter {
             let off = self.stage_written as usize;
             let want = len - off;
             let rc = (syscalls.provider_call)(
-                self.fd_plus1 - 1,
+                self.file_plus1 - 1,
                 FS_WRITE,
                 core::ptr::null_mut(),
                 0,
                 self.stage.as_mut_ptr().add(off),
                 want,
             );
-            // `EAGAIN` only when nothing moved: offer the same tail on a
+            // `RETRY` only when nothing moved: offer the same tail on a
             // later step.
             if super::fs_names::pending(rc) {
                 return WritePoll::Pending;
@@ -854,7 +874,8 @@ impl SnapWriter {
     /// Create (or recreate) the generation file and write its
     /// placeholder header. `Ready` once records may be appended.
     ///
-    /// SAFETY: valid syscalls table.
+    /// # Safety
+    /// Valid syscalls table.
     pub unsafe fn poll_open(&mut self, syscalls: &super::SyscallTable) -> WritePoll {
         loop {
             match self.phase {
@@ -872,7 +893,7 @@ impl SnapWriter {
                 }
                 W_CREATE => {
                     let p = self.path();
-                    let fd = (syscalls.provider_call)(
+                    let file = (syscalls.provider_call)(
                         -1,
                         FS_OPEN_CREATE,
                         p.as_ptr() as *mut u8,
@@ -880,14 +901,14 @@ impl SnapWriter {
                         core::ptr::null_mut(),
                         0,
                     );
-                    if super::fs_names::pending(fd) {
+                    if super::fs_names::pending(file) {
                         return WritePoll::Pending;
                     }
-                    if fd < 0 {
+                    if file < 0 {
                         self.phase = W_IDLE;
                         return WritePoll::Failed;
                     }
-                    self.fd_plus1 = fd + 1;
+                    self.file_plus1 = file + 1;
                     // Placeholder header with an INVALID magic: an
                     // unfinished generation must never be openable — a
                     // crash right after start would otherwise leave a
@@ -936,7 +957,8 @@ impl SnapWriter {
     /// Drive a staged record into the file. `Ready` when nothing is
     /// owed.
     ///
-    /// SAFETY: valid syscalls table.
+    /// # Safety
+    /// Valid syscalls table.
     pub unsafe fn flush(&mut self, syscalls: &super::SyscallTable) -> WritePoll {
         if self.phase != W_RECORDS {
             return WritePoll::Failed;
@@ -948,7 +970,8 @@ impl SnapWriter {
     /// fence the name, close. `Ready` means the generation is durable
     /// under its name and the file is closed.
     ///
-    /// SAFETY: valid syscalls table.
+    /// # Safety
+    /// Valid syscalls table.
     pub unsafe fn poll_finish(&mut self, syscalls: &super::SyscallTable) -> WritePoll {
         loop {
             match self.phase {
@@ -960,10 +983,10 @@ impl SnapWriter {
                     self.phase = W_FSYNC_RECORDS;
                 }
                 W_FSYNC_RECORDS | W_FSYNC_HEADER => {
-                    // Re-asked byte-identically (same fd, no arg) until
+                    // Re-asked byte-identically (same file, no arg) until
                     // it decides.
                     let rc = (syscalls.provider_call)(
-                        self.fd_plus1 - 1,
+                        self.file_plus1 - 1,
                         FS_FSYNC,
                         core::ptr::null_mut(),
                         0,
@@ -983,7 +1006,7 @@ impl SnapWriter {
                     };
                 }
                 W_SEEK => {
-                    match seek(syscalls, self.fd_plus1 - 1, 0) {
+                    match seek(syscalls, self.file_plus1 - 1, 0) {
                         SnapRead::Ready(()) => {}
                         SnapRead::Pending => return WritePoll::Pending,
                         SnapRead::Failed => return WritePoll::Failed,
@@ -1018,14 +1041,14 @@ impl SnapWriter {
                     }
                     // Every fence is down; closing owes nothing now.
                     let _ = (syscalls.provider_call)(
-                        self.fd_plus1 - 1,
+                        self.file_plus1 - 1,
                         FS_CLOSE,
                         core::ptr::null_mut(),
                         0,
                         core::ptr::null_mut(),
                         0,
                     );
-                    self.fd_plus1 = 0;
+                    self.file_plus1 = 0;
                     self.phase = W_DONE;
                 }
                 W_DONE => {
@@ -1040,11 +1063,12 @@ impl SnapWriter {
     /// Give up on the generation, closing its file. Nothing durable is
     /// claimed for it: its placeholder header keeps it unopenable.
     ///
-    /// SAFETY: valid syscalls table.
+    /// # Safety
+    /// Valid syscalls table.
     pub unsafe fn abandon(&mut self, syscalls: &super::SyscallTable) {
-        if self.fd_plus1 > 0 {
+        if self.file_plus1 > 0 {
             let _ = (syscalls.provider_call)(
-                self.fd_plus1 - 1,
+                self.file_plus1 - 1,
                 FS_CLOSE,
                 core::ptr::null_mut(),
                 0,
@@ -1052,7 +1076,7 @@ impl SnapWriter {
                 0,
             );
         }
-        self.fd_plus1 = 0;
+        self.file_plus1 = 0;
         self.stage_len = 0;
         self.stage_written = 0;
         self.phase = W_IDLE;

@@ -25,11 +25,6 @@
 // from the body digest — a reconstructed body must sha256 back to
 // it. Requires `super::sha256::Sha256` from the including module.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 pub const SHARD_MAGIC: u16 = 0xEC5D;
 pub const DIGEST_LEN: usize = 32;
 pub const SHARD_HDR: usize = 2 + 1 + 1 + 1 + 4 + DIGEST_LEN + 4;

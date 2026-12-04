@@ -19,16 +19,13 @@
 // No `fs` call waits on the device, so opening, appending, replaying
 // and rotating are each a step machine (`WalOpener`, `WalAppender`,
 // `WalReplay`, `WalRotator`) polled once per step until it decides.
-// `EAGAIN` and `EINPROGRESS` are never a failure, an end of data or an
-// absence; an `EINPROGRESS` is collected by re-asking the
+// `RETRY` and `IN_PROGRESS` are never a failure, an end of data or an
+// absence; an `IN_PROGRESS` is collected by re-asking the
 // byte-identical request.
 
-#![allow(
-    dead_code,
-    reason = "shared #[path]-included surface; each includer uses a subset"
-)]
-
 use super::abi::SyscallTable;
+
+use fluxor_abi::answer;
 
 // fluxor fs-contract opcodes, named locally from the registry so `wal_io`
 // keeps the same #[path]-inclusion shape every PIC common-body file uses.
@@ -36,7 +33,6 @@ const FS_OPEN: u32 = super::abi::registry::fs::OPEN;
 const FS_READ: u32 = super::abi::registry::fs::READ;
 const FS_SEEK: u32 = super::abi::registry::fs::SEEK;
 const FS_CLOSE: u32 = super::abi::registry::fs::CLOSE;
-const FS_UNLINK: u32 = super::abi::registry::fs::UNLINK;
 const FS_STAT: u32 = super::abi::registry::fs::STAT;
 const FS_FSYNC: u32 = super::abi::registry::fs::FSYNC;
 const FS_WRITE: u32 = super::abi::registry::fs::WRITE;
@@ -59,15 +55,9 @@ pub const MAX_WAL_REC: usize = 4096;
 /// the provider's point of view — one write, not two.
 pub const APPEND_SCRATCH: usize = 8 + MAX_WAL_REC;
 
-/// `EAGAIN`: not now, nothing consumed — ask again on a later step.
-const E_AGAIN: i32 = -11;
-/// `EINPROGRESS`: taken, not yet decided — re-ask the byte-identical
-/// request on a later step.
-const E_INPROGRESS: i32 = -36;
-
 /// Neither answer is a result yet; see `fs_names::pending`.
 const fn pending(rc: i32) -> bool {
-    rc == E_AGAIN || rc == E_INPROGRESS
+    rc == answer::RETRY || rc == answer::IN_PROGRESS
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,11 +104,36 @@ pub enum WalReplayError {
     StatFailed(i32),
 }
 
+impl WalOpenError {
+    /// The answer a refused open stands for: the provider's own answer
+    /// where it gave one, `NOT_FOUND` for an absent log, and `READ_ONLY`
+    /// for a log whose name cannot be made durable, since the log cannot be
+    /// published on this provider and asking again will not change that.
+    pub const fn answer(self) -> i32 {
+        match self {
+            WalOpenError::NotFound => answer::NOT_FOUND,
+            WalOpenError::OpenFailed(rc) => rc,
+            WalOpenError::NameUnfenceable => answer::READ_ONLY,
+        }
+    }
+}
+
+impl WalReplayError {
+    /// The provider's answer to the call that failed.
+    pub const fn answer(self) -> i32 {
+        match self {
+            WalReplayError::SeekFailed(rc)
+            | WalReplayError::ReadFailed(rc)
+            | WalReplayError::StatFailed(rc) => rc,
+        }
+    }
+}
+
 // ── Resumable open ────────────────────────────────────────────────
 //
 // No `fs` call waits on the device. `OPEN_CREATE` and `FSYNC_NAME` may
-// answer `EINPROGRESS` and decide on a later ask; `OPEN` and `CAPS` may
-// answer `EAGAIN`. Opening a WAL is therefore a step machine like an
+// answer `IN_PROGRESS` and decide on a later ask; `OPEN` and `CAPS` may
+// answer `RETRY`. Opening a WAL is therefore a step machine like an
 // append: the caller polls a `WalOpener` once per step, with the same
 // path every time, until it answers `Ready` or `Failed`.
 //
@@ -136,10 +151,10 @@ pub enum WalReplayError {
 pub enum OpenPoll {
     /// Not decided yet. Poll again on a later step, with the same path.
     Pending,
-    /// Open, and for `create` its name is durable. The fd is suitable
+    /// Open, and for `create` its name is durable. The file is suitable
     /// for `WalAppender` / `WalReplay` / `wal_close`.
     Ready(i32),
-    /// Refused. Any fd the opener held is closed.
+    /// Refused. Any file the opener held is closed.
     Failed(WalOpenError),
 }
 
@@ -153,7 +168,7 @@ const OPEN_NAME: u8 = 3;
 pub struct WalOpener {
     phase: u8,
     create: u8,
-    fd: i32,
+    file: i32,
 }
 
 impl WalOpener {
@@ -161,7 +176,7 @@ impl WalOpener {
         Self {
             phase: OPEN_IDLE,
             create: 0,
-            fd: -1,
+            file: -1,
         }
     }
 
@@ -173,7 +188,7 @@ impl WalOpener {
     /// Drive the open one step further, starting one when idle.
     ///
     /// `path` and `create` must be the same on every poll of one open:
-    /// an `EINPROGRESS` answer is collected only by re-asking the
+    /// an `IN_PROGRESS` answer is collected only by re-asking the
     /// byte-identical request.
     ///
     /// # Safety
@@ -183,7 +198,7 @@ impl WalOpener {
         if self.phase == OPEN_IDLE {
             self.phase = OPEN_FILE;
             self.create = u8::from(create);
-            self.fd = -1;
+            self.file = -1;
         }
         loop {
             match self.phase {
@@ -193,7 +208,7 @@ impl WalOpener {
                     } else {
                         FS_OPEN
                     };
-                    let fd = (syscalls.provider_call)(
+                    let file = (syscalls.provider_call)(
                         -1,
                         opcode,
                         path.as_ptr() as *mut u8,
@@ -201,21 +216,23 @@ impl WalOpener {
                         core::ptr::null_mut(),
                         0,
                     );
-                    if pending(fd) {
+                    if pending(file) {
                         return OpenPoll::Pending;
                     }
-                    if fd < 0 {
+                    if file < 0 {
                         self.phase = OPEN_IDLE;
-                        // ENOENT is the contract's "no such entry"; ENODEV is
+                        // NOT_FOUND is the contract's "no such entry"; NO_DEVICE is
                         // the mapping older providers answer a missing file
                         // with.
-                        return OpenPoll::Failed(if fd == -2 || fd == -19 {
-                            WalOpenError::NotFound
-                        } else {
-                            WalOpenError::OpenFailed(fd)
-                        });
+                        return OpenPoll::Failed(
+                            if file == answer::NOT_FOUND || file == answer::NO_DEVICE {
+                                WalOpenError::NotFound
+                            } else {
+                                WalOpenError::OpenFailed(file)
+                            },
+                        );
                     }
-                    self.fd = fd;
+                    self.file = file;
                     if self.create == 0 {
                         return self.ready();
                     }
@@ -247,25 +264,25 @@ impl WalOpener {
         }
     }
 
-    /// Abandon an open in flight, closing any fd it holds. An
+    /// Abandon an open in flight, closing any file it holds. An
     /// undecided `OPEN_CREATE` or name fence still completes in the
     /// provider's own step; only its answer goes uncollected.
     ///
     /// # Safety
     /// As for `poll`.
     pub unsafe fn abandon(&mut self, syscalls: &SyscallTable) {
-        if self.fd >= 0 {
-            let _ = wal_close(syscalls, self.fd);
+        if self.file >= 0 {
+            let _ = wal_close(syscalls, self.file);
         }
-        self.fd = -1;
+        self.file = -1;
         self.phase = OPEN_IDLE;
     }
 
     fn ready(&mut self) -> OpenPoll {
-        let fd = self.fd;
-        self.fd = -1;
+        let file = self.file;
+        self.file = -1;
         self.phase = OPEN_IDLE;
-        OpenPoll::Ready(fd)
+        OpenPoll::Ready(file)
     }
 
     unsafe fn fail(&mut self, syscalls: &SyscallTable, err: WalOpenError) -> OpenPoll {
@@ -282,11 +299,11 @@ impl Default for WalOpener {
 
 /// FS_STAT's size, in bytes. The answer is one
 /// `fluxor_abi::contracts::storage::fs::Stat` record; a size past `u32`
-/// is `EOVERFLOW`, beyond any WAL this module writes.
-unsafe fn wal_size(syscalls: &SyscallTable, fd: i32) -> Result<u32, WalReplayError> {
+/// is `OVERFLOW`, beyond any WAL this module writes.
+unsafe fn wal_size(syscalls: &SyscallTable, file: i32) -> Result<u32, WalReplayError> {
     let mut buf = [0u8; super::abi::contracts::storage::fs::stat::LEN];
     let rc = (syscalls.provider_call)(
-        fd,
+        file,
         FS_STAT,
         buf.as_mut_ptr(),
         buf.len(),
@@ -302,10 +319,10 @@ unsafe fn wal_size(syscalls: &SyscallTable, fd: i32) -> Result<u32, WalReplayErr
     u32::try_from(st.size).map_err(|_| WalReplayError::StatFailed(-75))
 }
 
-unsafe fn fs_seek(syscalls: &SyscallTable, fd: i32, offset: u32) -> i32 {
+unsafe fn fs_seek(syscalls: &SyscallTable, file: i32, offset: u32) -> i32 {
     let mut bytes = super::abi::contracts::storage::fs::seek::encode(u64::from(offset));
     (syscalls.provider_call)(
-        fd,
+        file,
         FS_SEEK,
         bytes.as_mut_ptr(),
         bytes.len(),
@@ -317,8 +334,8 @@ unsafe fn fs_seek(syscalls: &SyscallTable, fd: i32, offset: u32) -> i32 {
 // ── Resumable append ──────────────────────────────────────────────
 //
 // No stage of an append decides on the device inside a call: `WRITE`
-// moves a short count or answers `EAGAIN`, `FSYNC` answers
-// `EINPROGRESS` until the fence is down. An append that collapses
+// moves a short count or answers `RETRY`, `FSYNC` answers
+// `IN_PROGRESS` until the fence is down. An append that collapses
 // that into a failure turns transient device latency into operation
 // refusal, so the append is a state machine instead: `begin` stages
 // one frame, `poll` drives it, and only `Durable` licenses the caller
@@ -331,9 +348,9 @@ unsafe fn fs_seek(syscalls: &SyscallTable, fd: i32, offset: u32) -> i32 {
 //     opens a fence ticket, `FSYNC_POLL` reports when the fence is on
 //     non-volatile media.
 //   otherwise        — checked `WRITE` + `FSYNC`, each re-asked across
-//     steps while it answers `EAGAIN` / `EINPROGRESS`.
+//     steps while it answers `RETRY` / `IN_PROGRESS`.
 //
-// A hard (not `EAGAIN` / `EINPROGRESS`) error after any frame byte reached the file
+// A hard (not `RETRY` / `IN_PROGRESS`) error after any frame byte reached the file
 // leaves a partial frame at the tail. Replay stops cleanly there, but
 // a later frame appended past it would be unreachable — silently
 // dropped on the next replay. The FS contract has no truncate, so the
@@ -419,12 +436,12 @@ impl WalAppender {
     /// provider that completes synchronously needs no second step.
     ///
     /// # Safety
-    /// `syscalls` must point at a live `SyscallTable` and `fd` at a
+    /// `syscalls` must point at a live `SyscallTable` and `file` at a
     /// WAL opened for writing.
     pub unsafe fn begin(
         &mut self,
         syscalls: &SyscallTable,
-        fd: i32,
+        file: i32,
         payload: &[u8],
     ) -> AppendState {
         if self.broken != 0 {
@@ -447,14 +464,14 @@ impl WalAppender {
         self.frame_len = frame_len as u32;
         self.written = 0;
         self.phase = PHASE_SEEK;
-        self.poll(syscalls, fd)
+        self.poll(syscalls, file)
     }
 
     /// Drive the staged frame one step further.
     ///
     /// # Safety
-    /// Same constraints as `begin`, with the same `fd`.
-    pub unsafe fn poll(&mut self, syscalls: &SyscallTable, fd: i32) -> AppendState {
+    /// Same constraints as `begin`, with the same `file`.
+    pub unsafe fn poll(&mut self, syscalls: &SyscallTable, file: i32) -> AppendState {
         loop {
             match self.phase {
                 PHASE_IDLE => return AppendState::Idle,
@@ -462,7 +479,7 @@ impl WalAppender {
                     // FS_SEEK is SEEK_SET-only, so the tail comes from
                     // a stat. Re-stating per append also keeps the WAL
                     // correct if anything else moved the descriptor.
-                    let size = match wal_size(syscalls, fd) {
+                    let size = match wal_size(syscalls, file) {
                         Ok(s) => s,
                         Err(WalReplayError::StatFailed(rc)) if pending(rc) => {
                             return AppendState::Pending
@@ -475,7 +492,7 @@ impl WalAppender {
                     if size > i32::MAX as u32 {
                         return self.fail(WalAppendError::SeekFailed(-22));
                     }
-                    let rc = fs_seek(syscalls, fd, size);
+                    let rc = fs_seek(syscalls, file, size);
                     if pending(rc) {
                         return AppendState::Pending;
                     }
@@ -487,20 +504,20 @@ impl WalAppender {
                 PHASE_WRITE => {
                     let off = self.written as usize;
                     let want = self.frame_len as usize - off;
-                    let opcode = if self.async_tier(syscalls, fd) {
+                    let opcode = if self.async_tier(syscalls, file) {
                         FS_WRITE_ASYNC
                     } else {
                         FS_WRITE
                     };
                     let rc = (syscalls.provider_call)(
-                        fd,
+                        file,
                         opcode,
                         core::ptr::null_mut(),
                         0,
                         self.frame.as_mut_ptr().add(off),
                         want,
                     );
-                    // `EAGAIN` only when nothing moved: nothing was taken,
+                    // `RETRY` only when nothing moved: nothing was taken,
                     // and the same tail is offered again on a later step.
                     if pending(rc) {
                         return AppendState::Pending;
@@ -523,11 +540,11 @@ impl WalAppender {
                     if (self.written as usize) < self.frame_len as usize {
                         // Short count: the prefix is the provider's now.
                         // Offer the rest from where it stopped, while
-                        // bytes keep moving; an `EAGAIN` defers it to a
+                        // bytes keep moving; an `RETRY` defers it to a
                         // later step.
                         continue;
                     }
-                    self.phase = if self.async_tier(syscalls, fd) {
+                    self.phase = if self.async_tier(syscalls, file) {
                         PHASE_SUBMIT
                     } else {
                         PHASE_FSYNC
@@ -535,7 +552,7 @@ impl WalAppender {
                 }
                 PHASE_SUBMIT => {
                     let rc = (syscalls.provider_call)(
-                        fd,
+                        file,
                         FS_FSYNC_SUBMIT,
                         self.ticket.as_mut_ptr(),
                         self.ticket.len(),
@@ -552,7 +569,7 @@ impl WalAppender {
                 }
                 PHASE_POLL => {
                     let rc = (syscalls.provider_call)(
-                        fd,
+                        file,
                         FS_FSYNC_POLL,
                         self.ticket.as_mut_ptr(),
                         self.ticket.len(),
@@ -571,10 +588,10 @@ impl WalAppender {
                     return self.finish();
                 }
                 _ => {
-                    // Re-asked byte-identically (same fd, no arg) until it
-                    // decides: `EINPROGRESS` is taken-not-decided.
+                    // Re-asked byte-identically (same file, no arg) until it
+                    // decides: `IN_PROGRESS` is taken-not-decided.
                     let rc = (syscalls.provider_call)(
-                        fd,
+                        file,
                         FS_FSYNC,
                         core::ptr::null_mut(),
                         0,
@@ -595,11 +612,11 @@ impl WalAppender {
 
     /// Query the provider's capability bitmap once per WAL. A provider
     /// that does not answer keeps the synchronous tier.
-    unsafe fn async_tier(&mut self, syscalls: &SyscallTable, fd: i32) -> bool {
+    unsafe fn async_tier(&mut self, syscalls: &SyscallTable, file: i32) -> bool {
         if self.caps_known == 0 {
             let mut out = [0u8; super::abi::kernel_abi::caps_word::LEN];
             let rc = (syscalls.provider_call)(
-                fd,
+                file,
                 FS_CAPS,
                 out.as_mut_ptr(),
                 out.len(),
@@ -671,18 +688,18 @@ impl Default for WalAppender {
 // ── Resumable replay ──────────────────────────────────────────────
 //
 // A `READ` over sectors the provider has not cached starts fetching
-// them and answers `EAGAIN`, or the short count of what was cached. So
+// them and answers `RETRY`, or the short count of what was cached. So
 // a replay is a step machine too: `WalReplay::poll` reads what it can,
-// hands each whole record to the callback, and on `EAGAIN` stops with
+// hands each whole record to the callback, and on `RETRY` stops with
 // its place kept — the partial header or payload already read stays in
 // the replay and in the caller's buffer, and the descriptor's offset is
-// exactly where the next read resumes (an `EAGAIN` consumes nothing).
+// exactly where the next read resumes (an `RETRY` consumes nothing).
 // Only a `READ` answering 0 is the end of the file.
 
 /// Outcome of one `WalReplay::poll`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplayPoll {
-    /// More to read. Poll again on a later step with the same fd and
+    /// More to read. Poll again on a later step with the same file and
     /// buffer.
     Pending,
     /// The log is replayed: EOF, a torn tail, or the callback stopping
@@ -720,7 +737,7 @@ impl WalReplay {
         }
     }
 
-    /// Start over from the head of the log, for a newly opened fd.
+    /// Start over from the head of the log, for a newly opened file.
     pub fn reset(&mut self) {
         *self = Self::new();
     }
@@ -735,12 +752,12 @@ impl WalReplay {
     /// `MAX_WAL_REC` (an idle appender's `idle_buffer` serves).
     ///
     /// # Safety
-    /// `syscalls` must point at a live `SyscallTable`, and `fd` at the
+    /// `syscalls` must point at a live `SyscallTable`, and `file` at the
     /// WAL, untouched by anything else until the replay is done.
     pub unsafe fn poll<F: FnMut(&[u8]) -> bool>(
         &mut self,
         syscalls: &SyscallTable,
-        fd: i32,
+        file: i32,
         scratch: &mut [u8],
         budget: u32,
         mut cb: F,
@@ -749,7 +766,7 @@ impl WalReplay {
         loop {
             match self.phase {
                 REPLAY_SEEK => {
-                    let rc = fs_seek(syscalls, fd, 0);
+                    let rc = fs_seek(syscalls, file, 0);
                     if pending(rc) {
                         return ReplayPoll::Pending;
                     }
@@ -765,7 +782,7 @@ impl WalReplay {
                     }
                     let at = (self.filled as usize).min(self.hdr.len());
                     let hdr_ptr = self.hdr.as_mut_ptr();
-                    match read_some(syscalls, fd, hdr_ptr, at, self.hdr.len()) {
+                    match read_some(syscalls, file, hdr_ptr, at, self.hdr.len()) {
                         ReadSome::Pending(n) => {
                             self.filled = n as u32;
                             return ReplayPoll::Pending;
@@ -773,7 +790,7 @@ impl WalReplay {
                         ReadSome::Failed(rc) => return self.fail(WalReplayError::ReadFailed(rc)),
                         // A clean EOF on a record boundary, or a torn
                         // header: the last record did not finish landing.
-                        ReadSome::Eof(_) => return self.done(),
+                        ReadSome::Eof => return self.done(),
                         ReadSome::Full => {}
                     }
                     let h = self.hdr;
@@ -797,14 +814,14 @@ impl WalReplay {
                 REPLAY_BODY => {
                     let len = (self.len as usize).min(scratch.len());
                     let at = (self.filled as usize).min(len);
-                    match read_some(syscalls, fd, scratch.as_mut_ptr(), at, len) {
+                    match read_some(syscalls, file, scratch.as_mut_ptr(), at, len) {
                         ReadSome::Pending(n) => {
                             self.filled = n as u32;
                             return ReplayPoll::Pending;
                         }
                         ReadSome::Failed(rc) => return self.fail(WalReplayError::ReadFailed(rc)),
                         // Header survived but payload didn't — torn tail.
-                        ReadSome::Eof(_) => return self.done(),
+                        ReadSome::Eof => return self.done(),
                         ReadSome::Full => {}
                     }
                     let h = self.hdr;
@@ -851,21 +868,22 @@ impl Default for WalReplay {
 enum ReadSome {
     /// `[..end]` is filled.
     Full,
-    /// The provider has no more for now (`EAGAIN`); this many bytes are
+    /// The provider has no more for now (`RETRY`); this many bytes are
     /// filled. Resume from there on a later step.
     Pending(usize),
-    /// End of file with this many bytes filled.
-    Eof(usize),
+    /// End of file before `end`: a replay ends there, whatever part of
+    /// a header or payload it holds being a torn tail.
+    Eof,
     Failed(i32),
 }
 
 /// Fill `buf[at..end]` with `READ`s while bytes keep moving. Stops at
-/// the first `EAGAIN` (nothing consumed: resume later from the count it
+/// the first `RETRY` (nothing consumed: resume later from the count it
 /// answers), at EOF (`READ` answers 0), or once full. Bounded: every
 /// further call has moved at least one byte.
 unsafe fn read_some(
     syscalls: &SyscallTable,
-    fd: i32,
+    file: i32,
     buf: *mut u8,
     at: usize,
     end: usize,
@@ -873,8 +891,14 @@ unsafe fn read_some(
     let mut filled = at;
     while filled < end {
         let want = end - filled;
-        let n =
-            (syscalls.provider_call)(fd, FS_READ, core::ptr::null_mut(), 0, buf.add(filled), want);
+        let n = (syscalls.provider_call)(
+            file,
+            FS_READ,
+            core::ptr::null_mut(),
+            0,
+            buf.add(filled),
+            want,
+        );
         if pending(n) {
             return ReadSome::Pending(filled);
         }
@@ -882,7 +906,7 @@ unsafe fn read_some(
             return ReadSome::Failed(n);
         }
         if n == 0 {
-            return ReadSome::Eof(filled);
+            return ReadSome::Eof;
         }
         // Clamped: a provider reporting more than it was offered must
         // not walk the cursor past the buffer.
@@ -891,9 +915,12 @@ unsafe fn read_some(
     ReadSome::Full
 }
 
-pub unsafe fn wal_close(syscalls: &SyscallTable, fd: i32) -> i32 {
+/// # Safety
+/// `syscalls` is the module's live syscall table, and `file` a file this module opened and has not
+/// closed.
+pub unsafe fn wal_close(syscalls: &SyscallTable, file: i32) -> i32 {
     (syscalls.provider_call)(
-        fd,
+        file,
         FS_CLOSE,
         core::ptr::null_mut(),
         0,
@@ -921,8 +948,8 @@ pub unsafe fn wal_close(syscalls: &SyscallTable, fd: i32) -> i32 {
 // new empty one.
 //
 // Every stage of it may be undecided inside a call — `UNLINK`,
-// `OPEN_CREATE`, `FSYNC` and `RENAME` answer `EINPROGRESS`, `WRITE`
-// moves a short count or answers `EAGAIN` — so the rotation is a step
+// `OPEN_CREATE`, `FSYNC` and `RENAME` answer `IN_PROGRESS`, `WRITE`
+// moves a short count or answers `RETRY` — so the rotation is a step
 // machine. The caller polls a `WalRotator` once per step with the same
 // path, seed count and seed buffer until it answers `Rotated`,
 // `Skipped` or `Lost`, and resumes where it stopped, never from the
@@ -938,15 +965,15 @@ pub enum RotateOutcome {
     /// the live log meanwhile.
     Pending,
     /// The log was replaced by a fresh one (holding the seed records).
-    /// The old fd is closed; this is the fd to use from here.
+    /// The old file is closed; this is the file to use from here.
     Rotated(i32),
     /// The provider cannot replace a name atomically, or the staging log
     /// could not be built, so the log was left alone and the caller's
-    /// existing fd is still valid. Rotation only bounds replay work — a
+    /// existing file is still valid. Rotation only bounds replay work — a
     /// longer log is a cost, losing one is not — so declining is the safe
     /// direction.
     Skipped,
-    /// The log was replaced but could not be reopened: the caller's fd
+    /// The log was replaced but could not be reopened: the caller's file
     /// is closed and it holds no usable WAL, so it must fail closed.
     Lost,
 }
@@ -983,7 +1010,7 @@ pub struct WalRotator {
     /// The current seed record is framed in the caller's buffer.
     framed: u8,
     stage_len: u16,
-    stage_fd: i32,
+    stage_file: i32,
     /// The next seed record to frame.
     seed_at: u32,
     frame_len: u32,
@@ -998,7 +1025,7 @@ impl WalRotator {
             phase: ROT_IDLE,
             framed: 0,
             stage_len: 0,
-            stage_fd: -1,
+            stage_file: -1,
             seed_at: 0,
             frame_len: 0,
             written: 0,
@@ -1020,14 +1047,14 @@ impl WalRotator {
     pub unsafe fn rotate(
         &mut self,
         syscalls: &SyscallTable,
-        fd: i32,
+        file: i32,
         path: &[u8],
     ) -> RotateOutcome {
         let mut none = [0u8; 0];
-        self.rotate_seeded(syscalls, fd, path, 0, &mut none, |_, _| Some(0))
+        self.rotate_seeded(syscalls, file, path, 0, &mut none, |_, _| Some(0))
     }
 
-    /// Drive a rotation of the log at `path` (open as `fd`) one step
+    /// Drive a rotation of the log at `path` (open as `file`) one step
     /// further, starting one when idle.
     ///
     /// For a log that carries state no snapshot holds, the replacement is
@@ -1046,13 +1073,13 @@ impl WalRotator {
     /// header.
     ///
     /// # Safety
-    /// `syscalls` must point at a live `SyscallTable` and `fd` at the
+    /// `syscalls` must point at a live `SyscallTable` and `file` at the
     /// WAL. `path`, `seed_count` and `scratch` are the same on every poll
     /// of one rotation.
     pub unsafe fn rotate_seeded<F: FnMut(usize, &mut [u8]) -> Option<usize>>(
         &mut self,
         syscalls: &SyscallTable,
-        fd: i32,
+        file: i32,
         path: &[u8],
         seed_count: usize,
         scratch: &mut [u8],
@@ -1069,7 +1096,7 @@ impl WalRotator {
                 *d = *b;
             }
             self.stage_len = slen as u16;
-            self.stage_fd = -1;
+            self.stage_file = -1;
             self.seed_at = 0;
             self.framed = 0;
             self.frame_len = 0;
@@ -1103,13 +1130,13 @@ impl WalRotator {
                     if pending(rc) {
                         return RotateOutcome::Pending;
                     }
-                    if rc < 0 && rc != super::fs_names::ENOENT {
+                    if rc < 0 && rc != answer::NOT_FOUND {
                         return self.skipped();
                     }
                     self.phase = ROT_CREATE;
                 }
                 ROT_CREATE => {
-                    let sfd = (syscalls.provider_call)(
+                    let sfile = (syscalls.provider_call)(
                         -1,
                         FS_OPEN_CREATE,
                         stage.as_ptr() as *mut u8,
@@ -1117,13 +1144,13 @@ impl WalRotator {
                         core::ptr::null_mut(),
                         0,
                     );
-                    if pending(sfd) {
+                    if pending(sfile) {
                         return RotateOutcome::Pending;
                     }
-                    if sfd < 0 {
+                    if sfile < 0 {
                         return self.skipped();
                     }
-                    self.stage_fd = sfd;
+                    self.stage_file = sfile;
                     self.phase = ROT_SEED;
                 }
                 ROT_SEED => {
@@ -1152,7 +1179,7 @@ impl WalRotator {
                     let off = (self.written as usize).min(end);
                     let want = end - off;
                     let rc = (syscalls.provider_call)(
-                        self.stage_fd,
+                        self.stage_file,
                         FS_WRITE,
                         core::ptr::null_mut(),
                         0,
@@ -1178,7 +1205,7 @@ impl WalRotator {
                     // Fence before close: `CLOSE` reports no writeback
                     // failure, so durability comes only from here.
                     let rc = (syscalls.provider_call)(
-                        self.stage_fd,
+                        self.stage_file,
                         FS_FSYNC,
                         core::ptr::null_mut(),
                         0,
@@ -1192,8 +1219,8 @@ impl WalRotator {
                         self.phase = ROT_DISCARD;
                         continue;
                     }
-                    let _ = wal_close(syscalls, self.stage_fd);
-                    self.stage_fd = -1;
+                    let _ = wal_close(syscalls, self.stage_file);
+                    self.stage_file = -1;
                     self.phase = ROT_RENAME;
                 }
                 ROT_RENAME => {
@@ -1206,15 +1233,15 @@ impl WalRotator {
                         continue;
                     }
                     // The old log is unreachable from here; only now is
-                    // the caller's fd spent.
-                    let _ = wal_close(syscalls, fd);
+                    // the caller's file spent.
+                    let _ = wal_close(syscalls, file);
                     self.phase = ROT_REOPEN;
                 }
                 ROT_REOPEN => match self.opener.poll(syscalls, path, true) {
                     OpenPoll::Pending => return RotateOutcome::Pending,
-                    OpenPoll::Ready(new_fd) => {
+                    OpenPoll::Ready(new_file) => {
                         self.phase = ROT_IDLE;
-                        return RotateOutcome::Rotated(new_fd);
+                        return RotateOutcome::Rotated(new_file);
                     }
                     OpenPoll::Failed(_) => {
                         self.phase = ROT_IDLE;
@@ -1222,9 +1249,9 @@ impl WalRotator {
                     }
                 },
                 ROT_DISCARD => {
-                    if self.stage_fd >= 0 {
-                        let _ = wal_close(syscalls, self.stage_fd);
-                        self.stage_fd = -1;
+                    if self.stage_file >= 0 {
+                        let _ = wal_close(syscalls, self.stage_file);
+                        self.stage_file = -1;
                     }
                     // Leftover staging is harmless — the next rotation
                     // clears it first — so only an undecided removal is
@@ -1318,53 +1345,4 @@ pub fn crc32(bytes: &[u8]) -> u32 {
         crc = (crc >> 8) ^ CRC32_TABLE[idx];
     }
     crc ^ 0xFFFF_FFFF
-}
-
-/// The `wal_path` a module's params blob carries: the TLV block the
-/// fluxor build packs from a graph's parameters (`0xFE 0x01` magic, then
-/// `[tag][len][bytes]` records, tag 1 = `wal_path`, tag 0xFF = end).
-/// Four modules take a WAL path this way, so the parser lives here
-/// rather than four times over.
-///
-/// `Ok(0)` when the blob carries no path: a channel-only module. `Err`
-/// when it is not a TLV block, or names a path longer than `out` — a
-/// path is never cut short, since a shortened one can name a file that
-/// opens, and the module would log somewhere no one configured.
-///
-/// # Safety
-/// `params` must point to `params_len` readable bytes.
-pub unsafe fn decode_wal_path(
-    params: *const u8,
-    params_len: usize,
-    out: &mut [u8],
-) -> Result<usize, ()> {
-    if params.is_null() || params_len == 0 {
-        return Ok(0);
-    }
-    if params_len < 4 || *params != 0xFE || *params.add(1) != 0x01 {
-        return Err(());
-    }
-    let mut off = 4usize;
-    while off + 2 <= params_len {
-        let tag = *params.add(off);
-        let elen = *params.add(off + 1) as usize;
-        off += 2;
-        if tag == 0xFF {
-            break;
-        }
-        if tag == 1 {
-            if off + elen > params_len || elen > out.len() {
-                return Err(());
-            }
-            let src = params.add(off);
-            let mut i = 0usize;
-            while i < elen {
-                out[i] = *src.add(i);
-                i += 1;
-            }
-            return Ok(elen);
-        }
-        off += elen;
-    }
-    Ok(0)
 }

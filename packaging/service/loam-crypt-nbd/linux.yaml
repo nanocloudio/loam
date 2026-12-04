@@ -3,11 +3,20 @@
 # node reaches Loam through Fluxor's own `tls` module under the node's
 # certificate — so Loam holds only ciphertext.
 #
-#   nbd-client → nbd_serve → crypt_block → loam_volume
-#                                            ⇅ admin wire (net_proto)
-#                                         tls (client, node certificate)
-#                                            ⇅ ciphertext
-#                                         linux_net → a loam-admin node
+#   nbd client ⇄ linux_net ⇄ nbd_tls (server, client cert required)
+#                                ⇅
+#                            nbd_serve → crypt_block → loam_volume
+#                                                        ⇅ admin wire (net_proto)
+#                                                 admin_tls (client, node certificate)
+#                                                        ⇅ ciphertext
+#                                                     linux_net → a loam-admin node
+#
+# NBD authenticates nothing, so the export is reached only through
+# `nbd_tls`, a TLS server admitting a client whose certificate chains to
+# `ca`: the network is wired to its cipher ports and its clear ports to
+# the export. The TLS session is the transport from the first byte (NBD's
+# own STARTTLS is not spoken), so a plain NBD client reaches the export
+# through a local TLS tunnel holding its client certificate.
 #
 # `loam_volume` dials the node itself and presents the capabilities in
 # `capability` — a grant on the volume's root and one on the body plane —
@@ -19,12 +28,12 @@
 #
 # The node's certificate is checked against the host's trusted CAs
 # (`fluxor run --ca <pem>` adds anchors for a run). Linux attaches the export
-# with `nbd-client <host> <port> /dev/nbd0` and puts its own filesystem
-# on it. `crypt_key` labels the volume's master key in the graph's key
+# through its tunnel with `nbd-client 127.0.0.1 <port> /dev/nbd0` and puts
+# its own filesystem on it. `crypt_key` labels the volume's master key in the graph's key
 # vault, which persists it sealed, under a key derived from the host's
 # FLUXOR_SEAL_KEY, in the `vault` image: the master is made at the first
 # mount and the volume opens again after a restart. The same vault holds
-# the node's private key, imported from `key` at start.
+# the node's private key, imported from `key` by each tls at start.
 
 target: linux
 
@@ -70,11 +79,16 @@ params:
     min: 1000
     max: 300000
     description: "The writer lease's time to live, milliseconds"
+  ca:
+    type: file
+    required: true
+    example: ../../samples/ca.pem
+    description: CA bundle an NBD client's certificate must chain to (PEM or DER)
   cert:
     type: file
     required: true
     example: ../../samples/node.der
-    description: "This node's certificate, DER"
+    description: "This node's certificate, DER: its identity to the volume's node and to NBD clients"
   key:
     type: file
     required: true
@@ -92,7 +106,8 @@ params:
     description: "The key vault's image, a host file: two 8 KiB A/B slots holding the sealed master key"
 
 modules:
-  - name: tls
+  - name: admin_tls
+    type: tls
     mode: 0                       # client
     peer_auth: ca_dns
     trust: system
@@ -114,6 +129,16 @@ modules:
     block_size: 512
     unit_size: 4096
     journal_units: 64
+  # The export's door: a TLS server admitting only a client whose
+  # certificate the CA under `ca` signed, under this node's identity.
+  - name: nbd_tls
+    type: tls
+    mode: 1                       # server
+    verify_peer: 1
+    peer_auth: ca_dns
+    trust: "${param:ca}"
+    cert_file: "${param:cert}"
+    key_file: "${param:key}"
   - name: nbd_serve
     port: ${param:port}
 
@@ -129,18 +154,22 @@ modules:
 
 wiring:
   - from: linux_net.net_out
-    to: tls.cipher_in
-  - from: tls.cipher_out
+    to: admin_tls.cipher_in
+  - from: admin_tls.cipher_out
     to: linux_net.net_in
-  - from: tls.clear_out
+  - from: admin_tls.clear_out
     to: loam_volume.admin_in
   - from: loam_volume.admin_out
-    to: tls.clear_in
+    to: admin_tls.clear_in
 
   - from: linux_net.net_out
+    to: nbd_tls.cipher_in
+  - from: nbd_tls.cipher_out
+    to: linux_net.net_in
+  - from: nbd_tls.clear_out
     to: nbd_serve.net_in
   - from: nbd_serve.net_out
-    to: linux_net.net_in
+    to: nbd_tls.clear_in
 
   - from: loam_volume.blocks
     to: crypt_block.lower
