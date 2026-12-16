@@ -18,7 +18,8 @@
 //
 // No `fs` call waits on the device, so opening, appending, replaying
 // and rotating are each a step machine (`WalOpener`, `WalAppender`,
-// `WalReplay`, `WalRotator`) polled once per step until it decides.
+// `WalReplay`, `WalTail`, `WalRotator`) polled once per step until it
+// decides.
 // `RETRY` and `IN_PROGRESS` are never a failure, an end of data or an
 // absence; an `IN_PROGRESS` is collected by re-asking the
 // byte-identical request.
@@ -353,9 +354,10 @@ unsafe fn fs_seek(syscalls: &SyscallTable, file: i32, offset: u32) -> i32 {
 // A hard (not `RETRY` / `IN_PROGRESS`) error after any frame byte reached the file
 // leaves a partial frame at the tail. Replay stops cleanly there, but
 // a later frame appended past it would be unreachable — silently
-// dropped on the next replay. The FS contract has no truncate, so the
-// appender latches `broken` instead and refuses every subsequent
-// append. Callers must treat that as "this WAL can no longer carry a
+// dropped on the next replay. `TRUNCATE` refuses a file with a writer
+// open, so the appender latches `broken` and refuses every subsequent
+// append, and the next boot's `WalTail` cuts the partial frame off.
+// Callers must treat the latch as "this WAL can no longer carry a
 // durability claim" and fail closed.
 
 /// Outcome of one `poll` of a `WalAppender`.
@@ -724,6 +726,8 @@ pub struct WalReplay {
     /// The current record's payload length, once its header is in.
     len: u32,
     applied: u32,
+    /// Where the last whole record ends.
+    end: u32,
 }
 
 impl WalReplay {
@@ -734,7 +738,15 @@ impl WalReplay {
             filled: 0,
             len: 0,
             applied: 0,
+            end: 0,
         }
+    }
+
+    /// Where the log's last whole record ends, once the replay is `Done`.
+    /// Bytes past it are a torn tail for `WalTail` to cut before anything
+    /// is appended.
+    pub fn end(&self) -> u32 {
+        self.end
     }
 
     /// Start over from the head of the log, for a newly opened file.
@@ -745,7 +757,8 @@ impl WalReplay {
     /// Replay from the head of the log: seek to 0, then for each record
     /// call `cb` with the payload bytes, at most `budget` records in this
     /// call. Stops on EOF, a CRC mismatch (torn tail), an oversize length
-    /// prefix (corrupt tail), or when `cb` returns `false`.
+    /// prefix (corrupt tail), or when `cb` returns `false`. `end` then
+    /// says where the whole records stop.
     ///
     /// `scratch` holds a partly read payload across polls, so it must be
     /// the same buffer, unchanged, on every poll of one replay; size it to
@@ -835,6 +848,7 @@ impl WalReplay {
                         return self.done();
                     }
                     self.applied = self.applied.wrapping_add(1);
+                    self.end = self.end.wrapping_add(8 + self.len);
                     handed = handed.wrapping_add(1);
                     if !cb(payload) {
                         return self.done();
@@ -915,6 +929,145 @@ unsafe fn read_some(
     ReadSome::Full
 }
 
+// ── Torn-tail repair ──────────────────────────────────────────────
+//
+// A power cut part-way through an append leaves bytes past the last
+// whole record. Nothing acknowledged them, and a replay ends before
+// them; but an append goes to the file's end, so every record written
+// after such a tail lands where no later replay reaches. The tail is
+// therefore cut off before the log takes another append: a boot runs a
+// `WalTail` between its replay and its first request.
+//
+// An append is fenced before the next one starts, so a power cut tears
+// at most one frame. More than that past the last whole record is not a
+// torn append but damage inside the log, with records behind it that
+// were acknowledged. Cutting those would turn damage into silent loss,
+// so the boot is refused and the file left as it is.
+
+/// Outcome of one `WalTail::poll`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TailPoll {
+    /// Not decided yet. Poll again on a later step.
+    Pending,
+    /// The log ends at its last whole record. This is the file to use from
+    /// here: a repair closes the one it was given.
+    Ready(i32),
+    /// The log cannot take an append. The file is closed.
+    Failed(i32),
+}
+
+const TAIL_STAT: u8 = 0;
+const TAIL_CAPS: u8 = 1;
+const TAIL_CUT: u8 = 2;
+const TAIL_REOPEN: u8 = 3;
+
+/// One tail repair in flight. Zeroed memory is a valid one, not started.
+#[repr(C)]
+pub struct WalTail {
+    phase: u8,
+    opener: WalOpener,
+}
+
+impl WalTail {
+    pub const fn new() -> Self {
+        Self {
+            phase: TAIL_STAT,
+            opener: WalOpener::new(),
+        }
+    }
+
+    /// Cut the log at `path`, open as `file`, back to `end`, the end of
+    /// its last whole record as `WalReplay::end` answers it.
+    ///
+    /// # Safety
+    /// `syscalls` must point at a live `SyscallTable` and `file` at the
+    /// WAL. The arguments are the same on every poll of one repair.
+    pub unsafe fn poll(
+        &mut self,
+        syscalls: &SyscallTable,
+        file: i32,
+        path: &[u8],
+        end: u32,
+    ) -> TailPoll {
+        loop {
+            match self.phase {
+                TAIL_STAT => {
+                    let size = match wal_size(syscalls, file) {
+                        Ok(n) => n,
+                        Err(e) if pending(e.answer()) => return TailPoll::Pending,
+                        Err(e) => return self.refuse(syscalls, file, e.answer()),
+                    };
+                    if size <= end {
+                        return TailPoll::Ready(file);
+                    }
+                    if size - end > APPEND_SCRATCH as u32 {
+                        return self.refuse(syscalls, file, answer::IO_FAILED);
+                    }
+                    self.phase = TAIL_CAPS;
+                }
+                TAIL_CAPS => {
+                    // An unanswered query is not "cannot": ask again.
+                    let caps = match super::fs_names::caps(syscalls.provider_call) {
+                        Some(c) => c,
+                        None => return TailPoll::Pending,
+                    };
+                    if caps & super::fs_names::CAP_TRUNCATE == 0 {
+                        return self.refuse(syscalls, file, answer::READ_ONLY);
+                    }
+                    // `TRUNCATE` answers `BUSY` while a writer is open.
+                    let _ = wal_close(syscalls, file);
+                    self.phase = TAIL_CUT;
+                }
+                TAIL_CUT => {
+                    let rc = super::fs_names::truncate(syscalls.provider_call, path, end);
+                    if pending(rc) {
+                        return TailPoll::Pending;
+                    }
+                    if rc < 0 {
+                        self.phase = TAIL_STAT;
+                        return TailPoll::Failed(rc);
+                    }
+                    self.phase = TAIL_REOPEN;
+                }
+                _ => {
+                    let polled = self.opener.poll(syscalls, path, false);
+                    if matches!(polled, OpenPoll::Pending) {
+                        return TailPoll::Pending;
+                    }
+                    self.phase = TAIL_STAT;
+                    return match polled {
+                        OpenPoll::Ready(f) => TailPoll::Ready(f),
+                        OpenPoll::Failed(e) => TailPoll::Failed(e.answer()),
+                        OpenPoll::Pending => TailPoll::Pending,
+                    };
+                }
+            }
+        }
+    }
+
+    /// Abandon a repair in flight. A cut the provider has accepted still
+    /// completes.
+    ///
+    /// # Safety
+    /// As for `poll`.
+    pub unsafe fn abandon(&mut self, syscalls: &SyscallTable) {
+        self.opener.abandon(syscalls);
+        self.phase = TAIL_STAT;
+    }
+
+    unsafe fn refuse(&mut self, syscalls: &SyscallTable, file: i32, rc: i32) -> TailPoll {
+        let _ = wal_close(syscalls, file);
+        self.phase = TAIL_STAT;
+        TailPoll::Failed(rc)
+    }
+}
+
+impl Default for WalTail {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// # Safety
 /// `syscalls` is the module's live syscall table, and `file` a file this module opened and has not
 /// closed.
@@ -941,8 +1094,8 @@ pub unsafe fn wal_close(syscalls: &SyscallTable, file: i32) -> i32 {
 //
 // The replacement has to be atomic. Unlinking and recreating leaves a
 // window with no log at all, and a crash inside it loses every record
-// the caller still expected to replay; the FS contract has no
-// truncate, so there is no in-place way to empty a file either.
+// the caller still expected to replay; `TRUNCATE` can empty a file in
+// place, but cannot leave it holding the seed records.
 // `RENAME` publishes the new name and its parents durably, which
 // makes the crash-visible outcomes exactly two: the old log, or the
 // new empty one.

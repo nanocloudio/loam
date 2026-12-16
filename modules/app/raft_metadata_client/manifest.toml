@@ -4,12 +4,14 @@ hardware_targets = ["bcm2712", "linux"]
 # Proposer-side adapter between the public-surface PICs and a
 # Clustor replica group. Modes:
 #   single-replica: every Propose is durably WAL-logged then
-#     immediately echoed back as Committed with a synthetic
-#     LocalDurable witness (quorum = 1).
+#     immediately echoed back as Committed, its proof claiming one
+#     voter.
 #   replicated: each Propose is logged then forwarded to
-#     `clustor_requests`; Committed events arriving on
-#     `clustor_commits` route back to `metadata_results` with the
-#     upstream witness preserved.
+#     `clustor_requests`. Everything on `clustor_commits` (every node's
+#     commits, and the snapshot records between them) goes on to
+#     `metadata_results` in order, with this node's own commits marked.
+# Params: wal_path, mode, self_id (distinct per node), partitions (what
+# the group's consensus hosts; default 1).
 
 # Port order is the PIC ABI's: the kernel hands `module_new` the
 # first declared input and output as `in_chan` / `out_chan`

@@ -16,6 +16,10 @@
 // not answered yet (`RETRY`, `IN_PROGRESS`) is asked again on a later
 // step, and a file being read or written resumes where it stopped.
 //
+// A file a command writes is all or nothing: it is staged beside its
+// destination as `<file>.part` and renamed onto it once it is whole,
+// checked and fenced, so a command that fails leaves what was there.
+//
 //   lookup  <root> <path>                       the binding at a path
 //   ls      <root> [prefix]                     the bindings under a prefix
 //   put     <root> <path> <file> [--if-absent | --if <object-id>] [--type <t>]
@@ -30,7 +34,10 @@
 //   export <manifest-file> <dst-root> --to <host:port> --to-capability <file>
 //
 // Options before the command: `--admin <host:port>` (default
-// `localhost:7443`) and `--capability <file>` (required).
+// `localhost:7443`) and `--capability <file>` (required). A word that
+// starts with `--` and is no option is refused, never passed over: a
+// misspelt condition must not become an unconditional write. `--` alone
+// ends the options, so a path or file may start with `--` after it.
 //
 // A snapshot binds every content-addressed entry of a root under another,
 // at revision 1, as what it was — a volume through a fenced commit of the
@@ -65,6 +72,8 @@ pub const OUT_MAX: usize = 65536;
 const OUT_FLUSH: usize = 32768;
 const _: () = assert!(OUT_MAX - OUT_FLUSH > aw::RESPONSE_MAX / 2);
 const PATH_MAX: usize = 1024;
+/// What names a file's staging copy, beside it.
+const STAGE_SUFFIX: &[u8; 5] = b".part";
 const KIND_VOLUME: u8 = 3;
 const LEASE_TTL_MS: u32 = 30_000;
 /// How long a volume commit waits out a flush the orphan sweep holds open.
@@ -86,7 +95,7 @@ const FS_FSYNC: u32 = super::abi::registry::fs::FSYNC;
 const FS_WRITE: u32 = super::abi::registry::fs::WRITE;
 const FS_OPEN_CREATE: u32 = super::abi::registry::fs::OPEN_CREATE;
 const FS_UNLINK: u32 = super::abi::registry::fs::UNLINK;
-const FS_FSYNC_NAME: u32 = super::abi::registry::fs::FSYNC_NAME;
+const FS_RENAME: u32 = super::abi::registry::fs::RENAME;
 const TIMER_MILLIS: u32 = super::abi::registry::timer::MILLIS;
 const RANDOM: u32 = super::abi::registry::kernel::RANDOM_FILL;
 
@@ -501,6 +510,15 @@ fn parse(s: &mut ModuleState) -> bool {
     while k < argc {
         let a = s.args[k];
         let word = &s.argv[a.0 as usize..a.1 as usize];
+        if eq(word, b"--") {
+            k += 1;
+            while k < argc {
+                kept[nk] = s.args[k];
+                nk += 1;
+                k += 1;
+            }
+            break;
+        }
         let slot: Option<*mut i8> = if eq(word, b"--admin") {
             Some(&mut s.admin_at)
         } else if eq(word, b"--capability") {
@@ -551,6 +569,10 @@ fn parse(s: &mut ModuleState) -> bool {
                 k += 2;
             }
             None => {
+                if word.len() > 2 && word[0] == b'-' && word[1] == b'-' {
+                    fail(s, b"unknown option (see `loam help`)");
+                    return false;
+                }
                 kept[nk] = a;
                 nk += 1;
                 k += 1;
@@ -646,6 +668,7 @@ fn help(s: &mut ModuleState) {
           \x20 snapshot delete  <snap-root>\n\
           \x20 export <manifest-file> <dst-root> --to <host:port> --to-capability <file>\n\
           \x20        [--keep-retention]\n\
+          A word starting with -- is an option; -- alone ends the options.\n\
           The capability file holds one fxcap1. chain per line, presented\n\
           to the node before anything else.\n",
     );
@@ -713,10 +736,26 @@ unsafe fn fs_open(s: &ModuleState, path: &[u8]) -> FilePoll {
 const FC_UNLINK: u8 = 0;
 const FC_CREATE: u8 = 1;
 
-/// A new, empty file at `path`: what was there is unlinked, then the
-/// file is created. Both may be undecided for some steps; `fc` holds
-/// which is being asked.
+/// `path`'s staging copy, or nothing when the name would be too long.
+fn staged<'a>(p: &'a mut [u8; PATH_MAX], path: &[u8]) -> Option<&'a [u8]> {
+    let n = path.len() + STAGE_SUFFIX.len();
+    if path.is_empty() || n > PATH_MAX {
+        return None;
+    }
+    put(p, path);
+    put(&mut p[path.len()..], STAGE_SUFFIX);
+    Some(&p[..n])
+}
+
+/// A new, empty staging copy for the file at `path`: one an earlier run
+/// left is unlinked, then the copy is created. Both may be undecided for
+/// some steps; `fc` holds which is being asked. `path` itself is not
+/// touched until `fs_publish`.
 unsafe fn fs_create(s: &mut ModuleState, path: &[u8]) -> FilePoll {
+    let mut p = [0u8; PATH_MAX];
+    let Some(path) = staged(&mut p, path) else {
+        return FilePoll::Failed;
+    };
     if s.fc == FC_UNLINK {
         let rc = path_call(s, FS_UNLINK, path);
         if pending(rc) {
@@ -737,9 +776,14 @@ unsafe fn fs_create(s: &mut ModuleState, path: &[u8]) -> FilePoll {
     }
 }
 
-/// Remove `path`; `Pending` until the provider has decided. Whether it
-/// was removed is not asked: the caller is failing either way.
-unsafe fn fs_unlink(s: &ModuleState, path: &[u8]) -> Io {
+/// Remove the staging copy of `path`; `Pending` until the provider has
+/// decided. Whether it was removed is not asked: the caller is failing
+/// either way.
+unsafe fn fs_discard(s: &ModuleState, path: &[u8]) -> Io {
+    let mut p = [0u8; PATH_MAX];
+    let Some(path) = staged(&mut p, path) else {
+        return Io::Done;
+    };
     if pending(path_call(s, FS_UNLINK, path)) {
         Io::Pending
     } else {
@@ -799,18 +843,34 @@ unsafe fn fs_fsync(s: &ModuleState, open_file: i32) -> Io {
     }
 }
 
-/// Fence the directory entry `fs_create` minted for `path`: `Done` once
-/// the provider answers that a later mount finds the file by it.
+/// Rename the staging copy of `path`, fenced and closed, onto it: `Done`
+/// once the provider answers that a later mount finds the whole file by
+/// its name, so no fence of the name follows.
 ///
-/// A file's `FSYNC` makes its bytes durable, never its name, so a file
-/// this applet created is reported written only after both: a power cut
-/// between them could leave the bytes reachable by no name. The path is
-/// framed from the same held argument on every ask, so an undecided
-/// fence is re-asked byte-identically. A provider that cannot fence a
-/// name answers a failure, and the command fails rather than claim a
-/// file it cannot vouch for.
-unsafe fn fs_fence_name(s: &ModuleState, path: &[u8]) -> Io {
-    let rc = path_call(s, FS_FSYNC_NAME, path);
+/// The argument is framed from the same held path on every ask, so an
+/// undecided rename is re-asked byte-identically. A provider without
+/// `RENAME` answers a failure, and the command fails with the
+/// destination as it was rather than write it in place.
+unsafe fn fs_publish(s: &ModuleState, path: &[u8]) -> Io {
+    let mut p = [0u8; PATH_MAX];
+    let Some(from) = staged(&mut p, path) else {
+        return Io::Failed;
+    };
+    // `[src_len:u16][src][dst_len:u16][dst]`
+    let mut arg = [0u8; 2 + PATH_MAX + 2 + PATH_MAX];
+    put(&mut arg, &(from.len() as u16).to_le_bytes());
+    put(&mut arg[2..], from);
+    let at = 2 + from.len();
+    put(&mut arg[at..], &(path.len() as u16).to_le_bytes());
+    put(&mut arg[at + 2..], path);
+    let rc = (sys(s).provider_call)(
+        -1,
+        FS_RENAME,
+        arg.as_mut_ptr(),
+        at + 2 + path.len(),
+        core::ptr::null_mut(),
+        0,
+    );
     if pending(rc) {
         Io::Pending
     } else if rc < 0 {
@@ -1194,6 +1254,10 @@ unsafe fn start(s: &mut ModuleState) -> bool {
     let have = s.argc as usize - s.cmd_at as usize;
     if have < need {
         fail(s, b"missing arguments (see `loam help`)");
+        return true;
+    }
+    if have > need + (cmd == C_LS) as usize {
+        fail(s, b"too many arguments (see `loam help`)");
         return true;
     }
     if opt(s, s.cap_at).is_none() {
@@ -1883,10 +1947,10 @@ const GET_RANGE: u8 = 3;
 const GET_WRITE: u8 = 4;
 /// Every byte written: fenced before the file is said to be written.
 const GET_SYNC: u8 = 5;
-/// The bytes did not hash to the digest: the file is removed.
-const GET_UNLINK: u8 = 6;
-/// The written file's name being fenced.
-const GET_NAME: u8 = 7;
+/// The bytes did not hash to the digest: the staging copy is removed.
+const GET_DISCARD: u8 = 6;
+/// The whole file being renamed into place.
+const GET_PUBLISH: u8 = 7;
 
 unsafe fn cmd_get(s: &mut ModuleState, answered: bool) {
     let (root, path) = key_args(s);
@@ -1957,7 +2021,7 @@ unsafe fn cmd_get(s: &mut ModuleState, answered: bool) {
                     let got = core::mem::take(&mut s.hash).finalize();
                     if got != s.digest {
                         fs_close(s);
-                        s.st = GET_UNLINK;
+                        s.st = GET_DISCARD;
                         continue;
                     }
                     s.st = GET_SYNC;
@@ -1986,13 +2050,13 @@ unsafe fn cmd_get(s: &mut ModuleState, answered: bool) {
                     Io::Failed => return fail(s, b"the file cannot be written"),
                 }
                 fs_close(s);
-                s.st = GET_NAME;
+                s.st = GET_PUBLISH;
             }
-            GET_NAME => {
-                match fs_fence_name(s, file) {
+            GET_PUBLISH => {
+                match fs_publish(s, file) {
                     Io::Done => {}
                     Io::Pending => return,
-                    Io::Failed => return fail(s, b"the file's name cannot be made durable"),
+                    Io::Failed => return fail(s, b"the file cannot be put in place"),
                 }
                 say(s, b"wrote ");
                 say_u64(s, s.size);
@@ -2000,7 +2064,7 @@ unsafe fn cmd_get(s: &mut ModuleState, answered: bool) {
                 return finish(s, 0);
             }
             _ => {
-                if let Io::Pending = fs_unlink(s, file) {
+                if let Io::Pending = fs_discard(s, file) {
                     return;
                 }
                 return fail(s, b"the bytes read do not hash to the object's digest");
@@ -2285,8 +2349,8 @@ unsafe fn cmd_vdelete(s: &mut ModuleState, answered: bool) {
 /// and fencing it once every byte is written.
 const VREAD_CREATE: u8 = 6;
 const VREAD_SYNC: u8 = 7;
-/// The written file's name being fenced.
-const VREAD_NAME: u8 = 8;
+/// The whole file being renamed into place.
+const VREAD_PUBLISH: u8 = 8;
 
 /// `volume read`: the committed revision's bytes in a window, through the
 /// map — root, leaf, extent — with unwritten extents reading as zeros.
@@ -2335,7 +2399,7 @@ unsafe fn cmd_vread(s: &mut ModuleState, answered: bool) {
             send_get_body(s, 0, &d)
         }
         VREAD_SYNC => vread_sync(s),
-        VREAD_NAME => vread_name(s, file),
+        VREAD_PUBLISH => vread_publish(s, file),
         2 => {
             let Some(page) = body_answer(s, b"map root") else {
                 return;
@@ -2457,8 +2521,7 @@ unsafe fn vread_next(s: &mut ModuleState, answered: bool) {
     vread_sync(s)
 }
 
-/// Every byte of the window is written: fenced, its name fenced, then
-/// said.
+/// Every byte of the window is written: fenced, put in place, then said.
 unsafe fn vread_sync(s: &mut ModuleState) {
     let open_file = s.file;
     match fs_fsync(s, open_file) {
@@ -2467,17 +2530,17 @@ unsafe fn vread_sync(s: &mut ModuleState) {
         Io::Failed => return fail(s, b"the file cannot be written"),
     }
     fs_close(s);
-    s.st = VREAD_NAME;
+    s.st = VREAD_PUBLISH;
     let file: &[u8] = &*(carg(s, 4).unwrap_or(&[]) as *const [u8]);
-    vread_name(s, file)
+    vread_publish(s, file)
 }
 
-/// The window's bytes are durable: fence the name that finds them.
-unsafe fn vread_name(s: &mut ModuleState, file: &[u8]) {
-    match fs_fence_name(s, file) {
+/// The window's bytes are durable: put the file in place.
+unsafe fn vread_publish(s: &mut ModuleState, file: &[u8]) {
+    match fs_publish(s, file) {
         Io::Done => {}
         Io::Pending => return,
-        Io::Failed => return fail(s, b"the file's name cannot be made durable"),
+        Io::Failed => return fail(s, b"the file cannot be put in place"),
     }
     say(s, b"read ");
     say_u64(s, s.size - carg(s, 2).and_then(parse_u64).unwrap_or(0));
@@ -2750,8 +2813,8 @@ const SC_RECORD: u8 = 4;
 const SC_SEEK: u8 = 5;
 const SC_FINAL: u8 = 6;
 const SC_SYNC: u8 = 7;
-/// The manifest's name being fenced.
-const SC_NAME: u8 = 8;
+/// The manifest being renamed into place.
+const SC_PUBLISH: u8 = 8;
 
 unsafe fn cmd_screate(s: &mut ModuleState, answered: bool) {
     let src: &[u8] = &*(carg(s, 0).unwrap_or(&[]) as *const [u8]);
@@ -2830,7 +2893,7 @@ unsafe fn cmd_screate(s: &mut ModuleState, answered: bool) {
             s.st = 2;
             screate_next(s, src, snap)
         }
-        SC_SEEK | SC_FINAL | SC_SYNC | SC_NAME => screate_finish(s, src, file),
+        SC_SEEK | SC_FINAL | SC_SYNC | SC_PUBLISH => screate_finish(s, src, file),
         _ => {}
     }
 }
@@ -2894,14 +2957,13 @@ unsafe fn screate_finish(s: &mut ModuleState, src: &[u8], file: &[u8]) {
             Io::Pending => return,
             Io::Failed => return fail(s, b"the manifest file cannot be finished"),
         }
-        s.st = SC_NAME;
+        fs_close2(s);
+        s.st = SC_PUBLISH;
     }
-    // The manifest is what `snapshot restore` finds by name, so the
-    // name is fenced before the snapshot is reported.
-    match fs_fence_name(s, file) {
+    match fs_publish(s, file) {
         Io::Done => {}
         Io::Pending => return,
-        Io::Failed => return fail(s, b"the manifest file's name cannot be made durable"),
+        Io::Failed => return fail(s, b"the manifest file cannot be put in place"),
     }
     say(s, b"entries ");
     say_u64(s, s.count);

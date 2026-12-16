@@ -287,6 +287,12 @@ $L put tenant /docs/report.txt report.txt --if-absent     # refused: bound
 $L rm tenant /docs/report.txt
 ```
 
+A file `get`, `volume read` or `snapshot create` writes is all or
+nothing: it is staged as `<file>.part` and renamed into place once it is
+whole, checked and fenced, so a command that fails leaves what was there.
+A word starting with `--` that is no option is refused rather than passed
+over; `--` alone ends the options, for a path that starts with one.
+
 The node's certificate is checked against the host's trusted CAs, or
 those `--ca <pem>` adds for a run (`fluxor exec` and `fluxor run`), and
 must name the host dialled.
@@ -334,8 +340,9 @@ nbd-client 127.0.0.1 10810 /dev/nbd0
 ```
 
 `loam_volume` takes the volume's writer lease when it starts and
-renews it every half TTL; a second device on the same volume is
-refused (`the volume has another writer`) while the lease is held.
+renews it from a third of its TTL on, whatever else it is waiting for;
+a second device on the same volume is refused (`the volume has another
+writer`) while the lease is held.
 Writes are staged: `FLUSH`, and a write carrying `FUA`, is answered
 only once the commit has landed, and until then a crash loses the
 staged writes without tearing anything committed. Drained, the
@@ -419,7 +426,11 @@ acknowledged — desired replicas and required synchronous replicas are
 one number, for the reasons in [durability.md](durability.md). Lose
 one body node and reads are answered by the survivor; a member that
 misses an answer's deadline (`MEMBER_DEADLINE_MS`) is asked last
-until it answers again, so a read waits out at most one deadline.
+until it answers again, so a read waits out at most one deadline. A
+read is "not found" only when every replica says so; while one cannot
+answer it fails instead. A mounted volume waits longer than a router
+can take to fall back through every replica, and renews its lease
+meanwhile, so losing a replica does not close it.
 Writes are refused while a replica is missing, and land on both once
 its member has redialled. `scrub_interval` heals under-replication in
 the background once the fleet is whole.
@@ -429,16 +440,43 @@ the background once the fleet is whole.
 The metadata plane replicates through clustor. In that shape,
 `raft_metadata_client` runs in replicated mode and proposes each
 metadata decision through `clustor_bridge` into a replica group; the
-decision commits through a durability quorum before the client sees
-`Committed`, and a plane-level read gate holds reads until replay has
-drained. Bodies stay outside the Raft log throughout — only the
-fixed-size decision records of
+decision commits through a durability quorum before its caller is
+answered, and every node applies every decision. A node answers reads
+once it has applied what the group had committed when it started. Bodies
+stay outside the Raft log throughout — only the fixed-size decision
+records of
 [`loam_decision_wire.rs`](../modules/common/mechanics/loam_decision_wire.rs)
 are replicated.
 
 Composing that graph needs clustor's published module palette in the
 store alongside loam's (declared in `fluxor.toml`, staged by
 `fluxor sync`). [`examples/linux/clustor_multi3.yaml`](../examples/linux/clustor_multi3.yaml)
-is the three-node shape and `tools/e2e/multi3_bringup.sh` brings it
-up; the composed deployment profiles are not yet published as
-self-contained service packages.
+is the three-node shape, with two partitions, and
+`tools/e2e/multi3_bringup.sh` brings it up, writes at every node, and
+takes one node's disk away; the composed deployment profiles are not yet
+published as self-contained service packages.
+
+What such a graph has to say for itself:
+
+- `partitions` is the same number on `consensus`, `durability`,
+  `raft_metadata_client` and `namespace_router`. More than one needs the
+  router to have a `wal_path`. It cannot be changed over existing data: the
+  router refuses to start on a log written under another count.
+- `forward_proposals: 1` on `consensus` in a group of more than one node.
+  Without it a follower keeps what it is asked to write until it leads.
+- `self_id` is distinct per node on `raft_metadata_client`, as on
+  clustor's modules.
+- The snapshot edges go together: `durability.app_snapshot_ctl`,
+  `app_snapshot_body` and `app_install_ack` with the bridge's ports,
+  `namespace_router.snapshot_parts` with the bridge's, and
+  `durability.installed_local → consensus.snapshot_installed`. Without any
+  of them the group's log grows without end. With the last alone it is
+  trimmed of commits nothing else holds.
+- `segment_bytes` on `durability` sets how often an image is taken: one per
+  segment and partition.
+
+The router reports each partition on its own line, a partition a beat:
+`[ns] p=` the partition, `i=` its position in the group's log, `r=` whether
+it answers reads, then for the whole router `a=` records applied, `e=`
+refused, `s=` images written, `m=` images taken in. Replicas with the same
+`i` for a partition have applied the same log.

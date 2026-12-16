@@ -155,6 +155,7 @@ arena sizing, snapshots, erasure coding, and block volumes.
 | `loam_load_gen` | — (probe) | Offers Propose records at a controlled rate, reporting offered against emitted |
 | `loam_throughput_counter` | — (probe) | Counts resolved operations per window, committed split from refused |
 | `metadata_e2e_probe` | — (probe) | Single-shot metadata round trip |
+| `namespace_e2e_probe` | — (probe) | BIND, RENAME and DELETE through the contract, then a read of what each other node wrote |
 | `body_e2e_probe` | — (probe) | Single-shot body round trip |
 
 `telemetry_agg` is a reserved name carrying the stub step body — it
@@ -178,7 +179,10 @@ the request's own shape.
 
 The metadata plane binds through clustor: `raft_metadata_client` in
 replicated mode proposes through `clustor_bridge` into a replica
-group, behind a plane-level read gate. The body plane replicates
+group, and every node's `namespace_router` applies everything the group
+commits, over one or several partitions. The bindings are written into
+images of the group's log, so it is trimmed and a node with an empty disk
+catches up. The body plane replicates
 outside Raft, through `placement_router` and `body_fanout_router`.
 A member on another node is a `loam-body` service, reached through
 fluxor's `remote_channel` over mutual TLS: a body channel carries

@@ -121,6 +121,11 @@ const FS_OPEN_CREATE: u32 = super::abi::registry::fs::OPEN_CREATE;
 const FS_UNLINK: u32 = super::abi::registry::fs::UNLINK;
 
 const TIMER_MILLIS: u32 = super::abi::registry::timer::MILLIS;
+/// How long a streamed write's upload, answered `STATUS_BUSY`, waits
+/// before it starts over.
+const COMMIT_RETRY_MS: u64 = 50;
+/// A read not asked again for this long has been left by its caller.
+const READ_LEFT_MS: u64 = 1_000;
 const CALLER_OWNER: u32 = super::abi::kernel_abi::query_key::CALLER_OWNER;
 
 // Indices this provider answers, which the kernel wraps in its handles:
@@ -286,6 +291,9 @@ pub struct Op {
     pub state: u8,
     pub kind: u8,
     pub grant: u8,
+    /// The grant's session when it admitted this: the slot may since hold
+    /// another's.
+    pub session: u32,
     pub src: u8,
     pub stage: u8,
     pub pfid: u8,
@@ -296,8 +304,17 @@ pub struct Op {
     pub ask: [u8; 32],
     pub cid: u32,
     pub result: i32,
+    /// When the request with the gate was sent, or the caller last asked.
     pub started_ms: u64,
     pub decided_ms: u64,
+    /// When the request was taken.
+    pub taken_ms: u64,
+    /// Nothing is staged before this: an upload waiting to start over.
+    pub resume_ms: u64,
+    /// When the caller of a lookup or a listing last asked.
+    pub asked_ms: u64,
+    /// A write has already sent this read to the gate a second time.
+    pub reread: u8,
     pub key: [u8; KEY_MAX],
     pub key_len: u16,
     /// LIST: the cursor; the page's size limit in `max_keys`.
@@ -387,6 +404,16 @@ pub struct Stream {
     pub hash: super::Sha256,
 }
 
+/// An upload given up with its stream still open at the router: the
+/// abort that ends it there, owed to the gate.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Abort {
+    pub owed: u8,
+    pub pfid: u8,
+    pub session: u32,
+}
+
 #[repr(C)]
 pub struct ListPage {
     pub in_use: u8,
@@ -409,6 +436,7 @@ pub struct ModuleState {
     pub reads: [Read; READS],
     pub streams: [Stream; STREAMS],
     pub lists: [ListPage; LISTS],
+    pub aborts: [Abort; PENDING],
     /// The link record owed to the gate.
     pub out: [u8; OUT_MAX],
     pub out_len: u32,
@@ -895,7 +923,9 @@ fn alloc_op(
         return None;
     }
     let now = s.now_ms;
+    let session = s.grants[grant].session;
     let o = &mut s.ops[i];
+    o.session = session;
     o.state = O_SEND;
     o.kind = kind;
     o.grant = grant as u8;
@@ -910,6 +940,10 @@ fn alloc_op(
     o.result = 0;
     o.started_ms = now;
     o.decided_ms = 0;
+    o.taken_ms = now;
+    o.resume_ms = 0;
+    o.asked_ms = now;
+    o.reread = 0;
     o.key_len = 0;
     o.after_len = 0;
     o.max_keys = 0;
@@ -942,18 +976,85 @@ unsafe fn free_op(s: &mut ModuleState, i: usize) {
     s.ops[i].state = O_FREE;
 }
 
-fn decide(s: &mut ModuleState, i: usize, result: i32) {
+/// Decide request `i`. A write, whatever its answer, may have changed
+/// what its key holds, so no lookup taken before it answers after it.
+unsafe fn decide(s: &mut ModuleState, i: usize, result: i32) {
     // A decided upload reads no more of its spool.
     release_chunk(s, i);
     s.ops[i].state = O_DECIDED;
     s.ops[i].result = result;
     s.ops[i].decided_ms = s.now_ms;
     s.ops[i].fence_len = 0;
+    if matches!(s.ops[i].kind, K_PUT | K_COMMIT | K_DELETE | K_RETAIN) {
+        forget_reads(s, i);
+    }
+}
+
+/// Have the lookups and listings that cover write `w`'s key read again:
+/// each may have been answered from before the write, and a request made
+/// after the write must not be. One its caller is still asking for is a
+/// read beside the writes, which any of their orders satisfies, so it is
+/// read again once and then left: a listing under a steady stream of
+/// uploads still completes.
+unsafe fn forget_reads(s: &mut ModuleState, w: usize) {
+    let mut i = 0;
+    while i < PENDING {
+        let (o, written) = (&s.ops[i], &s.ops[w]);
+        let key = &written.key[..written.key_len as usize];
+        let named = &o.key[..o.key_len as usize];
+        let covers = match o.kind {
+            K_HEAD | K_GET => eq(named, key),
+            K_LIST => named.len() <= key.len() && eq(named, &key[..named.len()]),
+            _ => false,
+        };
+        let held = covers && (o.state == O_DECIDED || o.state == O_SENT);
+        let left = s.now_ms.saturating_sub(o.asked_ms) > READ_LEFT_MS;
+        if held && left && o.state == O_DECIDED {
+            free_op(s, i);
+        } else if held && (left || o.reread == 0) {
+            s.ops[i].cid = 0;
+            s.ops[i].state = O_SEND;
+            s.ops[i].reread = 1;
+        }
+        i += 1;
+    }
+}
+
+/// Owe the gate the end of stream `pfid` of `session`. With no room to
+/// remember it, the router's own idle limit ends the stream.
+fn owe_abort(s: &mut ModuleState, session: u32, pfid: u8) {
+    let mut i = 0;
+    while i < PENDING {
+        if s.aborts[i].owed == 0 {
+            s.aborts[i] = Abort {
+                owed: 1,
+                pfid,
+                session,
+            };
+            return;
+        }
+        i += 1;
+    }
+}
+
+/// Upload `i` is being given up: end the stream it holds at the router.
+/// A commit already sent ends it by itself.
+fn give_up_upload(s: &mut ModuleState, i: usize) {
+    let o = &s.ops[i];
+    let open = match o.stage {
+        U_CHUNK => true,
+        U_COMMIT => o.state == O_SEND,
+        _ => false,
+    };
+    if (o.kind == K_PUT || o.kind == K_COMMIT) && open {
+        let (session, pfid) = (o.session, o.pfid);
+        owe_abort(s, session, pfid);
+    }
 }
 
 /// Decide write `i`, keeping the fence the admin plane reported for it.
 /// A fence too long to be one is not kept; the write then reports none.
-fn decide_write(s: &mut ModuleState, i: usize, result: i32, fence: &[u8]) {
+unsafe fn decide_write(s: &mut ModuleState, i: usize, result: i32, fence: &[u8]) {
     decide(s, i, result);
     if result == 0 && fence.len() <= FENCE_LEN {
         put(&mut s.ops[i].fence, fence);
@@ -1075,21 +1176,33 @@ unsafe fn op_put(s: &mut ModuleState, handle: i32, owner: Owner, a: &mut [u8], b
     let record = super::abi::fence::trailer::record(a).unwrap_or(&[]);
     let ask = ask_of(owner, K_PUT, &[record]);
     if let Some(i) = find_op(s, owner, &ask) {
+        let same_len = s.ops[i].total == body.len() as u64;
         if s.ops[i].state != O_DECIDED {
-            if s.ops[i].total != body.len() as u64 {
+            // The digest is compared where the bytes are about to be taken
+            // whole; a streamed upload's the router checks at its commit.
+            let taking = s.ops[i].state == O_SEND && s.ops[i].stage == U_SINGLE && s.out_len == 0;
+            if !same_len || (taking && !eq(&super::sha256(body), &s.ops[i].digest)) {
                 // Not the body this write was asked with.
                 return answer::INVALID;
+            }
+            if s.ops[i].state == O_SEND {
+                s.ops[i].started_ms = s.now_ms;
             }
             stage_from(s, i, body);
             return answer::IN_PROGRESS;
         }
-        let rc = s.ops[i].result;
-        if rc == 0 {
-            let f = s.ops[i].fence;
-            write_fence(a, &f[..s.ops[i].fence_len as usize]);
+        if same_len && eq(&super::sha256(body), &s.ops[i].digest) {
+            let rc = s.ops[i].result;
+            if rc == 0 {
+                let f = s.ops[i].fence;
+                write_fence(a, &f[..s.ops[i].fence_len as usize]);
+            }
+            free_op(s, i);
+            return rc;
         }
+        // The answer is for other bytes, to a caller that stopped asking:
+        // this is a new write.
         free_op(s, i);
-        return rc;
     }
     let mut expect = [0u8; OID_LEN];
     let Some((mode, elen)) = condition(req.precondition, req.etag, &mut expect) else {
@@ -1226,6 +1339,7 @@ unsafe fn lookup(
     let g = admit(s, handle, owner, false, key)?;
     let ask = ask_of(owner, kind, &[key]);
     if let Some(i) = find_op(s, owner, &ask) {
+        s.ops[i].asked_ms = s.now_ms;
         return if s.ops[i].state == O_DECIDED {
             Ok(i)
         } else {
@@ -1419,6 +1533,7 @@ unsafe fn op_list(
         &[req.prefix, req.cursor, &req.max_keys.to_le_bytes()],
     );
     if let Some(i) = find_op(s, owner, &ask) {
+        s.ops[i].asked_ms = s.now_ms;
         if s.ops[i].state != O_DECIDED {
             return answer::RETRY;
         }
@@ -2041,10 +2156,8 @@ unsafe fn stream_commit(s: &mut ModuleState, handle: i32, owner: Owner, a: &mut 
     let ask = [0u8; 32];
     let g = s.streams[i].grant as usize;
     let Some(o) = alloc_op(s, K_COMMIT, g, owner, ask) else {
-        // Not taken: the write is refused, and the caller backs off and
-        // writes it again.
-        s.streams[i].decided = 1;
-        s.streams[i].result = answer::BUSY;
+        // Nothing taken: the stream is as it was, and the caller asks the
+        // same commit again.
         return answer::BUSY;
     };
     let st = &mut s.streams[i];
@@ -2200,6 +2313,32 @@ unsafe fn stage_next(s: &mut ModuleState) -> bool {
         }
         i += 1;
     }
+    // Streams given up. One whose session has ended ended with it.
+    let mut i = 0;
+    while i < PENDING {
+        let Abort {
+            owed,
+            pfid,
+            session,
+        } = s.aborts[i];
+        if owed != 0 {
+            s.aborts[i].owed = 0;
+            let mut g = 0;
+            while g < GRANTS && !(s.grants[g].state == G_GRANTED && s.grants[g].session == session)
+            {
+                g += 1;
+            }
+            if g < GRANTS {
+                let cid = next_cid(s);
+                put(&mut s.out[..4], &session.to_le_bytes());
+                if let Ok(n) = aw::encode_put_file_abort(&mut s.out[4..], cid, pfid) {
+                    s.out_len = (4 + n) as u32;
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
     // Read windows.
     let mut r = 0;
     while r < READS {
@@ -2257,12 +2396,15 @@ unsafe fn stage_next(s: &mut ModuleState) -> bool {
 /// bytes it needs, and it is staged again on a later step.
 unsafe fn stage_op(s: &mut ModuleState, i: usize) -> bool {
     let g = s.ops[i].grant as usize;
-    if s.grants[g].state != G_GRANTED {
+    let session = s.ops[i].session;
+    if s.grants[g].state != G_GRANTED || s.grants[g].session != session {
         // The grant went; nothing it admitted may be sent.
         decide(s, i, answer::DENIED);
         return false;
     }
-    let session = s.grants[g].session;
+    if s.now_ms < s.ops[i].resume_ms {
+        return false;
+    }
     let cid = next_cid(s);
     let o: &Op = &*(&s.ops[i] as *const Op);
     let key = &o.key[..o.key_len as usize];
@@ -2321,6 +2463,7 @@ unsafe fn stage_op(s: &mut ModuleState, i: usize) -> bool {
                         Bytes::Ready(bytes) => aw::encode_put_file_chunk(out, cid, o.pfid, bytes),
                         Bytes::NotYet => return false,
                         Bytes::Failed => {
+                            give_up_upload(s, i);
                             decide(s, i, answer::IO_FAILED);
                             return false;
                         }
@@ -2498,16 +2641,20 @@ unsafe fn read_answers(s: &mut ModuleState) {
             grant_answered(s, g, &frame[cap::FRAME_HDR..]);
             continue;
         }
+        if frame[0] == aw::OP_PUT_FILE_ABORT {
+            // Ended, or already gone: nothing waits on it.
+            continue;
+        }
         let Some(cid) = u32_at(frame, 1) else {
             s.protocol_errors = s.protocol_errors.wrapping_add(1);
             continue;
         };
-        answer(s, cid, frame);
+        answer(s, session, cid, frame);
     }
 }
 
 /// Route an admin answer to what asked it.
-unsafe fn answer(s: &mut ModuleState, cid: u32, frame: &[u8]) {
+unsafe fn answer(s: &mut ModuleState, session: u32, cid: u32, frame: &[u8]) {
     let mut r = 0;
     while r < READS {
         if s.reads[r].in_use != 0 && s.reads[r].fetch == 2 && s.reads[r].cid == cid {
@@ -2545,6 +2692,12 @@ unsafe fn answer(s: &mut ModuleState, cid: u32, frame: &[u8]) {
         i += 1;
     }
     s.stray_answers = s.stray_answers.wrapping_add(1);
+    if frame[0] == aw::OP_PUT_FILE_OPEN {
+        // A stream opened for an upload that had already been given up.
+        if let Ok((_, aw::STATUS_OK, pfid)) = aw::decode_put_file_open_ack(frame) {
+            owe_abort(s, session, pfid);
+        }
+    }
 }
 
 unsafe fn op_answered(s: &mut ModuleState, i: usize, frame: &[u8]) {
@@ -2605,6 +2758,39 @@ unsafe fn op_answered(s: &mut ModuleState, i: usize, frame: &[u8]) {
     }
 }
 
+/// An upload was refused with `status`, which ended its stream at the
+/// router. A streamed write has handed its bytes over and cannot hand them
+/// over again, so one the plane was too busy to take starts over from its
+/// spool, until it has waited as long as any request does. Any other
+/// caller still holds its bytes and is told.
+unsafe fn upload_refused(s: &mut ModuleState, i: usize, status: u8) {
+    if status != aw::STATUS_BUSY || s.ops[i].kind != K_COMMIT {
+        decide(s, i, write_errno(status));
+        return;
+    }
+    let now = s.now_ms;
+    if s.ops[i].spool.st == SP_FAILED
+        || now.saturating_sub(s.ops[i].taken_ms) > super::limits::OBJECT_HOLD_MS
+    {
+        decide(s, i, answer::IO_FAILED);
+        return;
+    }
+    release_chunk(s, i);
+    let o = &mut s.ops[i];
+    if o.spool.st == SP_READING {
+        // Sealed still, so it is rewound before it is read again.
+        o.spool.st = SP_READY;
+    }
+    o.sent = 0;
+    o.stage = if o.total as usize <= MAX_BODY {
+        U_SINGLE
+    } else {
+        U_OPEN
+    };
+    o.resume_ms = now.saturating_add(COMMIT_RETRY_MS);
+    o.state = O_SEND;
+}
+
 /// An upload's request answered: advance to its next request, or decide.
 unsafe fn upload_answered(s: &mut ModuleState, i: usize, frame: &[u8]) {
     let stage = s.ops[i].stage;
@@ -2616,7 +2802,7 @@ unsafe fn upload_answered(s: &mut ModuleState, i: usize, frame: &[u8]) {
                 o.stage = if o.total == 0 { U_COMMIT } else { U_CHUNK };
                 o.state = O_SEND;
             }
-            Ok((_, status, _)) => decide(s, i, write_errno(status)),
+            Ok((_, status, _)) => upload_refused(s, i, status),
             Err(_) => decide(s, i, answer::IO_FAILED),
         },
         U_CHUNK => match aw::decode_put_file_chunk_ack(frame) {
@@ -2631,7 +2817,7 @@ unsafe fn upload_answered(s: &mut ModuleState, i: usize, frame: &[u8]) {
                 o.stage = if o.sent >= o.total { U_COMMIT } else { U_CHUNK };
                 o.state = O_SEND;
             }
-            Ok((_, status)) => decide(s, i, write_errno(status)),
+            Ok((_, status)) => upload_refused(s, i, status),
             Err(_) => decide(s, i, answer::IO_FAILED),
         },
         _ => match aw::decode_admin_put_file_ack(frame) {
@@ -2640,7 +2826,7 @@ unsafe fn upload_answered(s: &mut ModuleState, i: usize, frame: &[u8]) {
             }
             // Stored under another digest than the bytes hashed to.
             Ok((_, aw::STATUS_OK, _, _)) => decide(s, i, answer::IO_FAILED),
-            Ok((_, status, _, _)) => decide(s, i, write_errno(status)),
+            Ok((_, status, _, _)) => upload_refused(s, i, status),
             Err(_) => decide(s, i, answer::IO_FAILED),
         },
     }
@@ -2722,16 +2908,26 @@ unsafe fn expire(s: &mut ModuleState) {
                 o.stream == 0xFF && now.saturating_sub(o.decided_ms) > super::limits::OBJECT_HOLD_MS
             }
             // A request owed but not yet sent waits on this module's own
-            // outbox, which drains; one with the gate waits on its answer.
+            // outbox, which drains; one with the gate waits on its answer;
+            // a write whose bytes the caller holds waits on being asked.
             O_SENT => now.saturating_sub(o.started_ms) > super::limits::OBJECT_HOLD_MS,
+            O_SEND => {
+                o.src == SRC_MEM && now.saturating_sub(o.started_ms) > super::limits::OBJECT_HOLD_MS
+            }
             _ => false,
         };
         if stale {
             s.expired = s.expired.wrapping_add(1);
-            if s.ops[i].state == O_DECIDED {
-                free_op(s, i);
-            } else {
-                decide(s, i, answer::IO_FAILED);
+            match s.ops[i].state {
+                O_DECIDED => free_op(s, i),
+                O_SEND => {
+                    give_up_upload(s, i);
+                    free_op(s, i);
+                }
+                _ => {
+                    give_up_upload(s, i);
+                    decide(s, i, answer::IO_FAILED);
+                }
             }
         }
         i += 1;

@@ -56,6 +56,20 @@ pub unsafe fn now_ms(sys: &super::SyscallTable) -> u64 {
     u64::from_le_bytes(buf)
 }
 
+/// The failure a read reports once every member it asked has failed:
+/// `so_far`, the failures before this one (0 for none), and `this`.
+///
+/// `ERR_NOT_FOUND` only when every member said it. A member that could
+/// not answer may hold the body, and a caller told it does not exist
+/// acts on that.
+pub fn read_failure(so_far: u8, this: u8) -> u8 {
+    if so_far == 0 || so_far == super::body_wire::ERR_NOT_FOUND {
+        this
+    } else {
+        so_far
+    }
+}
+
 /// One awaited answer.
 #[derive(Clone, Copy)]
 #[repr(C)]

@@ -42,7 +42,7 @@ mkdir -p target
 # A run must start from an empty substrate. The replica's log is
 # relative to the working directory, so a previous run's entries would
 # otherwise replay at boot and the numbers would describe two runs.
-rm -rf wal "$PROPOSER_WAL" "$LOG"
+rm -rf wal raft "$PROPOSER_WAL" "$LOG"
 
 PORT=$(free_port)
 sed -e "s|total: 0 .*|total: $TOTAL|" \

@@ -17,17 +17,23 @@
 //   [body_len: u32 LE]
 //   [body_digest: 32]
 //   [shard_len: u32 LE]
+//   [shard_digest: 32]          sha256 of the shard bytes
 //   [shard bytes: shard_len]
 //
 // Self-description is what makes the derived key verifiable: parse
 // the header, re-derive K from (body_digest, index), compare with
-// the key the blob is stored under. End-to-end integrity comes
+// the key the blob is stored under. The shard digest does for the
+// shard what a content hash does for a body: a shard whose bytes
+// changed is no shard, so a reader passes over it for another of the
+// body's instead of rebuilding from it. End-to-end integrity comes
 // from the body digest — a reconstructed body must sha256 back to
 // it. Requires `super::sha256::Sha256` from the including module.
 
 pub const SHARD_MAGIC: u16 = 0xEC5D;
 pub const DIGEST_LEN: usize = 32;
-pub const SHARD_HDR: usize = 2 + 1 + 1 + 1 + 4 + DIGEST_LEN + 4;
+pub const SHARD_HDR: usize = 2 + 1 + 1 + 1 + 4 + DIGEST_LEN + 4 + DIGEST_LEN;
+/// Where the shard's own digest sits.
+const SHARD_DIGEST_AT: usize = SHARD_HDR - DIGEST_LEN;
 
 const KEY_TAG: &[u8] = b"loam-ec-shard";
 
@@ -44,8 +50,15 @@ pub struct ShardHeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShardWireError {
     Truncated,
-    BadMagic { observed: u16 },
-    BufferTooSmall { needed: usize, actual: usize },
+    BadMagic {
+        observed: u16,
+    },
+    BufferTooSmall {
+        needed: usize,
+        actual: usize,
+    },
+    /// The shard bytes do not hash to the digest they were framed with.
+    Corrupt,
 }
 
 /// The body_store key shard `index` of `body_digest` is stored
@@ -55,6 +68,12 @@ pub fn derive_shard_key(body_digest: &[u8; DIGEST_LEN], index: u8) -> [u8; DIGES
     h.update(KEY_TAG);
     h.update(body_digest);
     h.update(&[index]);
+    h.finalize()
+}
+
+fn shard_digest(shard: &[u8]) -> [u8; DIGEST_LEN] {
+    let mut h = super::sha256::Sha256::new();
+    h.update(shard);
     h.finalize()
 }
 
@@ -78,6 +97,7 @@ pub fn encode_shard_blob(
     dst[9..9 + DIGEST_LEN].copy_from_slice(&hdr.body_digest);
     let off = 9 + DIGEST_LEN;
     dst[off..off + 4].copy_from_slice(&(shard.len() as u32).to_le_bytes());
+    dst[SHARD_DIGEST_AT..SHARD_HDR].copy_from_slice(&shard_digest(shard));
     dst[SHARD_HDR..needed].copy_from_slice(shard);
     Ok(needed)
 }
@@ -107,20 +127,25 @@ pub fn decode_shard_header(src: &[u8]) -> Result<ShardHeader, ShardWireError> {
     })
 }
 
-/// The shard bytes of a decoded blob.
+/// The shard bytes of a blob, checked against the digest it carries.
 pub fn shard_payload(src: &[u8]) -> Result<&[u8], ShardWireError> {
     let hdr = decode_shard_header(src)?;
-    Ok(&src[SHARD_HDR..SHARD_HDR + hdr.shard_len as usize])
+    let shard = &src[SHARD_HDR..SHARD_HDR + hdr.shard_len as usize];
+    if src[SHARD_DIGEST_AT..SHARD_HDR] != shard_digest(shard) {
+        return Err(ShardWireError::Corrupt);
+    }
+    Ok(shard)
 }
 
-/// Is `blob` a well-formed shard blob correctly stored under
-/// `key`? This is body_store's disk-fallback verification for
+/// Is `blob` an intact shard blob correctly stored under `key`? This is body_store's disk-fallback verification for
 /// keyed blobs: the derived key ties the blob to its claimed
-/// (body_digest, index) exactly as a content hash ties a body
-/// blob to its bytes.
+/// (body_digest, index), and the shard digest ties the blob to its
+/// bytes, exactly as a content hash ties a body blob to its own.
 pub fn shard_blob_matches_key(blob: &[u8], key: &[u8; DIGEST_LEN]) -> bool {
     match decode_shard_header(blob) {
-        Ok(hdr) => derive_shard_key(&hdr.body_digest, hdr.index) == *key,
+        Ok(hdr) => {
+            derive_shard_key(&hdr.body_digest, hdr.index) == *key && shard_payload(blob).is_ok()
+        }
         Err(_) => false,
     }
 }

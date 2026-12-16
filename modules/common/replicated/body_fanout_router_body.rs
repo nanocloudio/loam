@@ -16,13 +16,15 @@
 //
 // Semantics:
 //   - PUT: fans out to `min(replica_count, fleet.count)` targets,
-//          ranked by rendezvous order over the body's first 32
-//          bytes (zero-padded). All-must-succeed semantics: any
-//          target NAK causes an upstream NAK.
+//          ranked by rendezvous order over the body's digest, the
+//          name every later request asks for it by. All-must-succeed
+//          semantics: any target NAK, or an ack naming another
+//          digest, causes an upstream NAK.
 //   - GET/HEAD: serial fallback through the ranked replica set.
 //          The primary is tried first; a NAK (or a dead channel)
 //          advances to the next-ranked replica. Only when every
-//          ranked replica has failed is a NAK forwarded upstream.
+//          ranked replica has failed is a NAK forwarded upstream, and
+//          it is NOT_FOUND only when each of them said so.
 //   - READ REPAIR: when a GET succeeds on a fallback replica and
 //          one or more earlier-ranked replicas NAKed NOT_FOUND,
 //          the returned body is re-PUT to those replicas
@@ -79,7 +81,7 @@ const KIND_ADMIN_SCAN: u8 = 9;
 /// write the admin plane can hold.
 const ROUTER_STREAMS: usize = super::limits::ADMIN_STREAMED_PUTFILE;
 
-use super::member_io::{now_ms, Inflight, MemberPull, Members};
+use super::member_io::{now_ms, read_failure, Inflight, MemberPull, Members};
 use super::placement::Fleet;
 use super::placement_wire::MAX_FLEET;
 use fluxor_rt::StepReturn;
@@ -92,8 +94,8 @@ pub const MEMBERS: usize = super::limits::ROUTER_MEMBERS;
 /// are FIFO so the per-target dequeue head matches response order.
 /// Aggregated per-upstream-request state.
 ///
-/// PUT: `need` replicas fanned, `ack`/`fail` counted, first OK
-/// digest captured for the upstream PutResp.
+/// PUT: `need` replicas fanned, `ack`/`fail` counted; `digest` is the
+/// body's, which every replica's ack must name.
 /// GET/HEAD: `targets[..target_count]` is the ranked replica set,
 /// `attempt` the cursor of the in-flight try, `not_found_mask` the
 /// ranked indices that NAKed NOT_FOUND (repair candidates).
@@ -112,7 +114,7 @@ pub struct JoinSlot {
     pub digest_set: u8,
     pub attempt: u8, // GET/HEAD: ranked-target cursor
     pub target_count: u8,
-    pub last_errno: u8, // most recent downstream NAK answer
+    pub last_errno: u8, // GET/HEAD: `read_failure` over the replicas asked
     pub gen: u16,       // incarnation stamp (stale-response guard)
     pub not_found_mask: u16,
     pub present_mask: u16, // SCRUB_PROBE: ranked indices that HeadResp'd
@@ -124,8 +126,9 @@ pub struct JoinSlot {
     pub range_len: u32, // OP_RANGE walk: request length
     pub repair_targets: [u8; MAX_FLEET],
     pub targets: [u8; MAX_FLEET],
-    /// PUT: digest from the first replica OK. GET/HEAD: the
+    /// PUT: the body's digest, or the request's key. GET/HEAD: the
     /// requested digest (needed to re-encode fallback requests).
+    /// STREAM_COMMIT: the digest the first replica answered.
     pub digest: [u8; super::body_wire::DIGEST_LEN],
     /// The blob this join is about is KEYED — an EC shard — so
     /// `digest` above is its KEY, not a content hash, and a repair must
@@ -281,13 +284,6 @@ pub unsafe fn set_fleet(state_ptr: *mut u8, epoch: u64, members: &[u8]) {
     s.fleet_members[..take].copy_from_slice(&members[..take]);
     s.fleet_count = take as u8;
     s.fleet_epoch = epoch;
-}
-
-fn body_key_from_bytes(body: &[u8]) -> [u8; super::placement::DIGEST_LEN] {
-    let mut k = [0u8; super::placement::DIGEST_LEN];
-    let take = body.len().min(super::placement::DIGEST_LEN);
-    k[..take].copy_from_slice(&body[..take]);
-    k
 }
 
 unsafe fn alloc_join(s: &mut ModuleState) -> Option<u16> {
@@ -541,8 +537,10 @@ unsafe fn handle_put(s: &mut ModuleState, syscalls: &super::SyscallTable, bytes:
             return;
         }
     };
-    // Compute placement: rendezvous over the body's first 32 bytes.
-    let key = body_key_from_bytes(body);
+    // Placed by the digest, the name a GET, HEAD, DELETE or scrub ranks.
+    let mut hasher = super::sha256::Sha256::new();
+    hasher.update(body);
+    let key = hasher.finalize();
     let mut targets_buf = [0u8; MAX_FLEET];
     let chosen = rank_targets(s, &key, &mut targets_buf);
     if chosen == 0 {
@@ -564,6 +562,7 @@ unsafe fn handle_put(s: &mut ModuleState, syscalls: &super::SyscallTable, bytes:
         let j = &mut s.joins[join_idx as usize];
         j.op = super::body_wire::OP_PUT;
         j.need = chosen as u8;
+        j.digest = key;
     }
 
     // Encode the body once into scratch and send it to each chosen
@@ -633,7 +632,6 @@ unsafe fn handle_put_keyed(s: &mut ModuleState, syscalls: &super::SyscallTable, 
         j.op = super::body_wire::OP_PUT_KEYED;
         j.need = chosen as u8;
         j.digest = key;
-        j.digest_set = 1;
     }
     let req_n = match super::body_wire::encode_put_keyed_req(&mut s.scratch, &key, blob) {
         Ok(n) => n,
@@ -789,7 +787,7 @@ unsafe fn advance_read(s: &mut ModuleState, syscalls: &super::SyscallTable, join
         // Dead target: not a repair candidate (nothing tells us the
         // blob is missing there), just skip past it.
         let j = &mut s.joins[join_idx as usize];
-        j.last_errno = super::body_wire::ERR_IO;
+        j.last_errno = read_failure(j.last_errno, super::body_wire::ERR_IO);
         j.attempt = j.attempt.wrapping_add(1);
         if kind == KIND_CLIENT {
             s.read_fallbacks = s.read_fallbacks.wrapping_add(1);
@@ -1288,14 +1286,14 @@ unsafe fn apply_join_response(
     match j_op {
         // ── PUT / PUT_KEYED: strict all-must-succeed. ───────────
         super::body_wire::OP_PUT | super::body_wire::OP_PUT_KEYED => {
-            if succeeded {
+            // A replica that stored other bytes than were sent has not
+            // stored the body.
+            let stored = succeeded
+                && (j_op == super::body_wire::OP_PUT_KEYED
+                    || super::body_wire::decode_put_resp(resp)
+                        .is_ok_and(|d| d == &s.joins[join_idx as usize].digest[..]));
+            if stored {
                 s.joins[join_idx as usize].ack = s.joins[join_idx as usize].ack.wrapping_add(1);
-                if s.joins[join_idx as usize].digest_set == 0 {
-                    if let Ok(d) = super::body_wire::decode_put_resp(resp) {
-                        s.joins[join_idx as usize].digest.copy_from_slice(d);
-                        s.joins[join_idx as usize].digest_set = 1;
-                    }
-                }
             } else {
                 s.joins[join_idx as usize].fail = s.joins[join_idx as usize].fail.wrapping_add(1);
             }
@@ -1308,21 +1306,16 @@ unsafe fn apply_join_response(
                 free_join(s, join_idx);
                 s.upstream_naked = s.upstream_naked.wrapping_add(1);
             } else if j.ack == j.need {
-                if j.digest_set == 0 {
-                    emit_nak(s, up_cid, super::body_wire::ERR_IO);
-                    s.upstream_naked = s.upstream_naked.wrapping_add(1);
+                let mut out = [0u8; 1 + super::body_wire::DIGEST_LEN];
+                let enc = if j_op == super::body_wire::OP_PUT_KEYED {
+                    super::body_wire::encode_put_keyed_resp(&mut out, &j.digest).is_ok()
                 } else {
-                    let mut out = [0u8; 1 + super::body_wire::DIGEST_LEN];
-                    let enc = if j_op == super::body_wire::OP_PUT_KEYED {
-                        super::body_wire::encode_put_keyed_resp(&mut out, &j.digest).is_ok()
-                    } else {
-                        super::body_wire::encode_put_resp(&mut out, &j.digest).is_ok()
-                    };
-                    if enc {
-                        emit(s, up_cid, &out);
-                    }
-                    s.upstream_acked = s.upstream_acked.wrapping_add(1);
+                    super::body_wire::encode_put_resp(&mut out, &j.digest).is_ok()
+                };
+                if enc {
+                    emit(s, up_cid, &out);
                 }
+                s.upstream_acked = s.upstream_acked.wrapping_add(1);
                 free_join(s, join_idx);
             }
         }
@@ -1367,7 +1360,7 @@ unsafe fn apply_join_response(
             } else {
                 {
                     let j = &mut s.joins[join_idx as usize];
-                    j.last_errno = nak_errno;
+                    j.last_errno = read_failure(j.last_errno, nak_errno);
                     if nak_errno == super::body_wire::ERR_NOT_FOUND {
                         j.not_found_mask |= 1u16 << j.attempt;
                     }

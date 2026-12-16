@@ -34,7 +34,10 @@ mode                = "strict"
 # named pair no file carries any more.
 
 [[ci.hygiene.allow_crate_root]]
-files = ["tests/harness/tests/common/pic_harness.rs"]
+files = [
+    "tests/harness/tests/common/commits.rs",
+    "tests/harness/tests/common/pic_harness.rs",
+]
 lints = ["dead_code"]
 reason = """The PIC harness, #[path]-mounted into every test crate. Each suite drives the \
 channels and syscalls it needs and none drives all of them."""
@@ -58,7 +61,9 @@ channels and syscalls it needs and none drives all of them."""
 # load and gates on conservation: every record accepted is committed or
 # refused, never dropped. `composed_node.sh` puts a public surface on
 # that plane in one graph and gates every proposal resolved and every
-# request answered. `body_publication.sh` gates the fence the body store
+# request answered, then starts it again from the log's image.
+# `multi3_bringup.sh` runs three nodes that all take writes and takes one
+# node's disk away. `body_publication.sh` gates the fence the body store
 # negotiates from a live filesystem provider.
 #
 # Service gates — loam's packages run as an operator runs them and driven
@@ -77,6 +82,7 @@ scripts = [
   "tools/ci/profile_matrix.sh",
   "tools/e2e/metadata_load.sh",
   "tools/e2e/composed_node.sh",
+  "tools/e2e/multi3_bringup.sh",
   "tools/e2e/body_publication.sh",
   "tools/e2e/s3_service.sh",
   "tools/e2e/admin_tls.sh",

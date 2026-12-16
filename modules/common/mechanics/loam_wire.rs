@@ -9,8 +9,8 @@
 // Format choices reflect Fluxor's existing replica_facade pattern:
 // little-endian, length-prefixed for variable strings, fixed-size
 // header per record type. Bounded: a record's serialized length is
-// <= 4096 (the same bound `loam_decision_wire::MAX_INNER` puts
-// on a record travelling through Raft).
+// <= 4096, the WAL's record bound. A record travelling through Raft is
+// held to the smaller `loam_decision_wire::MAX_INNER`.
 //
 // Layout (all multi-byte ints are LE):
 //
@@ -87,10 +87,20 @@ pub const OP_RETAINED: u8 = 14;
 /// `OP_LEASE_RESTORE` is not: the namespace writes it into its own log and
 /// refuses it on `requests` and as a commit.
 pub const OP_BINDING_RESTORE: u8 = 15;
+/// A commit of the metadata plane, with its place in the group's log
+/// (`namespace_image::CommitAt`). Like the restore records, written by the
+/// namespace module to its own log and never by a client.
+pub const OP_COMMIT_AT: u8 = 16;
+/// One partition's log position and deletion reservations, which a rotated
+/// log and an image open with (`namespace_image::encode_part_state`).
+pub const OP_PART_STATE: u8 = 17;
 
 /// Refusal bytes a public PIC answers with. Named here so the response
 /// splitter can recognise them as complete one-byte records.
 pub const NAK_GENERIC: u8 = 0xFF;
+/// The module's state has not caught up with the group's yet, so it has no
+/// answer: ask again.
+pub const NAK_NOT_READY: u8 = 0xFE;
 pub const NAK_RESERVED_BYTE: u8 = 0xFD;
 /// A plain record refused because it would create, replace, move or
 /// remove a volume binding, which only a fenced VOLUME record may do.
@@ -1157,8 +1167,10 @@ pub fn decode_list_resp(
 //
 // Reservations are logged and, in replicated mode, proposed like any
 // mutating record, so every replica admits or refuses a bind against
-// the same set. They are NOT reinstated on replay: a reservation belongs
-// to a sweep in the process that took it, and a restart has ended that
+// the same set. They replay with the records they order, so a bind one
+// refused is refused again, and a rotated log opens with those standing.
+// One still standing when the replay ends is dropped: it belongs to a
+// sweep in the process that took it, and the restart has ended that
 // sweep. An unfinished sweep leaves either the descriptor (collected on
 // a later pass) or a refused bind the client re-issues.
 //
@@ -1982,8 +1994,8 @@ pub fn response_record_len(src: &[u8]) -> Result<Option<usize>, WireError> {
             Some(&l) => complete(2 + l as usize),
         },
         // Bare acks: a release echoed back, or a refusal.
-        OP_GC_RELEASE | NAK_GENERIC | NAK_RESERVED_BYTE | NAK_FENCED | NAK_CONDITION
-        | NAK_STALE | NAK_RETAINED => complete(1),
+        OP_GC_RELEASE | NAK_GENERIC | NAK_NOT_READY | NAK_RESERVED_BYTE | NAK_FENCED
+        | NAK_CONDITION | NAK_STALE | NAK_RETAINED => complete(1),
         // [op][flag]
         OP_GC_RESERVE => complete(2),
         // [op][status][fence:u64][expires_at:u64]

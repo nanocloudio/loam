@@ -1269,8 +1269,8 @@ unsafe fn handle_get(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[u8
     } else {
         // Fallback read: verify the bytes really belong to this key
         // before serving. A body blob's key IS its content hash; an EC
-        // shard blob's key derives from the header it carries — both
-        // checks are exact.
+        // shard blob's key derives from the header it carries, which
+        // also holds its bytes' digest — both checks are exact.
         let (verified, is_keyed) = match s.scratch.get(READ_DST_OFF..READ_DST_OFF + filled) {
             Some(bytes) => {
                 let mut hasher = super::sha256::Sha256::new();

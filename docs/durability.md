@@ -50,10 +50,25 @@ otherwise, with `answer::RETRY` retried across steps on either.
 
 A hard failure — anything other than `answer::RETRY` — after frame bytes
 have reached the log leaves a tail that no later record can be read
-past. The filesystem contract has no truncate, so the module latches
-the log as unusable and refuses every subsequent operation rather than
+past. A log is only truncated with no writer open, so the module latches
+it as unusable and refuses every subsequent operation rather than
 acknowledging writes over a log that can no longer carry a durability
-claim.
+claim. The next boot repairs it.
+
+### A torn tail is cut before the log is used
+
+A power cut part-way through an append leaves bytes past the last whole
+record. Replay ends before them, and nothing acknowledged them, but a
+record appended after them would be acknowledged and then never replayed.
+Each module that keeps a log therefore truncates it to the end of its last
+whole record after replaying it, and takes no request until that is done.
+
+One append is in flight at a time, so a power cut tears at most one frame.
+If more than one frame's worth of bytes follows the last whole record, the
+log is damaged in the middle and acknowledged records lie beyond the
+damage. The module then leaves the file alone and refuses to start, with
+`IO_FAILED`, rather than discard them. It also refuses when the log cannot
+be read back.
 
 ## Publishing an artefact
 
@@ -247,11 +262,13 @@ content-derived was minted by something other than a composed write;
 its lifecycle belongs to whoever minted it, which is the same rule
 keyed blobs follow.
 
-The reservation fences every bind that passes through the namespace
-module holding it. A deployment that admits binds through more than
-one metadata front door needs the reservation to be a replicated
-decision rather than local state; single-front-door deployments are
-what the sweep supports.
+The reservation is a record like any other. In a replicated namespace it
+is proposed to every partition and commits before the sweep goes on, so it
+fences binds taken at any node. It lasts `GC_RESERVE_TTL_MS` (ten minutes)
+by the stamps the records carry, so a node that stops in the middle of a
+sweep does not hold the fence for good. The sweep gives up at half of that:
+it deletes nothing under a reservation older than five minutes, which
+leaves the other half for the difference between two nodes' clocks.
 
 ## Retention and legal hold
 
@@ -295,7 +312,7 @@ outside this:
 |---|---|
 | `DELETE`, `DELETE_FILE`, `RENAME` records | Refused in `apply_op` |
 | `PUT`, `PUT_FILE`, a streamed commit, raw `BIND` | Refused in `apply_op`, at the commit for a stream |
-| `storage.namespace` `BIND`, `DELETE`, `RENAME` | The surface applies inside the call, with no record to carry a stamp: judged at the clock the router stamps from |
+| `storage.namespace` `BIND`, `DELETE`, `RENAME` | Records like any other, stamped by the router that takes them: refused in `apply_op`, and before they are logged where the retention already stands |
 | `VOLUME` commit | A root laid over a retained object is refused `VOLUME_RETAINED`; a retain of a volume binding is refused as fenced |
 | Raw `DELETE_BODY`, `PUT_BODY_KEYED` | The request waits under a reservation of the digest, which keeps out any bind naming it, until a paged proof says no retained binding names it; otherwise `STATUS_RETAINED` |
 | Orphan sweep | Deletes only what no binding names, retained or not |

@@ -38,6 +38,7 @@ pub const FS_UNLINK: u32 = crate::abi::registry::fs::UNLINK;
 pub const FS_RENAME: u32 = crate::abi::registry::fs::RENAME;
 pub const FS_FSYNC_NAME: u32 = crate::abi::registry::fs::FSYNC_NAME;
 pub const FS_CAPS: u32 = crate::abi::registry::fs::CAPS;
+pub const FS_TRUNCATE: u32 = crate::abi::registry::fs::TRUNCATE;
 
 /// `caps::RENAME` — atomic replace, both parent directories durable on
 /// return.
@@ -45,6 +46,8 @@ pub const CAP_RENAME: u32 = crate::abi::contracts::storage::fs::caps::RENAME;
 /// `caps::FSYNC_NAME` — durable publication of a parent-directory
 /// entry the provider last minted for a path.
 pub const CAP_FSYNC_NAME: u32 = crate::abi::contracts::storage::fs::caps::FSYNC_NAME;
+/// `caps::TRUNCATE` — shrink a file in place.
+pub const CAP_TRUNCATE: u32 = crate::abi::contracts::storage::fs::caps::TRUNCATE;
 
 /// The provider's capability bitmap, or `None` when it did not answer.
 ///
@@ -151,6 +154,36 @@ pub unsafe fn rename(call: ProviderCall, src: &[u8], dst: &[u8]) -> i32 {
         FS_RENAME,
         arg.as_mut_ptr(),
         needed,
+        core::ptr::null_mut(),
+        0,
+    )
+}
+
+/// Shrink the file at `path` to `len` bytes. No writer may have it open.
+/// The argument is `[len:u64][path]`.
+///
+/// Answers the provider's rc, as [`fsync_name`]: `>= 0` shrunk,
+/// [`pending`] undecided (re-ask with the same arguments), any other
+/// negative a failure. A path longer than `WAL_PATH_BUF` is `INVALID`.
+///
+/// # Safety
+/// `call` is the runtime's `provider_call` entry.
+pub unsafe fn truncate(call: ProviderCall, path: &[u8], len: u32) -> i32 {
+    let mut arg = [0u8; 8 + super::limits::WAL_PATH_BUF];
+    if path.len() > super::limits::WAL_PATH_BUF {
+        return answer::INVALID;
+    }
+    for (d, b) in arg
+        .iter_mut()
+        .zip(u64::from(len).to_le_bytes().iter().chain(path.iter()))
+    {
+        *d = *b;
+    }
+    call(
+        -1,
+        FS_TRUNCATE,
+        arg.as_mut_ptr(),
+        8 + path.len(),
         core::ptr::null_mut(),
         0,
     )

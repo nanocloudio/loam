@@ -78,6 +78,9 @@ pub struct ModuleState {
     /// partial record lives in the appender's idle frame buffer, which
     /// no append needs until boot is done.
     pub replay: super::wal::WalReplay,
+    /// The repair of a tail the last run left torn, between the replay
+    /// and the first request.
+    pub tail: super::wal::WalTail,
     /// Replayed records the arena refused.
     pub replay_errors: u32,
 }
@@ -92,6 +95,8 @@ pub const BOOT_REPLAY: u8 = 2;
 /// as an error, then refuses every mutation: the arena carries no
 /// durable backing, and an ack would claim one.
 pub const BOOT_FAILED: u8 = 3;
+/// Replayed; a torn tail is being cut off before anything is appended.
+pub const BOOT_TAIL: u8 = 4;
 
 /// Replayed records handed to the arena per step. Bounds a boot step's
 /// work; a long log spans more steps rather than one long one.
@@ -178,6 +183,7 @@ pub unsafe fn begin_wal_boot_from_state(state_ptr: *mut u8) -> i32 {
         // A boot re-armed mid-open must not leak the descriptor the
         // abandoned open holds.
         s.opener.abandon(sys);
+        s.tail.abandon(sys);
     }
     s.wal_file = -1;
     // The appender's tail knowledge belongs to the previous file.
@@ -235,7 +241,7 @@ unsafe fn boot(s: &mut ModuleState, sys: &super::SyscallTable) -> bool {
             super::wal::ReplayPoll::Done(applied) => {
                 s.ops_applied = applied;
                 s.apply_errors = s.replay_errors;
-                s.boot = BOOT_READY;
+                s.boot = BOOT_TAIL;
             }
             // A log that could not be read back holds records the arena
             // lacks; mutating on top of it would ack against a state the
@@ -245,6 +251,22 @@ unsafe fn boot(s: &mut ModuleState, sys: &super::SyscallTable) -> bool {
                 s.wal_file = -1;
                 s.boot = BOOT_FAILED;
                 s.boot_answer = e.answer();
+            }
+        }
+    }
+    if s.boot == BOOT_TAIL {
+        let len = (s.wal_path_len as usize).min(WAL_PATH_BUF);
+        let path = core::slice::from_raw_parts(s.wal_path.as_ptr(), len);
+        match s.tail.poll(sys, s.wal_file, path, s.replay.end()) {
+            super::wal::TailPoll::Pending => return false,
+            super::wal::TailPoll::Ready(file) => {
+                s.wal_file = file;
+                s.boot = BOOT_READY;
+            }
+            super::wal::TailPoll::Failed(rc) => {
+                s.wal_file = -1;
+                s.boot = BOOT_FAILED;
+                s.boot_answer = rc;
             }
         }
     }
@@ -299,6 +321,7 @@ unsafe fn init_state(
         0,
         core::mem::size_of::<super::wal::WalReplay>(),
     );
+    s.tail = super::wal::WalTail::new();
     0
 }
 

@@ -109,14 +109,40 @@ impl PendingDownstream {
     }
 }
 
-/// A streamed put-file between OPEN and COMMIT.
+const SPF_FREE: u8 = 0;
+/// The body plane has been asked for a session.
+const SPF_OPENING: u8 = 1;
+/// Taking chunks.
+const SPF_OPEN: u8 = 2;
+/// The commit is with the body plane.
+const SPF_COMMITTING: u8 = 3;
+/// The body is stored; waiting for a composed-write slot to bind it.
+const SPF_COMMITTED: u8 = 4;
+/// Over: the body session may still need aborting, and answers may still
+/// be owed. Free once neither is so.
+const SPF_ENDING: u8 = 5;
+
+/// Steps a stream may go untouched before it is taken for abandoned. Half
+/// the body store's own limit, so the router gives a session up before the
+/// store does and never holds an id the store has handed to another.
+const SPF_REAP_TICKS: u32 = 60_000;
+
+/// A streamed put-file between OPEN and its composed write.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct StreamedPutFile {
-    pub in_use: u8,
-    /// Downstream body-plane stream id (valid once wid_valid = 1).
+    /// `SPF_*`.
+    pub state: u8,
+    /// Downstream body-plane stream id. `wid_valid` while the body plane
+    /// holds a session under it that nothing has ended.
     pub wid: u8,
     pub wid_valid: u8,
+    /// Body answers still owed to this stream.
+    pub inflight: u16,
+    /// `ticks` when a request was last forwarded for it.
+    pub touched: u32,
+    /// The commit's correlation id, from `SPF_COMMITTED` on.
+    pub correlation_id: u32,
     pub kind: u8,
     pub total_len: u64,
     pub digest: [u8; 32],
@@ -310,6 +336,8 @@ pub struct ModuleState {
     /// commit, then the commit chains into the standard object +
     /// bind stages via a PendingPutFile slot.
     pub spf: [StreamedPutFile; super::limits::ADMIN_STREAMED_PUTFILE],
+    /// Streams ended for having gone untouched.
+    pub spf_reaped: u32,
     /// Lifecycle GC (active when `gc_interval` != 0). Alternating
     /// sweeps over the two things a composed PUT_FILE leaves behind:
     /// body blobs and object descriptors. Each interval takes one
@@ -330,6 +358,8 @@ pub struct ModuleState {
     pub gc_obj_cursor: u32,
     /// The current entry holds a namespace deletion reservation.
     pub gc_reserved: u8,
+    /// The stamp that reservation was asked for at.
+    pub gc_reserved_at: u64,
     /// The current page wrapped its inventory, so the phase alternates
     /// once the page's entries are done. Flipping at scan time instead
     /// would change what the page's own entries are allowed to delete.
@@ -857,6 +887,7 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     // the object index go out the same way.
     s.body_tx.flush(syscalls, s.body_req_chan);
     flush_downstream(s, syscalls);
+    drive_spf(s, syscalls);
 
     // ── 0. Orphan GC: kick one inventory SCAN when due, idle,
     //      and no composed write is mid-flight. ──
@@ -909,6 +940,7 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
             super::admin::OP_PUT_FILE_OPEN => handle_put_file_open(s, syscalls, bytes),
             super::admin::OP_PUT_FILE_CHUNK => handle_put_file_chunk(s, syscalls, bytes),
             super::admin::OP_PUT_FILE_COMMIT => handle_put_file_commit(s, syscalls, bytes),
+            super::admin::OP_PUT_FILE_ABORT => handle_put_file_abort(s, syscalls, bytes),
             super::admin::OP_READ_FILE_RANGE => handle_read_file_range(s, syscalls, bytes),
             super::admin::OP_STAT_FILE => handle_stat_file(s, syscalls, bytes),
             super::admin::OP_LEASE => handle_admin_lease(s, syscalls, bytes),
@@ -1076,6 +1108,17 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
                     continue;
                 }
             };
+            if matches!(
+                entry.admin_op,
+                super::admin::OP_PUT_FILE_OPEN
+                    | super::admin::OP_PUT_FILE_CHUNK
+                    | super::admin::OP_PUT_FILE_COMMIT
+                    | super::admin::OP_PUT_FILE_ABORT
+            ) {
+                if let Some(e) = s.spf.get_mut(entry.putfile_idx as usize) {
+                    e.inflight = e.inflight.saturating_sub(1);
+                }
+            }
             match entry.admin_op {
                 super::admin::OP_PUT_FILE => {
                     handle_putfile_body_response(s, syscalls, entry, body_resp);
@@ -1084,22 +1127,10 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
                     handle_spf_open_response(s, syscalls, entry, body_resp);
                 }
                 super::admin::OP_PUT_FILE_CHUNK => {
-                    let status = if body_resp.first() == Some(&super::body_wire::OP_WAPPEND) {
-                        super::admin::STATUS_OK
-                    } else {
-                        super::admin::STATUS_NAK
-                    };
-                    if let Ok(n) = super::admin::encode_put_file_chunk_ack(
-                        &mut s.scratch,
-                        entry.correlation_id,
-                        status,
-                    ) {
-                        reply_staged(s, syscalls, n);
-                    }
-                    if status != super::admin::STATUS_OK {
-                        free_spf(s, entry.putfile_idx);
-                    }
+                    handle_spf_chunk_response(s, syscalls, entry, body_resp);
                 }
+                // The router asked; the count above was what it waited for.
+                super::admin::OP_PUT_FILE_ABORT => {}
                 super::admin::OP_PUT_FILE_COMMIT => {
                     handle_spf_commit_response(s, syscalls, entry, body_resp);
                 }
@@ -1769,10 +1800,12 @@ unsafe fn raw_ns_answered(s: &mut ModuleState, syscalls: &super::SyscallTable, n
                 s.raw.stage = RAW_CHECK;
                 raw_check(s, syscalls, 0);
             }
-            // No reservation, and so no proof that would hold.
+            // No reservation, and so no proof that would hold. It is let
+            // go of all the same: a namespace of several partitions asks
+            // each, and one that refused says nothing of the others.
             _ => {
                 s.raw.status = super::admin::STATUS_BUSY;
-                raw_finish(s, syscalls);
+                raw_release(s, syscalls);
             }
         },
         RAW_CHECK => match super::ns_wire::decode_retained_resp(ns_resp) {
@@ -1797,6 +1830,14 @@ unsafe fn raw_ns_answered(s: &mut ModuleState, syscalls: &super::SyscallTable, n
 /// forward the held request.
 unsafe fn raw_forward(s: &mut ModuleState, syscalls: &super::SyscallTable) {
     let (op, cid, key) = (s.raw.op, s.raw.correlation_id, s.raw.key);
+    // As the sweep: a composed write naming the digest relies on the body,
+    // and a reservation lasts only so long.
+    let since = s.raw.now;
+    if write_in_flight(s, &key) || reservation_spent(s, syscalls, since) {
+        s.raw.status = super::admin::STATUS_BUSY;
+        raw_release(s, syscalls);
+        return;
+    }
     let n = if op == super::admin::OP_DELETE_BODY {
         super::body_wire::encode_delete_req(&mut s.scratch, &key)
     } else {
@@ -2420,6 +2461,7 @@ unsafe fn gc_begin_current(s: &mut ModuleState, syscalls: &super::SyscallTable) 
     // Stamped so the namespace can end flushes whose writers' leases
     // have expired by now; with no clock it ends none.
     let now = stamp_now(s, syscalls);
+    s.gc_reserved_at = now;
     let req_n = match super::ns_wire::encode_gc_reserve_req(&mut s.scratch, &oid, now) {
         Ok(n) => n,
         Err(_) => {
@@ -2441,17 +2483,16 @@ unsafe fn gc_begin_current(s: &mut ModuleState, syscalls: &super::SyscallTable) 
 
 unsafe fn gc_apply_reserve(s: &mut ModuleState, syscalls: &super::SyscallTable, ns_resp: &[u8]) {
     // A refused reservation means the fence is unavailable, so nothing
-    // may be deleted this pass.
+    // may be deleted this pass. It is released as a granted one is: a
+    // namespace of several partitions asks each, and one that refused says
+    // nothing of the others.
+    s.gc_reserved = 1;
     match super::ns_wire::decode_gc_reserve_resp(ns_resp) {
         Ok(true) => {
-            s.gc_reserved = 1;
             s.gc_check_cursor = 0;
             gc_check_current(s, syscalls);
         }
-        _ => {
-            s.gc_kept = s.gc_kept.wrapping_add(1);
-            gc_skip_current(s, syscalls);
-        }
+        _ => gc_keep_current(s, syscalls),
     }
 }
 
@@ -2489,11 +2530,58 @@ unsafe fn gc_skip_current(s: &mut ModuleState, syscalls: &super::SyscallTable) {
     gc_next(s, syscalls);
 }
 
+/// Whether a reservation asked for at `since` is too old to delete under.
+/// The namespace lets one go `GC_RESERVE_TTL_MS` past its stamp, by the
+/// stamps of other servers' records. Half of that is left for their clocks
+/// to disagree by, and for the deletion to reach its store. With no clock
+/// the namespace never lets go.
+unsafe fn reservation_spent(
+    s: &mut ModuleState,
+    syscalls: &super::SyscallTable,
+    since: u64,
+) -> bool {
+    since != 0
+        && stamp_now(s, syscalls) > since.saturating_add(super::limits::GC_RESERVE_TTL_MS / 2)
+}
+
+/// A composed write naming `digest` is between its body landing and its
+/// bind committing, when no binding names the body yet and the write is
+/// about to rely on it. A stream counts once its commit is on its way:
+/// until then its bytes are a temporary of its own. A write whose body
+/// the body plane has not answered yet could name any digest, so it
+/// counts for every one.
+fn write_in_flight(s: &ModuleState, digest: &[u8; 32]) -> bool {
+    for p in s.putfiles.iter() {
+        if p.in_use != 0
+            && p.op == super::admin::OP_PUT_FILE
+            && (p.stage == PUTFILE_STAGE_BODY || p.digest == *digest)
+        {
+            return true;
+        }
+    }
+    for e in s.spf.iter() {
+        if (e.state == SPF_COMMITTING || e.state == SPF_COMMITTED) && e.digest == *digest {
+            return true;
+        }
+    }
+    false
+}
+
 /// Delete the object descriptor for the current entry. Runs under the
 /// reservation in both phases: the descriptor is the reachable half of
 /// the pair, so it goes first and a crash between the two deletions
 /// leaves only an orphan body for a later body pass.
 unsafe fn gc_delete_descriptor(s: &mut ModuleState, syscalls: &super::SyscallTable) {
+    // Asked at each deletion, not only when the proof completes: the
+    // proof and the deletions span steps, and a write that starts in
+    // between finds the body already stored and relies on it. A write
+    // that starts after the deletion is queued sends its body behind it.
+    let digest = s.gc_digests[s.gc_q_pos as usize];
+    let since = s.gc_reserved_at;
+    if write_in_flight(s, &digest) || reservation_spent(s, syscalls, since) {
+        gc_keep_current(s, syscalls);
+        return;
+    }
     if s.obj_req_chan < 0 {
         gc_delete_body(s, syscalls);
         return;
@@ -2526,6 +2614,11 @@ unsafe fn gc_delete_body(s: &mut ModuleState, syscalls: &super::SyscallTable) {
         return;
     }
     let digest = s.gc_digests[s.gc_q_pos as usize];
+    let since = s.gc_reserved_at;
+    if write_in_flight(s, &digest) || reservation_spent(s, syscalls, since) {
+        gc_keep_current(s, syscalls);
+        return;
+    }
     let req_n = match super::body_wire::encode_delete_req(&mut s.scratch, &digest) {
         Ok(n) => n,
         Err(_) => {
@@ -2883,9 +2976,81 @@ unsafe fn gc_next(s: &mut ModuleState, syscalls: &super::SyscallTable) {
 
 // ── Streamed AdminPutFile + path reads ────────────────────────────
 
-unsafe fn free_spf(s: &mut ModuleState, idx: u16) {
-    if (idx as usize) < super::limits::ADMIN_STREAMED_PUTFILE {
-        s.spf[idx as usize].in_use = 0;
+/// Stream `pfid` while it takes chunks and a commit.
+fn spf_open(s: &ModuleState, pfid: u8) -> bool {
+    match s.spf.get(pfid as usize) {
+        Some(e) => e.state == SPF_OPEN,
+        None => false,
+    }
+}
+
+/// Forward a body request for stream `idx`, counting its answer as owed.
+unsafe fn forward_spf(
+    s: &mut ModuleState,
+    syscalls: &super::SyscallTable,
+    cid: u32,
+    op: u8,
+    idx: usize,
+    n: usize,
+) -> bool {
+    if !forward_body(s, syscalls, cid, op, idx as u16, n) {
+        return false;
+    }
+    let ticks = s.ticks;
+    if let Some(e) = s.spf.get_mut(idx) {
+        e.inflight = e.inflight.wrapping_add(1);
+        e.touched = ticks;
+    }
+    s.forwarded = s.forwarded.wrapping_add(1);
+    true
+}
+
+/// End stream `idx`. `body_open` says whether the body plane still holds
+/// a session for it, which `drive_spf` then aborts. The slot is reused
+/// only once every answer owed to the stream has arrived, so none of them
+/// can reach the stream that takes the slot next.
+fn end_spf(s: &mut ModuleState, idx: usize, body_open: bool) {
+    if let Some(e) = s.spf.get_mut(idx) {
+        e.state = SPF_ENDING;
+        if !body_open {
+            e.wid_valid = 0;
+        }
+    }
+}
+
+/// Move every stream that waits on nobody's request: reap the idle, abort
+/// and free the ended, and start the composed write of the committed.
+unsafe fn drive_spf(s: &mut ModuleState, syscalls: &super::SyscallTable) {
+    for idx in 0..super::limits::ADMIN_STREAMED_PUTFILE {
+        // Both paths below build in `scratch`, which an owed answer holds.
+        if s.resp_len != 0 || !s.body_tx.has_room_for_frame() {
+            return;
+        }
+        let e = &s.spf[idx];
+        if e.state == SPF_OPEN
+            && e.inflight == 0
+            && s.ticks.wrapping_sub(e.touched) > SPF_REAP_TICKS
+        {
+            s.spf_reaped = s.spf_reaped.wrapping_add(1);
+            end_spf(s, idx, true);
+        }
+        let e = &s.spf[idx];
+        if e.state == SPF_ENDING && e.inflight == 0 {
+            if e.wid_valid == 0 {
+                s.spf[idx].state = SPF_FREE;
+                continue;
+            }
+            let wid = e.wid;
+            let sent = match super::body_wire::encode_wabort_req(&mut s.scratch, wid) {
+                Ok(n) => forward_spf(s, syscalls, 0, super::admin::OP_PUT_FILE_ABORT, idx, n),
+                Err(_) => false,
+            };
+            if sent {
+                s.spf[idx].wid_valid = 0;
+            }
+        } else if e.state == SPF_COMMITTED {
+            start_committed(s, syscalls, idx);
+        }
     }
 }
 
@@ -2918,7 +3083,8 @@ unsafe fn handle_put_file_open(s: &mut ModuleState, syscalls: &super::SyscallTab
         nak(s, syscalls, req.correlation_id);
         return;
     };
-    let idx = match (0..super::limits::ADMIN_STREAMED_PUTFILE).find(|&i| s.spf[i].in_use == 0) {
+    let idx = match (0..super::limits::ADMIN_STREAMED_PUTFILE).find(|&i| s.spf[i].state == SPF_FREE)
+    {
         Some(i) => i,
         None => {
             // Every streaming slot is taken. Well-formed, just not
@@ -2929,9 +3095,10 @@ unsafe fn handle_put_file_open(s: &mut ModuleState, syscalls: &super::SyscallTab
     };
     {
         let e = &mut s.spf[idx];
-        e.in_use = 1;
+        e.state = SPF_OPENING;
         e.wid = 0;
         e.wid_valid = 0;
+        e.inflight = 0;
         e.kind = req.kind;
         e.total_len = req.total_len;
         heapless_copy::put(&mut e.digest, req.digest);
@@ -2942,24 +3109,22 @@ unsafe fn handle_put_file_open(s: &mut ModuleState, syscalls: &super::SyscallTab
     let n = match super::body_wire::encode_wopen_req(&mut s.scratch, &digest, req.total_len) {
         Ok(n) => n,
         Err(_) => {
-            free_spf(s, idx as u16);
+            end_spf(s, idx, false);
             nak(s, syscalls, req.correlation_id);
             return;
         }
     };
-    if !forward_body(
+    if !forward_spf(
         s,
         syscalls,
         req.correlation_id,
         super::admin::OP_PUT_FILE_OPEN,
-        idx as u16,
+        idx,
         n,
     ) {
-        free_spf(s, idx as u16);
+        end_spf(s, idx, false);
         refuse(s, syscalls, req.correlation_id, super::admin::STATUS_BUSY);
-        return;
     }
-    s.forwarded = s.forwarded.wrapping_add(1);
 }
 
 unsafe fn handle_spf_open_response(
@@ -2968,32 +3133,31 @@ unsafe fn handle_spf_open_response(
     entry: PendingDownstream,
     body_resp: &[u8],
 ) {
-    let idx = entry.putfile_idx;
-    let wid = match super::body_wire::decode_wopen_resp(body_resp) {
-        Ok(w) => w,
-        Err(_) => {
-            free_spf(s, idx);
-            if let Ok(n) = super::admin::encode_put_file_open_ack(
-                &mut s.scratch,
-                entry.correlation_id,
-                super::admin::STATUS_NAK,
-                0,
-            ) {
-                reply_staged(s, syscalls, n);
+    let idx = entry.putfile_idx as usize;
+    let status = match super::body_wire::decode_wopen_resp(body_resp) {
+        Ok(wid) => {
+            let ticks = s.ticks;
+            if let Some(e) = s.spf.get_mut(idx) {
+                e.wid = wid;
+                e.wid_valid = 1;
+                e.state = SPF_OPEN;
+                e.touched = ticks;
             }
-            return;
+            super::admin::STATUS_OK
+        }
+        Err(_) => {
+            end_spf(s, idx, false);
+            super::admin::STATUS_NAK
         }
     };
-    if (idx as usize) < super::limits::ADMIN_STREAMED_PUTFILE {
-        s.spf[idx as usize].wid = wid;
-        s.spf[idx as usize].wid_valid = 1;
-    }
-    if let Ok(n) = super::admin::encode_put_file_open_ack(
-        &mut s.scratch,
-        entry.correlation_id,
-        super::admin::STATUS_OK,
-        idx as u8,
-    ) {
+    let pfid = if status == super::admin::STATUS_OK {
+        idx as u8
+    } else {
+        0
+    };
+    if let Ok(n) =
+        super::admin::encode_put_file_open_ack(&mut s.scratch, entry.correlation_id, status, pfid)
+    {
         reply_staged(s, syscalls, n);
     }
 }
@@ -3007,40 +3171,42 @@ unsafe fn handle_put_file_chunk(s: &mut ModuleState, syscalls: &super::SyscallTa
         }
     };
     let idx = pfid as usize;
-    let nak = |s: &mut ModuleState, syscalls: &super::SyscallTable| unsafe {
-        if let Ok(n) =
-            super::admin::encode_put_file_chunk_ack(&mut s.scratch, cid, super::admin::STATUS_NAK)
-        {
-            reply_staged(s, syscalls, n);
+    if spf_open(s, pfid) {
+        let wid = s.spf[idx].wid;
+        if let Ok(n) = super::body_wire::encode_wappend_req(&mut s.scratch, wid, chunk) {
+            if forward_spf(s, syscalls, cid, super::admin::OP_PUT_FILE_CHUNK, idx, n) {
+                return;
+            }
         }
-    };
-    if idx >= super::limits::ADMIN_STREAMED_PUTFILE
-        || s.spf[idx].in_use == 0
-        || s.spf[idx].wid_valid == 0
+        // A chunk refused here is missing from the stream, as one the
+        // body plane refused is: the write is over.
+        end_spf(s, idx, true);
+    }
+    if let Ok(n) =
+        super::admin::encode_put_file_chunk_ack(&mut s.scratch, cid, super::admin::STATUS_NAK)
     {
-        nak(s, syscalls);
-        return;
+        reply_staged(s, syscalls, n);
     }
-    let wid = s.spf[idx].wid;
-    let n = match super::body_wire::encode_wappend_req(&mut s.scratch, wid, chunk) {
-        Ok(n) => n,
-        Err(_) => {
-            nak(s, syscalls);
-            return;
-        }
+}
+
+unsafe fn handle_spf_chunk_response(
+    s: &mut ModuleState,
+    syscalls: &super::SyscallTable,
+    entry: PendingDownstream,
+    body_resp: &[u8],
+) {
+    let status = if body_resp.first() == Some(&super::body_wire::OP_WAPPEND) {
+        super::admin::STATUS_OK
+    } else {
+        // The body plane ended the session it refused the chunk of.
+        end_spf(s, entry.putfile_idx as usize, false);
+        super::admin::STATUS_NAK
     };
-    if !forward_body(
-        s,
-        syscalls,
-        cid,
-        super::admin::OP_PUT_FILE_CHUNK,
-        pfid as u16,
-        n,
-    ) {
-        nak(s, syscalls);
-        return;
+    if let Ok(n) =
+        super::admin::encode_put_file_chunk_ack(&mut s.scratch, entry.correlation_id, status)
+    {
+        reply_staged(s, syscalls, n);
     }
-    s.forwarded = s.forwarded.wrapping_add(1);
 }
 
 unsafe fn handle_put_file_commit(
@@ -3056,35 +3222,40 @@ unsafe fn handle_put_file_commit(
         }
     };
     let idx = pfid as usize;
-    if idx >= super::limits::ADMIN_STREAMED_PUTFILE
-        || s.spf[idx].in_use == 0
-        || s.spf[idx].wid_valid == 0
-    {
+    if !spf_open(s, pfid) {
         emit_putfile_nak(s, syscalls, cid);
         return;
     }
     let wid = s.spf[idx].wid;
-    let n = match super::body_wire::encode_wcommit_req(&mut s.scratch, wid) {
-        Ok(n) => n,
+    if let Ok(n) = super::body_wire::encode_wcommit_req(&mut s.scratch, wid) {
+        if forward_spf(s, syscalls, cid, super::admin::OP_PUT_FILE_COMMIT, idx, n) {
+            s.spf[idx].state = SPF_COMMITTING;
+            return;
+        }
+    }
+    end_spf(s, idx, true);
+    emit_putfile_nak(s, syscalls, cid);
+}
+
+/// ABORT: the writer gives the stream up. One already committing is past
+/// giving up, and one already over has nothing to end.
+unsafe fn handle_put_file_abort(s: &mut ModuleState, syscalls: &super::SyscallTable, bytes: &[u8]) {
+    let (cid, pfid) = match super::admin::decode_put_file_abort(bytes) {
+        Ok(v) => v,
         Err(_) => {
-            free_spf(s, pfid as u16);
-            emit_putfile_nak(s, syscalls, cid);
+            s.apply_errors = s.apply_errors.wrapping_add(1);
             return;
         }
     };
-    if !forward_body(
-        s,
-        syscalls,
-        cid,
-        super::admin::OP_PUT_FILE_COMMIT,
-        pfid as u16,
-        n,
-    ) {
-        free_spf(s, pfid as u16);
-        emit_putfile_nak(s, syscalls, cid);
-        return;
+    let status = if spf_open(s, pfid) {
+        end_spf(s, pfid as usize, true);
+        super::admin::STATUS_OK
+    } else {
+        super::admin::STATUS_NAK
+    };
+    if let Ok(n) = super::admin::encode_put_file_abort_ack(&mut s.scratch, cid, status) {
+        reply_staged(s, syscalls, n);
     }
-    s.forwarded = s.forwarded.wrapping_add(1);
 }
 
 /// The body plane committed the stream — verify the digest it
@@ -3096,35 +3267,40 @@ unsafe fn handle_spf_commit_response(
     entry: PendingDownstream,
     body_resp: &[u8],
 ) {
-    let idx = entry.putfile_idx;
-    let spf = if (idx as usize) < super::limits::ADMIN_STREAMED_PUTFILE {
-        s.spf[idx as usize]
-    } else {
-        emit_putfile_nak(s, syscalls, entry.correlation_id);
-        return;
+    let idx = entry.putfile_idx as usize;
+    let ok = match s.spf.get(idx) {
+        Some(e) => matches!(
+            super::body_wire::decode_wcommit_resp(body_resp),
+            Ok(d) if d == e.digest
+        ),
+        None => false,
     };
-    free_spf(s, idx);
-    let ok = matches!(
-        super::body_wire::decode_wcommit_resp(body_resp),
-        Ok(d) if d == spf.digest
-    );
     if !ok {
+        // A commit ends the body session whichever way it is decided.
+        end_spf(s, idx, false);
         emit_putfile_nak(s, syscalls, entry.correlation_id);
         return;
     }
-    let slot_idx = match allocate_putfile_slot(s) {
-        Some(i) => i,
-        None => {
-            // Full, not wrong — see `emit_putfile_busy`.
-            emit_putfile_busy(s, syscalls, entry.correlation_id);
-            return;
-        }
+    s.spf[idx].state = SPF_COMMITTED;
+    s.spf[idx].wid_valid = 0;
+    s.spf[idx].correlation_id = entry.correlation_id;
+    start_committed(s, syscalls, idx);
+}
+
+/// Carry a committed stream into the composed write that binds it. With
+/// every composed-write slot taken it waits here, as its body is stored
+/// and the writer cannot commit it twice.
+unsafe fn start_committed(s: &mut ModuleState, syscalls: &super::SyscallTable, idx: usize) {
+    let Some(slot_idx) = allocate_putfile_slot(s) else {
+        return;
     };
+    let spf = s.spf[idx];
+    end_spf(s, idx, false);
     s.putfiles[slot_idx as usize] = PendingPutFile {
         in_use: 1,
         stage: PUTFILE_STAGE_LOOKUP,
         op: super::admin::OP_PUT_FILE,
-        correlation_id: entry.correlation_id,
+        correlation_id: spf.correlation_id,
         kind: spf.kind,
         digest: spf.digest,
         body_len: spf.total_len,

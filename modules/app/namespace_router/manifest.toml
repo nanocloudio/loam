@@ -25,8 +25,9 @@ content_type = "OctetStream"
 name = "committed"
 direction = "input"
 content_type = "OctetStream"
-# loam_decision_wire Committed records from raft_metadata_client
-# (replicated mode); unwired in single-node profiles.
+# The metadata plane's stream from raft_metadata_client (replicated
+# mode): every node's Committed records, and between them the captures
+# and images of the group's log. Unwired in single-node profiles.
 
 [[ports]]
 name = "responses"
@@ -43,6 +44,16 @@ name = "metrics"
 direction = "output"
 content_type = "OctetStream"
 
+[[ports]]
+name = "snapshot_parts"
+direction = "output"
+content_type = "OctetStream"
+# SnapPart and SnapDone records to clustor_bridge.snapshot_parts. Wired
+# wherever the group's log is trimmed.
+
+# Params: wal_path, sub_quota, partitions (how many the metadata plane
+# hosts; default 1. More than one needs a wal_path, and at most 4 fit the
+# embedded profile, 16 the node and server ones, 1 minimal).
 
 [[resources]]
 requires_contract = "fs"

@@ -23,6 +23,9 @@
 //   5  report_ticks    ticks between report lines (default 1000)
 //   6  plane           0 = metadata plane (Propose records, default)
 //                      1 = namespace surface (bare bind requests)
+//   7  roots           namespace roots the records are spread over, in
+//                      turn (default 1). A root is in one partition, so
+//                      load for several needs several roots.
 
 use core::ffi::c_void;
 
@@ -54,7 +57,8 @@ pub mod decision;
 /// profile would not be comparable across them.
 const LOAD_GEN_OPS_PER_STEP: u32 = 8;
 
-const NAMESPACE_ROOT: &[u8] = b"acme";
+/// The namespace root, its last two digits the number of the one in use.
+const NAMESPACE_ROOT: [u8; 6] = *b"acme00";
 
 fluxor_rt::define_params! {
     ModuleState;
@@ -71,6 +75,8 @@ fluxor_rt::define_params! {
         => |s, d, len| { s.report_ticks = p_u32(d, len, 0, 1000); };
     6, plane, u32, PLANE_METADATA
         => |s, d, len| { s.plane = p_u32(d, len, 0, PLANE_METADATA); };
+    7, roots, u32, 1
+        => |s, d, len| { s.roots = p_u32(d, len, 0, 1); };
 }
 
 /// Offer Propose records into the replicated metadata plane
@@ -104,6 +110,9 @@ pub struct ModuleState {
     warmup_ticks: u32,
     report_ticks: u32,
     plane: u32,
+    roots: u32,
+    /// Which root the next record is for.
+    root_at: u32,
     last_report_tick: u32,
     window_offered: u32,
     window_emitted: u32,
@@ -251,13 +260,15 @@ pub unsafe extern "C" fn module_step(state_ptr: *mut u8) -> StepReturn {
 
             let mut path_bytes = *b"/p000000";
             write_hex(&mut path_bytes, 8, 6, s.seq);
+            let mut root = NAMESPACE_ROOT;
+            write_hex(&mut root, 6, 2, s.root_at);
             let mut oid_bytes = *b"o000000";
             write_hex(&mut oid_bytes, 7, 6, s.seq);
 
             let mut inner = [0u8; 160];
             let inner_len = match wire::encode_bind(
                 &mut inner,
-                NAMESPACE_ROOT,
+                &root,
                 &path_bytes,
                 &oid_bytes,
                 0,
@@ -287,6 +298,7 @@ pub unsafe extern "C" fn module_step(state_ptr: *mut u8) -> StepReturn {
                 match decision::encode_propose(
                     &mut buf,
                     decision::PLANE_NAMESPACE,
+                    0,
                     s.seq.wrapping_add(1),
                     &inner[..inner_len],
                 ) {
@@ -305,6 +317,10 @@ pub unsafe extern "C" fn module_step(state_ptr: *mut u8) -> StepReturn {
                 break;
             }
             s.seq = s.seq.wrapping_add(1);
+            s.root_at += 1;
+            if s.root_at >= s.roots {
+                s.root_at = 0;
+            }
             s.emitted = s.emitted.wrapping_add(1);
             s.window_emitted = s.window_emitted.wrapping_add(1);
             done += 1;

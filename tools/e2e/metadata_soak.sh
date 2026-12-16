@@ -37,7 +37,7 @@ PROPOSER_WAL="target/loam-metadata-soak-proposer.wal"
 LOG="target/loam_metadata_soak.log"
 
 mkdir -p target
-rm -rf wal "$PROPOSER_WAL" "$LOG"
+rm -rf wal raft "$PROPOSER_WAL" "$LOG"
 
 # `total: 0` runs until stopped, which is what a soak wants.
 PORT=$(free_port)

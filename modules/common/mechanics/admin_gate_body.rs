@@ -99,6 +99,8 @@ const BIND_RETRY_STEPS: u16 = 256;
 
 const KIND_NET: u8 = 1;
 const KIND_LINK: u8 = 2;
+/// The gate's own request: the answer goes to no session.
+const KIND_GATE: u8 = 3;
 
 /// Where a session lives: the network table, or the link table.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -184,6 +186,8 @@ pub struct Pending {
     pub gate_cid: u32,
     pub client_cid: u32,
     pub op: u8,
+    /// The write a chunk belongs to.
+    pub pfid: u8,
 }
 
 /// The answer owed: where it goes and its bytes.
@@ -221,6 +225,9 @@ pub struct ModuleState {
     pub net: [NetSession; NET_SESSIONS],
     pub links: [LinkSession; LINK_SESSIONS],
     pub pending: [Pending; PENDING],
+    /// Streamed writes (`pfid`s) whose session ended: an abort is owed the
+    /// router for each.
+    pub aborts: [u64; 4],
     pub next_cid: u32,
     pub next_incarnation: u32,
     /// The request owed to the router: one at a time, whole.
@@ -337,6 +344,7 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     bind_listener(s);
     flush_request(s);
     flush_answer(s);
+    flush_aborts(s);
     read_identities(s);
     read_router(s);
     serve_all(s);
@@ -448,9 +456,7 @@ fn net_alloc(s: &mut ModuleState, conn: u16, gen: u16) -> Option<usize> {
     // transport has moved on to a new generation.
     for i in 0..NET_SESSIONS {
         if s.net[i].in_use != 0 && s.net[i].conn == conn && s.net[i].gen != gen {
-            s.net[i].in_use = 0;
-            s.net[i].auth = Auth::new();
-            s.net[i].rx_len = 0;
+            end_net(s, i);
         }
     }
     let i = (0..NET_SESSIONS).find(|&i| s.net[i].in_use == 0)?;
@@ -577,11 +583,63 @@ unsafe fn net_event(s: &mut ModuleState, ty: u8, p: &[u8]) {
     }
 }
 
-/// Forget a network session: its grants die and late answers drop.
-unsafe fn end_net(s: &mut ModuleState, i: usize) {
+/// Forget a network session: its grants die, its streamed writes are
+/// given up and late answers drop.
+fn end_net(s: &mut ModuleState, i: usize) {
+    owe_aborts(s, s.net[i].auth.streams);
     s.net[i].in_use = 0;
     s.net[i].auth = Auth::new();
     s.net[i].rx_len = 0;
+}
+
+/// Forget a link session, as `end_net`.
+fn end_link(s: &mut ModuleState, j: usize) {
+    owe_aborts(s, s.links[j].auth.streams);
+    s.links[j].in_use = 0;
+    s.links[j].auth = Auth::new();
+}
+
+fn owe_aborts(s: &mut ModuleState, streams: [u64; 4]) {
+    for (owed, held) in s.aborts.iter_mut().zip(streams.iter()) {
+        *owed |= *held;
+    }
+}
+
+/// Tell the router of one write whose session ended. Nobody else can
+/// finish or end it, and it holds a slot until something does.
+unsafe fn flush_aborts(s: &mut ModuleState) {
+    if s.req_len != 0 {
+        return;
+    }
+    let mut owed = None;
+    for pfid in 0..=u8::MAX {
+        if s.aborts[(pfid / 64) as usize] & (1u64 << (pfid % 64)) != 0 {
+            owed = Some(pfid);
+            break;
+        }
+    }
+    let Some(pfid) = owed else {
+        return;
+    };
+    let mut frame = [0u8; 8];
+    let Ok(n) = aw::encode_put_file_abort(&mut frame, 0, pfid) else {
+        return;
+    };
+    if forward_as(s, KIND_GATE, 0, 0, &mut frame[..n]) {
+        s.aborts[(pfid / 64) as usize] &= !(1u64 << (pfid % 64));
+    }
+}
+
+/// The router opened a write as `pfid` for one session, or for none when
+/// the asker has gone. Whatever held that id before is over.
+fn own_stream(s: &mut ModuleState, pfid: u8) {
+    for n in s.net.iter_mut() {
+        n.auth.set_stream(pfid, false);
+    }
+    for e in s.links.iter_mut() {
+        e.auth.set_stream(pfid, false);
+    }
+    s.aborts[(pfid / 64) as usize] &= !(1u64 << (pfid % 64));
 }
 
 unsafe fn close_net(s: &mut ModuleState, i: usize) {
@@ -613,7 +671,9 @@ unsafe fn serve_net(s: &mut ModuleState, i: usize) {
             l
         } else {
             match aw::request_len(&s.net[i].rx[..have]) {
-                Ok(l) if l > RX_MAX => {
+                // `rx` has room past one request, for the bytes that arrive
+                // behind it; `req` does not.
+                Ok(l) if l > aw::REQUEST_MAX => {
                     close_net(s, i);
                     return;
                 }
@@ -690,8 +750,7 @@ unsafe fn read_link(s: &mut ModuleState, l: usize) {
         if n == 4 {
             // An empty frame ends the session.
             if let Some(j) = found {
-                s.links[j].in_use = 0;
-                s.links[j].auth = Auth::new();
+                end_link(s, j);
             }
             continue;
         }
@@ -726,8 +785,7 @@ unsafe fn read_link(s: &mut ModuleState, l: usize) {
             // A record that is not exactly one frame: the session is
             // over, as a network one would be closed.
             s.protocol_errors = s.protocol_errors.wrapping_add(1);
-            s.links[j].in_use = 0;
-            s.links[j].auth = Auth::new();
+            end_link(s, j);
         }
     }
 }
@@ -926,11 +984,11 @@ unsafe fn request(s: &mut ModuleState, who: Who, frame: &mut [u8]) -> bool {
             return true;
         }
     }
-    if let aw::Scope::Stream(pfid) = scope {
-        if frame[0] == aw::OP_PUT_FILE_COMMIT {
-            auth_of(s, who).set_stream(pfid, false);
-        }
-    }
+    // A commit or an abort ends the stream, once the router has it.
+    let ended = match scope {
+        aw::Scope::Stream(pfid) if frame[0] != aw::OP_PUT_FILE_CHUNK => Some(pfid),
+        aw::Scope::Stream(_) | aw::Scope::Bodies | aw::Scope::Key { .. } => None,
+    };
     let (id, id_len) = {
         let a = auth_of(s, who);
         (a.id, a.id_len as usize)
@@ -938,7 +996,11 @@ unsafe fn request(s: &mut ModuleState, who: Who, frame: &mut [u8]) -> bool {
     if let Some(holder) = aw::request_holder_mut(frame) {
         *holder = bound_holder(&id[..id_len], holder);
     }
-    forward(s, who, frame);
+    if forward(s, who, frame) {
+        if let Some(pfid) = ended {
+            auth_of(s, who).set_stream(pfid, false);
+        }
+    }
     true
 }
 
@@ -1048,11 +1110,31 @@ pub fn bound_holder(id: &[u8], chosen: &[u8; aw::LEASE_HOLDER_LEN]) -> [u8; aw::
 
 // ── To and from the router ─────────────────────────────────────────────────
 
-/// Forward an admitted request under a gate correlation id.
-unsafe fn forward(s: &mut ModuleState, who: Who, frame: &mut [u8]) {
-    let Some(k) = (0..PENDING).find(|&k| s.pending[k].in_use == 0) else {
+/// Forward an admitted request for `who`, or answer it refused busy.
+/// Whether it was forwarded.
+unsafe fn forward(s: &mut ModuleState, who: Who, frame: &mut [u8]) -> bool {
+    let (kind, index, incarnation) = match who {
+        Who::Net(i) => (KIND_NET, i, s.net[i as usize].incarnation),
+        Who::Link(j) => (KIND_LINK, j, s.links[j as usize].incarnation),
+    };
+    if !forward_as(s, kind, index, incarnation, frame) {
         refuse(s, who, frame, aw::STATUS_BUSY);
-        return;
+        return false;
+    }
+    true
+}
+
+/// Forward `frame` under a gate correlation id. False, with nothing
+/// changed, when as many requests as the gate tracks are with the router.
+unsafe fn forward_as(
+    s: &mut ModuleState,
+    kind: u8,
+    index: u16,
+    incarnation: u32,
+    frame: &mut [u8],
+) -> bool {
+    let Some(k) = (0..PENDING).find(|&k| s.pending[k].in_use == 0) else {
+        return false;
     };
     let mut cid = s.next_cid.wrapping_add(1);
     loop {
@@ -1067,10 +1149,6 @@ unsafe fn forward(s: &mut ModuleState, who: Who, frame: &mut [u8]) {
     }
     s.next_cid = cid;
     let client_cid = u32::from_le_bytes([frame[1], frame[2], frame[3], frame[4]]);
-    let (kind, index, incarnation) = match who {
-        Who::Net(i) => (KIND_NET, i, s.net[i as usize].incarnation),
-        Who::Link(j) => (KIND_LINK, j, s.links[j as usize].incarnation),
-    };
     s.pending[k] = Pending {
         in_use: 1,
         kind,
@@ -1079,12 +1157,17 @@ unsafe fn forward(s: &mut ModuleState, who: Who, frame: &mut [u8]) {
         gate_cid: cid,
         client_cid,
         op: frame[0],
+        pfid: match aw::request_scope(frame) {
+            Some((aw::Scope::Stream(pfid), _)) => pfid,
+            _ => 0,
+        },
     };
     put(&mut frame[1..5], &cid.to_le_bytes());
     put(&mut s.req[..frame.len()], frame);
     s.req_len = frame.len() as u32;
     s.forwarded = s.forwarded.wrapping_add(1);
     flush_request(s);
+    true
 }
 
 /// Offer the request owed to the router. True once nothing is owed.
@@ -1130,12 +1213,25 @@ unsafe fn read_router(s: &mut ModuleState) {
         s.pending[k].in_use = 0;
         put(&mut s.out.buf[5..9], &p.client_cid.to_le_bytes());
         let ans = &s.out.buf[4..4 + n];
+        let chunk_refused = p.op == aw::OP_PUT_FILE_CHUNK && ans.get(5) != Some(&aw::STATUS_OK);
         if p.op == aw::OP_PUT_FILE_OPEN {
             if let Ok((_, aw::STATUS_OK, pfid)) = aw::decode_put_file_open_ack(ans) {
-                if let Some(a) = live_auth(s, &p) {
-                    a.set_stream(pfid, true);
+                own_stream(s, pfid);
+                match live_auth(s, &p) {
+                    Some(a) => a.set_stream(pfid, true),
+                    // Opened for a session that has since ended.
+                    None => s.aborts[(pfid / 64) as usize] |= 1u64 << (pfid % 64),
                 }
             }
+        }
+        if chunk_refused {
+            // A refused chunk ends the write at the router.
+            if let Some(a) = live_auth(s, &p) {
+                a.set_stream(p.pfid, false);
+            }
+        }
+        if p.kind == KIND_GATE {
+            continue;
         }
         match p.kind {
             KIND_NET if net_live(s, &p) => {

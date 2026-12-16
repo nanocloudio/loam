@@ -204,7 +204,7 @@ pub unsafe extern "C" fn module_step(state_ptr: *mut u8) -> StepReturn {
                     match wire::record_len(&s.asm[off..s.asm_len]) {
                         Ok(Some(len)) => {
                             match s.asm[off] {
-                                wire::OP_COMMITTED => {
+                                wire::OP_COMMITTED if answers(&s.asm[off..off + len]) => {
                                     s.window_committed = s.window_committed.wrapping_add(1);
                                     s.total_committed = s.total_committed.wrapping_add(1);
                                 }
@@ -212,9 +212,9 @@ pub unsafe extern "C" fn module_step(state_ptr: *mut u8) -> StepReturn {
                                     s.window_aborted = s.window_aborted.wrapping_add(1);
                                     s.total_aborted = s.total_aborted.wrapping_add(1);
                                 }
-                                // The replay marker is a lifecycle signal,
-                                // not an operation; counting it would
-                                // inflate the first window of every boot.
+                                // The rest of the group's stream: other
+                                // nodes' commits, boot records, captures
+                                // and images.
                                 _ => {}
                             }
                             off += len;
@@ -249,6 +249,12 @@ pub unsafe extern "C" fn module_step(state_ptr: *mut u8) -> StepReturn {
         }
         StepReturn::Continue
     }
+}
+
+/// Whether a `Committed` record is the outcome of an operation this node
+/// was asked for.
+fn answers(rec: &[u8]) -> bool {
+    wire::decode_committed(rec).is_ok_and(|c| c.head.own() && c.head.plane != wire::PLANE_BOOT)
 }
 
 unsafe fn emit_report(s: &ModuleState, syscalls: &SyscallTable) {

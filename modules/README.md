@@ -29,7 +29,7 @@ Slot counts below are the bare-metal profile; see
 |---|---|---|
 | `namespace_router` | `storage.namespace` | Arena (256 binding slots) over a compacted snapshot file + WAL-backed durability via the fluxor `fs` contract. The namespace provider: exports `module_provides_contract` + `module_provider_dispatch`, answering `LOOKUP`, `STAT`, `CLOSE`, `BIND`, `RENAME`, `DELETE`, `CAPS` and the change pair `SUBSCRIBE` / `CHANGES` that level-triggered consumers reconcile against. `LIST` alone is channel-only — a listing is cursor-paged and a `provider_call` returns one buffer |
 | `object_provider` | `storage.object` | [`common/mechanics/object_provider_body.rs`](common/mechanics/object_provider_body.rs); objects named `bucket/key` as files under namespace root `bucket`. Exports `module_provider_dispatch`: `PRESENT` relays a caller's capability to `admin_gate` on a session of its own, so one caller's scopes never reach another's; reads answer `RETRY` and writes `IN_PROGRESS` until the admin plane decides; a streamed upload spools under `spool_dir` and goes in as one `PUT_FILE` stream. wave's `s3_serve` speaks S3 in front of it |
-| `loam_volume` | `storage.block` | [`common/replicated/loam_volume_body.rs`](common/replicated/loam_volume_body.rs); one Loam volume as a block device, reached over the admin wire (`admin_in` / `admin_out`): an in-graph link to `admin_gate`, or a client-mode `tls` to a node, after presenting the capabilities in its `capability` file. Holds the volume's writer lease and renews it each half TTL, reads through the committed extent map, stages writes, and completes `FLUSH` / `FUA` / `PREFLUSH` after the fenced commit, with `RevisionMonotone` at the new revision. `EXEC` completes in-call when nothing must be fetched or committed and answers `RETRY` otherwise; `SUBMIT` / `REAP` carry the rest. A refused commit, a lost lease or a silent node closes the device |
+| `loam_volume` | `storage.block` | [`common/replicated/loam_volume_body.rs`](common/replicated/loam_volume_body.rs); one Loam volume as a block device, reached over the admin wire (`admin_in` / `admin_out`): an in-graph link to `admin_gate`, or a client-mode `tls` to a node, after presenting the capabilities in its `capability` file. Holds the volume's writer lease and renews it from a third of its TTL on, beside whatever it is waiting for, reads through the committed extent map, stages writes, and completes `FLUSH` / `FUA` / `PREFLUSH` after the fenced commit, with `RevisionMonotone` at the new revision. `EXEC` completes in-call when nothing must be fetched or committed and answers `RETRY` otherwise; `SUBMIT` / `REAP` carry the rest. A refused commit, a lost lease or a silent node closes the device |
 
 `object_index` (whole-set arena, 256 object slots) and
 `block_allocator` (64 volume slots) are WAL-backed and reachable by
@@ -43,8 +43,8 @@ in place, next to the claim it declines to make.
 
 | Module | What it does |
 |---|---|
-| `raft_metadata_client` | [`common/replicated/raft_proposer_body.rs`](common/replicated/raft_proposer_body.rs); proposes through a replica group, carries a WAL, addresses results by the producer's correlation id |
-| `clustor_bridge` | Carries loam's decision records across the replica group's channel envelope via the consumer facade |
+| `raft_metadata_client` | [`common/replicated/raft_proposer_body.rs`](common/replicated/raft_proposer_body.rs); proposes through a replica group, carries a WAL, passes the group's whole committed stream on with this node's own commits marked and addressed by the producer's correlation id |
+| `clustor_bridge` | [`common/replicated/clustor_bridge_body.rs`](common/replicated/clustor_bridge_body.rs); carries loam's decision records across the replica group's channel envelope, and images of the namespace to and from its log, via the consumer facade |
 | `admin_gate` | The admin plane's session layer, in front of `admin_router`: sessions from a server `tls`'s clear side (each bound to its peer certificate) and from in-graph links. A session presents capabilities with `MSG_CAP_PRESENT`, verified against the `mesh_roots` it is configured with; every request is then admitted by what it touches — a `/`-terminated prefix of `root/path`, or the body plane — and the permission it needs, or answered `FORBIDDEN`. A stream belongs to the session that opened it, and a lease's holder is bound to the session's identity |
 | `admin_router` | The admin op surface: bind, file and body ops, plus orphan-body GC |
 | `body_store` | Content-addressed blob store with streamed writes and keyed EC shards |
@@ -117,9 +117,10 @@ pattern). Shard i lives on ranked target i under the derived key
 `sha256("loam-ec-shard" || D || i)` via body_store's `PUT_KEYED`
 — placement and addressing are pure functions of (D, fleet), so
 the router keeps no durable state. The shard blob
-(`common/mechanics/loam_ec_wire.rs`) is self-describing, which is how
-body_store verifies a keyed blob on disk-fallback reads and how
-a GET reassembles: any k of the k+m shards reconstruct the body,
+(`common/mechanics/loam_ec_wire.rs`) is self-describing and carries its
+shard's own digest, which is how body_store verifies a keyed blob on
+disk-fallback reads and how a GET passes over a corrupt shard for
+another and reassembles: any k of the k+m shards reconstruct the body,
 and a reconstructed body must sha256 back to D before it is
 served. One reassembly is in flight at a time (the shard buffer
 is the arena's big allocation) — a client GET and a scrub fetch
@@ -147,7 +148,7 @@ bodies (< k sources) are counted and retried on later rounds.
 |---|---|
 | `loam_load_gen` | Offers Propose records at a controlled rate (`inject_period`, `batch_per_step`, `total`, `warmup_ticks`) and reports offered against emitted, so a shortfall downstream is attributable |
 | `loam_throughput_counter` | Counts resolved operations per window and since boot, split committed from refused. Reads either the plane's decision records or a surface's one-byte acks (`stream`) |
-| `metadata_e2e_probe` / `body_e2e_probe` | Single-shot runtime probes; success is their PASS log |
+| `metadata_e2e_probe` / `namespace_e2e_probe` / `body_e2e_probe` | Single-shot runtime probes; success is their PASS log |
 
 The invariant a load run holds the plane to is conservation: every
 record the plane accepts is committed or refused, never dropped.

@@ -8,7 +8,9 @@
 // volume commit — BEGIN, the extent bodies,
 // the leaf pages on changed paths, the root page, COMMIT at the next
 // revision under the lease's fence. Every exchange is one admin-wire
-// request and its ack through the admin client (`admin_client.rs`): over
+// request and its ack, one at a time — save a commit's extent bodies,
+// which overlap, and the lease's renewal, which is sent beside whatever is
+// outstanding — through the admin client (`admin_client.rs`): over
 // an in-graph link to `admin_gate`, or over the network through a
 // client-mode `tls`, after presenting the capabilities in the module's
 // capability file — one covering the volume's key, one the body plane.
@@ -80,11 +82,18 @@ pub const IO_CAP: usize = map::MAX_PAGE_LEN + 64;
 
 /// An ack that has not arrived by then ends the device: a commit whose
 /// outcome is unknown cannot be retried as if it had not happened.
-const ACK_TIMEOUT_MS: u64 = 10_000;
+///
+/// Longer than a body router takes to fall back through every replica,
+/// with a member deadline over for the admin plane in front of it: a store
+/// that is still looking for a body is not one that stopped answering. A
+/// node that did stop is noticed sooner, by the lease it no longer renews.
+const ACK_TIMEOUT_MS: u64 = super::limits::BODY_ANSWER_MS + super::limits::MEMBER_DEADLINE_MS;
 /// How long a flush waits for a GC sweep's reservation to lift.
 const BEGIN_PATIENCE_MS: u64 = 10_000;
 const RETRY_MS: u64 = 5;
-const ACQUIRE_RETRY_MS: u64 = 50;
+const LEASE_RETRY_MS: u64 = 50;
+/// Between two asks for committed data the node could not serve just then.
+const FETCH_RETRY_MS: u64 = 100;
 const TTL_MIN_MS: u32 = 100;
 /// The namespace kind a volume binding carries.
 const KIND_VOLUME: u8 = 3;
@@ -99,7 +108,6 @@ const P_FAILED: u8 = 4;
 
 const J_NONE: u8 = 0;
 const J_ACQUIRE: u8 = 1;
-const J_RENEW: u8 = 2;
 const J_LOOKUP: u8 = 3;
 const J_ROOT: u8 = 4;
 const J_LEAF: u8 = 5;
@@ -232,6 +240,14 @@ pub struct ModuleState {
     /// A lease acquired under any other fence is not the one the key was
     /// released for.
     pub expect_fence: u64,
+    /// The renewal outstanding: its correlation id (0 for none), when it
+    /// was asked for, and its request while the client has not taken it.
+    pub renew_cid: u32,
+    pub renew_len: u32,
+    pub renew_at: u64,
+    /// When a renewal refused busy may be asked again.
+    pub renew_retry_at: u64,
+    pub renew_io: [u8; aw::LEASE_REQ_MAX],
     /// A `holder` or `fence` parameter did not parse.
     pub bad_param: u8,
     pub lease_fence: u64,
@@ -242,6 +258,8 @@ pub struct ModuleState {
     pub next_cid: u32,
     pub job_cid: u32,
     pub job_at: u64,
+    /// A refused fetch is asked for again at this time; 0 when none is.
+    pub refetch_at: u64,
     pub job_slot: u32,
     pub _pad2: u32,
     pub job_child: u64,
@@ -548,9 +566,16 @@ fn with_fence(tag: u64, f: Fence) -> Cpl {
 
 // ── The admin exchange ─────────────────────────────────────────────
 
-fn take_cid(s: &mut ModuleState) -> u32 {
+/// A correlation id no other request of this instance is using; never 0.
+fn fresh_cid(s: &mut ModuleState) -> u32 {
     let c = s.next_cid;
     s.next_cid = c.wrapping_add(1).max(1);
+    c
+}
+
+/// The correlation id of the exchange about to start.
+fn take_cid(s: &mut ModuleState) -> u32 {
+    let c = fresh_cid(s);
     s.job_cid = c;
     c
 }
@@ -577,14 +602,40 @@ unsafe fn hand(s: &mut ModuleState) {
     }
 }
 
+/// The next whole ack of the exchange in flight, held by the client until
+/// it is taken. The renewal's ack is handled on the way past.
+unsafe fn next_ack(s: &mut ModuleState, t: u64) -> Option<*const [u8]> {
+    loop {
+        let ack = super::admin_client::recv(&mut s.client)? as *const [u8];
+        let frame: &[u8] = &*ack;
+        if s.renew_cid == 0 || cid_of(frame) != s.renew_cid {
+            return Some(ack);
+        }
+        on_renewed(s, t, frame);
+        super::admin_client::take(&mut s.client);
+        if s.phase == P_FAILED {
+            return None;
+        }
+    }
+}
+
 /// Hand over the request, then collect its ack.
 unsafe fn pump(s: &mut ModuleState, t: u64) {
     if s.job == J_NONE {
+        // Nothing but a renewal's ack can be due.
+        let _ = next_ack(s, t);
         return;
     }
     if s.job == J_PUT_BODIES {
         bodies_pump(s, t);
         return;
+    }
+    if s.refetch_at != 0 {
+        if t < s.refetch_at {
+            return;
+        }
+        s.refetch_at = 0;
+        s.io_sent = 0;
     }
     if s.io_sent < s.io_len {
         hand(s);
@@ -593,15 +644,16 @@ unsafe fn pump(s: &mut ModuleState, t: u64) {
             return;
         }
     }
-    match super::admin_client::recv(&mut s.client) {
+    match next_ack(s, t) {
         Some(ack) => {
             // The ack stays in the client until `take`; nothing below
             // receives another before it has finished reading this one.
-            let frame: &[u8] = &*(ack as *const [u8]);
+            let frame: &[u8] = &*ack;
             on_ack(s, t, frame);
             super::admin_client::take(&mut s.client);
         }
-        None => timeout_check(s, t),
+        None if s.phase != P_FAILED => timeout_check(s, t),
+        None => {}
     }
 }
 
@@ -610,7 +662,7 @@ unsafe fn timeout_check(s: &mut ModuleState, t: u64) {
         // One call per arm: a match yielding the message would lower to a
         // table of absolute pointers, which a PIC module cannot hold.
         match s.job {
-            J_ACQUIRE | J_RENEW => fail(
+            J_ACQUIRE => fail(
                 s,
                 answer::IO_FAILED,
                 b"[loam_volume] the node stopped answering: lease",
@@ -670,8 +722,8 @@ unsafe fn bodies_pump(s: &mut ModuleState, t: u64) {
         hand(s);
     }
     // Receive: every whole ack in hand.
-    while let Some(ack) = super::admin_client::recv(&mut s.client) {
-        let frame: &[u8] = &*(ack as *const [u8]);
+    while let Some(ack) = next_ack(s, t) {
+        let frame: &[u8] = &*ack;
         let cid = cid_of(frame);
         let mut found = None;
         for k in 0..s.pipe_len as usize {
@@ -712,6 +764,9 @@ unsafe fn bodies_pump(s: &mut ModuleState, t: u64) {
         }
         s.pipe_len -= 1;
         s.job_at = t;
+    }
+    if s.phase == P_FAILED {
+        return;
     }
     let sent_all = s.pipe_refused != 0 || (s.io_sent >= s.io_len && next_body_ahead(s).is_none());
     if sent_all && s.pipe_len == 0 {
@@ -764,7 +819,32 @@ fn cid_of(frame: &[u8]) -> u32 {
 }
 
 /// Handle the complete ack `frame`.
+/// Is the extent being fetched one a write has since replaced whole?
+fn superseded(s: &ModuleState) -> bool {
+    let i = s.job_slot as usize;
+    s.job == J_EXTENT && i < EXTENT_SLOTS && s.slots[i].state == S_STAGED
+}
+
+/// Did the node refuse a fetch only for now? A busy or failing body plane
+/// can serve the same committed bytes later, so the same request, still in
+/// `io`, is sent again until `ACK_TIMEOUT_MS` from the first. A body that
+/// does not exist, or may not be read, never will be served.
+fn refused_for_now(s: &ModuleState, t: u64, frame: &[u8]) -> bool {
+    (s.job == J_ROOT || s.job == J_LEAF || s.job == J_EXTENT)
+        && cid_of(frame) == s.job_cid
+        && matches!(
+            aw::decode_admin_get_body_ack(frame),
+            Ok((_, aw::STATUS_BUSY | aw::STATUS_NAK, _))
+        )
+        && t.saturating_sub(s.job_at) <= ACK_TIMEOUT_MS
+        && !superseded(s)
+}
+
 unsafe fn on_ack(s: &mut ModuleState, t: u64, frame: &[u8]) {
+    if refused_for_now(s, t, frame) {
+        s.refetch_at = t + FETCH_RETRY_MS;
+        return;
+    }
     let job = s.job;
     s.job = J_NONE;
     s.io_len = 0;
@@ -778,7 +858,7 @@ unsafe fn on_ack(s: &mut ModuleState, t: u64, frame: &[u8]) {
         return;
     }
     match job {
-        J_ACQUIRE | J_RENEW => on_lease(s, t, job, frame),
+        J_ACQUIRE => on_lease(s, t, frame),
         J_LOOKUP => on_lookup(s, frame),
         J_ROOT => on_root(s, frame),
         J_LEAF => on_leaf(s, frame),
@@ -812,7 +892,7 @@ fn open_error(s: &ModuleState) -> i32 {
     0
 }
 
-unsafe fn on_lease(s: &mut ModuleState, t: u64, job: u8, frame: &[u8]) {
+unsafe fn on_lease(s: &mut ModuleState, t: u64, frame: &[u8]) {
     let Ok((_, status, fence, _)) = aw::decode_admin_lease_ack(frame) else {
         fail(
             s,
@@ -821,31 +901,44 @@ unsafe fn on_lease(s: &mut ModuleState, t: u64, job: u8, frame: &[u8]) {
         );
         return;
     };
-    match (job, status) {
-        (J_ACQUIRE, aw::STATUS_OK) if s.expect_fence != 0 && fence != s.expect_fence => fail(
+    match status {
+        aw::STATUS_OK if s.expect_fence != 0 && fence != s.expect_fence => fail(
             s,
             answer::DENIED,
             b"[loam_volume] the lease is not under the fence the key was released for",
         ),
-        (J_ACQUIRE, aw::STATUS_OK) => {
+        aw::STATUS_OK => {
             s.lease_fence = fence;
             s.lease_at = s.job_at;
             s.phase = P_LOOKUP;
         }
-        (J_RENEW, aw::STATUS_OK) if fence == s.lease_fence => s.lease_at = s.job_at,
-        (J_ACQUIRE, aw::STATUS_LEASE_HELD) => fail(
+        aw::STATUS_LEASE_HELD => fail(
             s,
             answer::BUSY,
             b"[loam_volume] the volume has another writer",
         ),
-        (J_ACQUIRE, aw::STATUS_BUSY) => s.retry_at = t + ACQUIRE_RETRY_MS,
-        // A renew refused busy is asked again next step; the deadline
-        // decides whether it came in time.
-        (J_RENEW, aw::STATUS_BUSY) => {}
-        (_, aw::STATUS_FORBIDDEN) => {
+        aw::STATUS_BUSY => s.retry_at = t + LEASE_RETRY_MS,
+        aw::STATUS_FORBIDDEN => fail(s, answer::DENIED, b"[loam_volume] no grant for the volume"),
+        _ => fail(s, answer::IO_FAILED, b"[loam_volume] writer lease refused"),
+    }
+}
+
+/// The renewal's ack.
+unsafe fn on_renewed(s: &mut ModuleState, t: u64, frame: &[u8]) {
+    s.renew_cid = 0;
+    match aw::decode_admin_lease_ack(frame) {
+        Ok((_, aw::STATUS_OK, fence, _)) if fence == s.lease_fence => s.lease_at = s.renew_at,
+        // Asked again; the deadline decides whether it came in time.
+        Ok((_, aw::STATUS_BUSY, _, _)) => s.renew_retry_at = t + LEASE_RETRY_MS,
+        Ok((_, aw::STATUS_FORBIDDEN, _, _)) => {
             fail(s, answer::DENIED, b"[loam_volume] no grant for the volume")
         }
-        _ => fail(s, answer::IO_FAILED, b"[loam_volume] writer lease lost"),
+        Ok(_) => fail(s, answer::IO_FAILED, b"[loam_volume] writer lease lost"),
+        Err(_) => fail(
+            s,
+            answer::IO_FAILED,
+            b"[loam_volume] lease ack does not decode",
+        ),
     }
 }
 
@@ -1018,13 +1111,9 @@ fn find_extent(s: &ModuleState, idx: u64) -> Option<usize> {
     None
 }
 
-fn fetching(s: &ModuleState, idx: u64) -> bool {
-    for i in 0..EXTENT_SLOTS {
-        if s.slots[i].state == S_FETCHING && s.slots[i].idx == idx {
-            return true;
-        }
-    }
-    false
+/// The slot extent `idx` is being fetched into.
+fn fetching(s: &ModuleState, idx: u64) -> Option<usize> {
+    (0..EXTENT_SLOTS).find(|&i| s.slots[i].state == S_FETCHING && s.slots[i].idx == idx)
 }
 
 /// A free slot, or the least recently used clean one not in `keep`.
@@ -1206,7 +1295,7 @@ unsafe fn fetch_next(s: &mut ModuleState) {
     while s.wants_len > 0 && rounds < WANT_SLOTS {
         rounds += 1;
         let idx = s.wants[0];
-        if idx >= s.extent_count || find_extent(s, idx).is_some() || fetching(s, idx) {
+        if idx >= s.extent_count || find_extent(s, idx).is_some() || fetching(s, idx).is_some() {
             drop_want(s, 0);
             continue;
         }
@@ -1256,6 +1345,11 @@ unsafe fn fetch_next(s: &mut ModuleState) {
 
 unsafe fn on_extent(s: &mut ModuleState, frame: &[u8]) {
     let i = s.job_slot as usize;
+    if i < EXTENT_SLOTS && s.slots[i].state == S_STAGED {
+        // Overwritten whole while it was on its way: the write is the
+        // extent now, and what was fetched is superseded.
+        return;
+    }
     if i >= EXTENT_SLOTS || s.slots[i].state != S_FETCHING {
         fail(
             s,
@@ -1401,7 +1495,9 @@ unsafe fn write_now(s: &mut ModuleState, r: &Req, src: *const u8) -> u8 {
             None => {
                 if p.in_ext == 0 && p.take == extent_len(s, p.idx) {
                     new_staged += 1;
-                    new_slots += 1;
+                    if fetching(s, p.idx).is_none() {
+                        new_slots += 1;
+                    }
                 } else {
                     want(s, p.idx);
                     missing = true;
@@ -1450,7 +1546,9 @@ unsafe fn write_now(s: &mut ModuleState, r: &Req, src: *const u8) -> u8 {
             continue;
         }
         let p = sp[k];
-        let Some(i) = alloc_slot(s, &keep) else {
+        // An extent has one slot: a fetch under way for it gives up its own,
+        // and `on_extent` drops what arrives.
+        let Some(i) = fetching(s, p.idx).or_else(|| alloc_slot(s, &keep)) else {
             // Counted free above; unreachable, but never write blind.
             s.flush_wanted = 1;
             return W_ROOM;
@@ -1939,6 +2037,49 @@ unsafe fn fail(s: &mut ModuleState, err: i32, why: &[u8]) {
 
 // ── Scheduling ─────────────────────────────────────────────────────
 
+/// Keep the writer lease: from a third of its TTL on, ask for it to be
+/// renewed. The renewal has its own request buffer and correlation id and
+/// goes out beside the exchange in flight, so a fetch the store is slow to
+/// answer does not cost the lease.
+unsafe fn renew(s: &mut ModuleState, t: u64) {
+    if s.renew_cid == 0 {
+        // After the release there is no lease to renew.
+        let due = t.saturating_sub(s.lease_at) >= u64::from(s.ttl_ms / 3);
+        if !due || t < s.renew_retry_at || s.job == J_RELEASE {
+            return;
+        }
+        let cid = fresh_cid(s);
+        let rl = s.root_len as usize;
+        let pl = s.path_len as usize;
+        let Ok(n) = aw::encode_admin_lease(
+            &mut s.renew_io,
+            cid,
+            aw::LEASE_RENEW,
+            &s.root[..rl],
+            &s.path[..pl],
+            &s.holder,
+            s.ttl_ms,
+        ) else {
+            fail(
+                s,
+                answer::INVALID,
+                b"[loam_volume] lease request does not encode",
+            );
+            return;
+        };
+        s.renew_cid = cid;
+        s.renew_at = t;
+        s.renew_len = n as u32;
+    }
+    if s.renew_len != 0 {
+        let sys = &*s.syscalls;
+        let frame: &[u8] = &*(&s.renew_io[..s.renew_len as usize] as *const [u8]);
+        if super::admin_client::send(&mut s.client, sys, frame) {
+            s.renew_len = 0;
+        }
+    }
+}
+
 unsafe fn issue_lease(s: &mut ModuleState, job: u8, mode: u8) {
     let cid = take_cid(s);
     let rl = s.root_len as usize;
@@ -1991,10 +2132,6 @@ unsafe fn schedule(s: &mut ModuleState, t: u64) {
             }
         }
         P_READY => {
-            if t.saturating_sub(s.lease_at) >= (s.ttl_ms >> 1) as u64 {
-                issue_lease(s, J_RENEW, aw::LEASE_RENEW);
-                return;
-            }
             if s.commit != C_IDLE {
                 commit_next(s, t);
                 return;
@@ -2002,7 +2139,11 @@ unsafe fn schedule(s: &mut ModuleState, t: u64) {
             if s.draining != 0 && s.flush_wanted == 0 && queued(s) == 0 {
                 // The drain's flush is decided — committed, or abandoned
                 // with its waiters answered — and nothing waits: the lease
-                // goes back, so the next writer need not wait it out.
+                // goes back, so the next writer need not wait it out. Not
+                // beside a renewal, which could land after it.
+                if s.renew_cid != 0 {
+                    return;
+                }
                 issue_lease(s, J_RELEASE, aw::LEASE_RELEASE);
                 return;
             }
@@ -2021,6 +2162,11 @@ unsafe fn schedule(s: &mut ModuleState, t: u64) {
         }
         _ => {}
     }
+}
+
+/// The device holds the writer lease.
+fn leased(s: &ModuleState) -> bool {
+    matches!(s.phase, P_LOOKUP | P_ROOT | P_READY)
 }
 
 /// Stop before the lease can lapse: past three quarters of its TTL with
@@ -2167,10 +2313,13 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
             StepReturn::Continue
         };
     }
+    if leased(s) {
+        renew(s, t);
+    }
     if s.phase != P_FAILED {
         pump(s, t);
     }
-    if s.phase == P_READY {
+    if leased(s) {
         lease_guard(s, t);
     }
     if s.phase == P_READY || s.phase == P_FAILED {

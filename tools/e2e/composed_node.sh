@@ -7,6 +7,13 @@
 # Both halves are covered on their own — the surface by host tests, the
 # plane by the load gate — and neither covers the join.
 #
+# A probe also writes through the `storage.namespace` contract, the way
+# a module beside the router does, and has to read its writes back.
+#
+# The graph then runs again over what the first run left. The router
+# keeps no log of its own, so what it knows the second time came from the
+# group's: the last image its first run wrote, and the commits after it.
+#
 # Two properties are gated, and they are different claims:
 #
 #   plane:   proposed == committed + aborted
@@ -20,7 +27,7 @@
 # second, and its caller waits forever on a reply that will not come.
 #
 # Offered load beyond the surface's binding capacity (256 slots in a
-# module build) is expected to come back as refusals: the plane commits
+# module build, the probe's few among them) is expected to come back as refusals: the plane commits
 # the proposal, the arena has no room for it, and the surface says so.
 # That is the behaviour to want under overload, and conservation is
 # what makes it trustworthy — refusing is only correct if the caller is
@@ -53,7 +60,7 @@ mkdir -p target
 # A run must start from an empty substrate. Replayed entries would
 # re-apply every binding, and the fresh requests would then come back
 # as duplicates — a graph in perfect health reporting total refusal.
-rm -rf wal "$PROPOSER_WAL" "$LOG"
+rm -rf wal raft "$PROPOSER_WAL" "$LOG"
 
 PORT=$(free_port)
 sed -e "s|      total: .*|      total: $TOTAL|" \
@@ -74,6 +81,7 @@ hex() { printf '%d' "0x${1:-0}"; }
 # config error reads as a gate that printed one line and stopped.
 last_lg() { grep -o '\[loam-lg\][^"]*' "$LOG" 2>/dev/null | tail -1 || true; }
 last_tp() { grep -o '\[loam-tp\][^"]*' "$LOG" 2>/dev/null | tail -1 || true; }
+last_ns() { grep -o '\[ns\] p=[^"]*' "$1" 2>/dev/null | tail -1 || true; }
 last_mp() { grep -o '\[loam-mp\][^"]*' "$LOG" 2>/dev/null | tail -1 || true; }
 
 timeout "$RUN_SECONDS" fluxor run "$RENDERED" > "$LOG" 2>&1 &
@@ -85,6 +93,7 @@ reap() { reap_graph "loam_composed_node" "$runner"; }
 trap reap EXIT
 
 stalled=0
+settled=""
 deadline=$((SECONDS + RUN_SECONDS))
 while [ "$SECONDS" -lt "$deadline" ]; do
   sleep 2
@@ -93,8 +102,13 @@ while [ "$SECONDS" -lt "$deadline" ]; do
   e=$(hex "$(sed -n 's/.*E=\([0-9a-f]*\).*/\1/p' <<<"$lg")")
   c=$(hex "$(sed -n 's/.*C=\([0-9a-f]*\).*/\1/p' <<<"$tp")")
   a=$(hex "$(sed -n 's/.*A=\([0-9a-f]*\).*/\1/p' <<<"$tp")")
-  if [ "$e" -ge "$TOTAL" ] && [ $((c + a)) -ge "$e" ]; then
-    break
+  if [ "$e" -ge "$TOTAL" ] && [ $((c + a)) -ge "$e" ] \
+    && grep -q '\[ns_e2e\] \(PASS\|FAIL\)' "$LOG"; then
+    # Settled. The plane reports on a beat of its own, so its last line
+    # is of this state only once another has followed.
+    beats=$(grep -c '\[loam-mp\]' "$LOG" || true)
+    [ -n "$settled" ] || settled=$beats
+    [ "$beats" -gt "$settled" ] && break
   fi
   kill -0 "$runner" 2>/dev/null || break
   if graph_stalled "$LOG"; then
@@ -167,9 +181,52 @@ if [ $((committed + aborted)) -ne "$proposed" ]; then
   fail=1
 fi
 
+if ! grep -q '\[ns_e2e\] PASS' "$LOG"; then
+  echo "[composed] FAILED: a BIND, RENAME or DELETE through the contract: \
+$(grep -o '\[ns_e2e\].*' "$LOG" | tail -1)" >&2
+  fail=1
+fi
+
 if [ "$fail" -ne 0 ]; then
   echo "[composed] see $LOG" >&2
   exit 1
 fi
 
-echo "[composed] OK — every request answered, every proposal resolved"
+# ── The same node again, over the log and the images it left ───────
+if ! ls wal/p0000_*.snap >/dev/null 2>&1; then
+  echo "[composed] FAILED: the group's log was never imaged" >&2
+  exit 1
+fi
+if [ -e wal/p0000_00000001.seg ]; then
+  echo "[composed] FAILED: the log still holds its first segment; an image" >&2
+  echo "[composed]   was written and nothing was trimmed behind it" >&2
+  exit 1
+fi
+AGAIN="target/loam_composed_node_again.log"
+rm -f "$AGAIN"
+# Nothing is offered this time: what the router holds is what it was given.
+sed -i -e "s|      warmup_ticks: .*|      warmup_ticks: 100000000|" "$RENDERED"
+timeout "$RUN_SECONDS" fluxor run "$RENDERED" > "$AGAIN" 2>&1 &
+runner=$!
+trap reap EXIT
+deadline=$((SECONDS + RUN_SECONDS))
+images=0
+while [ "$SECONDS" -lt "$deadline" ]; do
+  sleep 2
+  images=$(hex "$(sed -n 's/.* m=\([0-9a-f]*\).*/\1/p' <<<"$(last_ns "$AGAIN")")")
+  if [ "$images" -gt 0 ] && grep -q '\[ns_e2e\] PASS' "$AGAIN"; then
+    break
+  fi
+  kill -0 "$runner" 2>/dev/null || break
+done
+reap
+trap - EXIT
+reason=$(graph_fault_reason "$AGAIN")
+if [ -n "$reason" ] || [ "$images" -eq 0 ] || ! grep -q '\[ns_e2e\] PASS' "$AGAIN"; then
+  echo "[composed] FAILED: after a restart: ${reason:-images=$images, \
+$(grep -o '\[ns_e2e\].*' "$AGAIN" | tail -1)} — see $AGAIN" >&2
+  exit 1
+fi
+echo "[composed] restart: $(last_ns "$AGAIN")"
+
+echo "[composed] OK — every request answered, every proposal resolved, state back from the image"

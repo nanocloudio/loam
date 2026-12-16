@@ -58,7 +58,7 @@ pub mod body;
 /// Tag 0 is reserved; `0xFF` is the TLV end marker.
 mod params_def {
     use super::body::{ModuleState, WAL_PATH_BUF};
-    use super::p_u32;
+    use super::{p_u16, p_u32};
 
     fluxor_rt::define_params! {
         ModuleState;
@@ -76,6 +76,10 @@ mod params_def {
         // takes the register's default, `NAMESPACE_SUB_QUOTA`.
         2, sub_quota, u32, 0
             => |s, d, len| { s.sub_quota = p_u32(d, len, 0, 0); };
+        // How many partitions the metadata plane hosts, as its
+        // `raft_metadata_client` is told. Judged by `set_partitions`.
+        3, partitions, u16, 1
+            => |s, d, len| { s.partitions = p_u16(d, len, 0, 1); };
     }
 }
 
@@ -120,7 +124,13 @@ pub unsafe extern "C" fn module_new(
         // body stays in direct-apply mode.
         let metadata_ops = dev_channel_port(&*sys, 1, 1);
         let committed = dev_channel_port(&*sys, 0, 1);
+        let snapshot_parts = dev_channel_port(&*sys, 1, 3);
+        let partitions = (*(state_ptr as *const body::ModuleState)).partitions;
         body::set_replication_channels(state_ptr, metadata_ops, committed);
+        let rc = body::set_partitions(state_ptr, partitions, snapshot_parts);
+        if rc != 0 {
+            return rc;
+        }
 
         // If a wal path was set, arm the boot that opens + replays it.
         // Nothing is asked of the provider here: no `fs` call waits on
@@ -138,7 +148,54 @@ pub unsafe extern "C" fn module_new(
 #[no_mangle]
 #[link_section = ".text.module_step"]
 pub unsafe extern "C" fn module_step(state_ptr: *mut u8) -> StepReturn {
-    unsafe { body::module_step_impl(state_ptr) }
+    unsafe {
+        let rc = body::module_step_impl(state_ptr);
+        let s = &*(state_ptr as *const body::ModuleState);
+        if s.ticks & 0x7FF == 0 && s.replicated != 0 && !s.syscalls.is_null() {
+            heartbeat(s);
+        }
+        rc
+    }
+}
+
+/// Where each partition's state is in the group's log, one a beat: the
+/// partition, its position, whether it answers reads, then records applied
+/// and refused, captures written and images put in place. Replicas at one
+/// position have applied the same log.
+unsafe fn heartbeat(s: &body::ModuleState) {
+    const HEX: [u8; 16] = *b"0123456789abcdef";
+    let beat = (s.ticks >> 11) as usize;
+    let Some(p) = s
+        .parts
+        .iter()
+        .take(s.partitions as usize)
+        .nth(beat & (body::NS_PARTITIONS - 1))
+    else {
+        return;
+    };
+    let at = beat & (body::NS_PARTITIONS - 1);
+    let mut m =
+        *b"[ns] p=00000000 i=00000000 r=00000000 a=00000000 e=00000000 s=00000000 m=00000000";
+    let mut pos = 7usize;
+    for v in [
+        at as u32,
+        p.index as u32,
+        u32::from(p.serving()),
+        s.ops_applied,
+        s.apply_errors,
+        s.captures,
+        s.images,
+    ] {
+        let mut n = v;
+        let mut i = pos + 8;
+        while i > pos {
+            i -= 1;
+            m[i] = HEX[(n & 0xF) as usize];
+            n >>= 4;
+        }
+        pos += 11;
+    }
+    dev_log(&*s.syscalls, 3, m.as_ptr(), m.len());
 }
 
 // ── storage.namespace provider exports ─────────────────────────────

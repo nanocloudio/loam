@@ -71,8 +71,9 @@ pub struct ModuleState {
     ticks: u32,
     buf: [u8; 4400],
     /// Reassembly for `metadata_results`. The plane can answer with
-    /// several records in one read — a replay marker, a refusal and a
-    /// commit can all land together — and a read can end mid-record.
+    /// several records in one read — its own boot record's commit, a
+    /// refusal and a bind's can all land together — and a read can end
+    /// mid-record.
     asm: [u8; 4400],
     asm_len: usize,
     /// The verdict, re-emitted on a cadence once reached. A one-shot
@@ -149,6 +150,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     &mut s.buf,
                     wire::PLANE_NAMESPACE,
                     0,
+                    0,
                     &inner[..inner_len],
                 ) {
                     Ok(n) => n,
@@ -171,6 +173,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     if let Ok(n) = wire::encode_propose(
                         &mut s.buf,
                         wire::PLANE_NAMESPACE,
+                        0,
                         0,
                         &inner[..inner_len],
                     ) {
@@ -197,15 +200,17 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 while let Ok(Some(len)) = wire::record_len(&s.asm[off..s.asm_len]) {
                     let rec_start = off;
                     off += len;
-                    match s.asm[rec_start] {
-                        // Lifecycle marker, and a refusal the plane is
-                        // entitled to make before its WAL is open. A
-                        // probe that treats either as failure reports
-                        // flakiness — it re-proposes and waits instead.
-                        wire::OP_REPLAY_DRAINED | wire::OP_ABORTED => continue,
-                        _ => {}
+                    // A refusal the plane is entitled to make before its
+                    // WAL is open. A probe that treats it as failure
+                    // reports flakiness — it re-proposes and waits
+                    // instead.
+                    if s.asm[rec_start] == wire::OP_ABORTED {
+                        continue;
                     }
                     match wire::decode_committed(&s.asm[rec_start..rec_start + len]) {
+                        // The stream is the whole log's: every node's
+                        // commits, and the plane's own boot records.
+                        Ok(c) if !c.head.own() || c.head.plane != wire::PLANE_NAMESPACE => {}
                         // A commit the plane can substantiate: the
                         // proof carries a log position, not just an
                         // opcode saying the word "committed".
@@ -246,11 +251,18 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
             // Verdict reached: repeat it on a cadence so it is
             // observable whenever the transport came up.
-            2 if s.ticks & 0x1FF == 0 => match s.verdict {
-                1 => dev_log(sys, 3, b"[meta_e2e] PASS".as_ptr(), 15),
-                2 => dev_log(sys, 3, b"[meta_e2e] FAIL mismatch".as_ptr(), 24),
-                _ => dev_log(sys, 3, b"[meta_e2e] FAIL timeout".as_ptr(), 23),
-            },
+            // The stream goes on being taken: the plane hands over every
+            // commit or none, so a reader that stops holds it up.
+            2 => {
+                while (sys.channel_read)(s.results_in, s.asm.as_mut_ptr(), s.asm.len()) > 0 {}
+                if s.ticks & 0x1FF == 0 {
+                    match s.verdict {
+                        1 => dev_log(sys, 3, b"[meta_e2e] PASS".as_ptr(), 15),
+                        2 => dev_log(sys, 3, b"[meta_e2e] FAIL mismatch".as_ptr(), 24),
+                        _ => dev_log(sys, 3, b"[meta_e2e] FAIL timeout".as_ptr(), 23),
+                    };
+                }
+            }
             _ => {}
         }
         StepReturn::Continue

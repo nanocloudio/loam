@@ -26,12 +26,15 @@
 //          success).
 //   - GET: GET(K_i) fanned to all ranked targets; the body is
 //          reconstructed and served as soon as any k shards
-//          arrive. More than m failures → upstream NAK. One GET
+//          arrive. Fewer than k still possible → upstream NAK; a
+//          shard that is not the one asked for counts as a failure.
+//          It is NOT_FOUND only when more than m members said so. One GET
 //          reassembly is in flight at a time (the shard buffer is
 //          the arena's big allocation); a second concurrent GET
 //          NAKs ERR_IO and the client retries.
-//   - HEAD: walk the ranked targets serially, GET one shard, and
-//          answer from its header's body_len.
+//   - HEAD: walk the ranked targets serially, members that are
+//          quiet last, GET one shard, and answer from its header's
+//          body_len.
 //   - DELETE: fan DELETE(K_i) to every ranked target; existed is
 //          the OR of the replies, NAK only if every target failed.
 //
@@ -84,15 +87,28 @@ pub struct JoinSlot {
     pub ack: u8,
     pub fail: u8,
     pub existed: u8, // DELETE OR-accumulator
-    pub attempt: u8, // HEAD serial walk cursor
     pub target_count: u8,
-    pub last_errno: u8,
-    pub saw_not_found: u8,
+    pub last_errno: u8, // the last failure that was not NOT_FOUND
+    pub not_found: u8,  // members that said NOT_FOUND
     pub gen: u16,
+    pub asked: u16, // HEAD: ranked indices asked
     /// The correlation id of the upstream request this join answers.
     pub up_cid: u32,
     pub targets: [u8; MAX_FLEET],
     pub digest: [u8; super::body_wire::DIGEST_LEN],
+}
+
+impl JoinSlot {
+    /// Count a member's failure; `errno` is what it said, 0 for an answer
+    /// that was no refusal and no use.
+    fn failed(&mut self, errno: u8) {
+        self.fail = self.fail.wrapping_add(1);
+        match errno {
+            super::body_wire::ERR_NOT_FOUND => self.not_found = self.not_found.wrapping_add(1),
+            0 => self.last_errno = super::body_wire::ERR_IO,
+            e => self.last_errno = e,
+        }
+    }
 }
 
 /// The single in-flight reassembly. Owns the big shard buffer;
@@ -290,11 +306,11 @@ unsafe fn alloc_join(s: &mut ModuleState) -> Option<u16> {
                 ack: 0,
                 fail: 0,
                 existed: 0,
-                attempt: 0,
                 target_count: 0,
                 last_errno: 0,
-                saw_not_found: 0,
+                not_found: 0,
                 gen,
+                asked: 0,
                 up_cid,
                 targets: [0u8; MAX_FLEET],
                 digest: [0u8; super::body_wire::DIGEST_LEN],
@@ -676,45 +692,39 @@ unsafe fn handle_get(s: &mut ModuleState, syscalls: &super::SyscallTable, bytes:
             gen,
             1 + super::body_wire::DIGEST_LEN,
         ) {
-            s.joins[join_idx as usize].fail = s.joins[join_idx as usize].fail.wrapping_add(1);
+            s.joins[join_idx as usize].failed(super::body_wire::ERR_IO);
         }
     }
-    let j = s.joins[join_idx as usize];
-    if j.fail > s.ec_m {
-        resolve_get_failure(s, join_idx);
-    }
+    assembly_settle(s, syscalls, join_idx);
 }
 
-/// A GET join can no longer reach k shards — NAK upstream and
-/// release the assembly.
-unsafe fn resolve_get_failure(s: &mut ModuleState, join_idx: u16) {
-    let up_cid = s.joins[join_idx as usize].up_cid;
+/// A read of this body failed at every member that could have served it:
+/// NAK upstream and free the join. NOT_FOUND only once more shards are
+/// known missing than parity covers; short of that the members that could
+/// not answer may hold the body.
+unsafe fn nak_read(s: &mut ModuleState, join_idx: u16) {
     let j = s.joins[join_idx as usize];
-    let errno = if j.saw_not_found != 0 {
+    let errno = if j.not_found > s.ec_m {
         super::body_wire::ERR_NOT_FOUND
     } else if j.last_errno != 0 {
         j.last_errno
     } else {
         super::body_wire::ERR_IO
     };
-    emit_nak(s, up_cid, errno);
+    emit_nak(s, j.up_cid, errno);
     free_join(s, join_idx);
-    s.assembly.busy = 0;
     s.upstream_naked = s.upstream_naked.wrapping_add(1);
 }
 
-/// A shard blob arrived for the live assembly. Returns true when
-/// the body was served (assembly released).
+/// Land the shard blob a member answered with, if it is the one asked for.
+/// False for any other: the member has answered, and gave nothing usable.
 unsafe fn assembly_take_shard(
     s: &mut ModuleState,
-    syscalls: &super::SyscallTable,
     join_idx: u16,
     from_target: u8,
     resp: &[u8],
 ) -> bool {
-    let up_cid = s.joins[join_idx as usize].up_cid;
     let (k, m) = (s.ec_k, s.ec_m);
-    let total = k as usize + m as usize;
     // Which shard index is this target responsible for?
     let j = &s.joins[join_idx as usize];
     let mut idx: Option<usize> = None;
@@ -724,26 +734,14 @@ unsafe fn assembly_take_shard(
             break;
         }
     }
-    let idx = match idx {
-        Some(i) => i,
-        None => {
-            s.apply_errors = s.apply_errors.wrapping_add(1);
-            return false;
-        }
+    let Some(idx) = idx else {
+        return false;
     };
-    let blob = match super::body_wire::decode_get_resp(resp) {
-        Ok(b) => b,
-        Err(_) => {
-            s.apply_errors = s.apply_errors.wrapping_add(1);
-            return false;
-        }
+    let Ok(blob) = super::body_wire::decode_get_resp(resp) else {
+        return false;
     };
-    let hdr = match super::ec_wire::decode_shard_header(blob) {
-        Ok(h) => h,
-        Err(_) => {
-            s.apply_errors = s.apply_errors.wrapping_add(1);
-            return false;
-        }
+    let Ok(hdr) = super::ec_wire::decode_shard_header(blob) else {
+        return false;
     };
     // The blob must be shard `idx` of THIS body with THIS geometry.
     if hdr.body_digest != s.assembly.digest
@@ -752,41 +750,74 @@ unsafe fn assembly_take_shard(
         || hdr.m != m
         || hdr.shard_len as usize > SHARD_SLOT
         || hdr.shard_len == 0
+        || (hdr.body_len as usize) > super::body_wire::MAX_BODY
+        || (hdr.body_len as usize) > k as usize * hdr.shard_len as usize
     {
-        s.apply_errors = s.apply_errors.wrapping_add(1);
         return false;
     }
-    if s.assembly.shard_len == 0 {
-        if (hdr.body_len as usize) > super::body_wire::MAX_BODY
-            || (hdr.body_len as usize) > k as usize * hdr.shard_len as usize
-        {
-            s.apply_errors = s.apply_errors.wrapping_add(1);
-            return false;
-        }
-        s.assembly.shard_len = hdr.shard_len;
-        s.assembly.body_len = hdr.body_len;
-    } else if hdr.shard_len != s.assembly.shard_len || hdr.body_len != s.assembly.body_len {
-        s.apply_errors = s.apply_errors.wrapping_add(1);
+    let first = s.assembly.shard_len == 0;
+    if !first && (hdr.shard_len != s.assembly.shard_len || hdr.body_len != s.assembly.body_len) {
         return false;
     }
-    let payload = match super::ec_wire::shard_payload(blob) {
-        Ok(p) => p,
-        Err(_) => {
-            s.apply_errors = s.apply_errors.wrapping_add(1);
-            return false;
-        }
+    let Ok(payload) = super::ec_wire::shard_payload(blob) else {
+        return false;
     };
+    s.assembly.shard_len = hdr.shard_len;
+    s.assembly.body_len = hdr.body_len;
     // Land the payload at the fixed stride; compaction to the
     // tight stride happens once at reconstruct time.
     let dst = idx * SHARD_SLOT;
     s.assembly.shards[dst..dst + payload.len()].copy_from_slice(payload);
     s.assembly.present_mask |= 1u32 << idx;
+    true
+}
 
-    if (s.assembly.present_mask.count_ones() as usize) < k as usize {
-        return false;
+/// Count a member's answer to the join the assembly serves.
+unsafe fn assembly_answer(
+    s: &mut ModuleState,
+    syscalls: &super::SyscallTable,
+    join_idx: u16,
+    from_target: u8,
+    resp_op: u8,
+    nak_errno: u8,
+    resp: &[u8],
+) {
+    if resp_op == super::body_wire::OP_GET && assembly_take_shard(s, join_idx, from_target, resp) {
+        s.joins[join_idx as usize].ack = s.joins[join_idx as usize].ack.wrapping_add(1);
+    } else {
+        if resp_op == super::body_wire::OP_GET {
+            s.apply_errors = s.apply_errors.wrapping_add(1);
+        }
+        s.joins[join_idx as usize].failed(nak_errno);
     }
+    assembly_settle(s, syscalls, join_idx);
+}
 
-    // Enough shards: compact SHARD_SLOT stride → shard_len stride.
+/// Finish the assembly once its outcome is decided: with k shards in hand,
+/// or with too few still to come. Every send and every answer of a client
+/// GET or a scrub fetch ends here, so neither can hold the assembly past
+/// the last answer it awaits.
+unsafe fn assembly_settle(s: &mut ModuleState, syscalls: &super::SyscallTable, join_idx: u16) {
+    let j = s.joins[join_idx as usize];
+    let present = s.assembly.present_mask.count_ones() as usize;
+    let outstanding = j.need.saturating_sub(j.ack.wrapping_add(j.fail)) as usize;
+    if present >= s.ec_k as usize {
+        if assembly_rebuild(s) {
+            assembly_serve(s, syscalls, join_idx);
+        } else {
+            assembly_failed(s, syscalls, join_idx);
+        }
+    } else if present + outstanding < s.ec_k as usize {
+        assembly_failed(s, syscalls, join_idx);
+    }
+}
+
+/// Rebuild the body from the k shards in hand. True when it hashes back to
+/// the digest asked for: nothing else is served or re-written.
+fn assembly_rebuild(s: &mut ModuleState) -> bool {
+    let (k, m) = (s.ec_k, s.ec_m);
+    let total = k as usize + m as usize;
+    // Compact SHARD_SLOT stride → shard_len stride.
     // Byte loop rather than copy_within: dst < src throughout (the
     // tight stride only ever moves shards left), and copy_within's
     // internal asserts would drag core's panic formatting into the
@@ -802,7 +833,6 @@ unsafe fn assembly_take_shard(
         }
     }
     let needed_reconstruct = s.assembly.present_mask & ((1u32 << k) - 1) != (1u32 << k) - 1;
-    let internal = s.assembly.internal != 0;
     if super::ec::reconstruct(
         &mut s.assembly.shards[..total * shard_len],
         shard_len,
@@ -812,49 +842,56 @@ unsafe fn assembly_take_shard(
     )
     .is_err()
     {
-        if internal {
-            scrub_fetch_failed(s, syscalls, join_idx);
-        } else {
-            resolve_get_failure(s, join_idx);
-        }
-        return true;
+        return false;
     }
     if needed_reconstruct {
         s.reconstructions = s.reconstructions.wrapping_add(1);
     }
-    // Verify end to end: the reconstruction must hash back to the
-    // digest before anything is served or re-written.
-    let body_len = s.assembly.body_len as usize;
     let mut hasher = super::sha256::Sha256::new();
-    hasher.update(&s.assembly.shards[..body_len]);
-    if hasher.finalize() != s.assembly.digest {
-        if internal {
-            scrub_fetch_failed(s, syscalls, join_idx);
-        } else {
-            resolve_get_failure(s, join_idx);
-        }
-        return true;
-    }
-    if internal {
+    hasher.update(&s.assembly.shards[..s.assembly.body_len as usize]);
+    hasher.finalize() == s.assembly.digest
+}
+
+/// Hand the rebuilt body to whoever asked, and release the assembly.
+unsafe fn assembly_serve(s: &mut ModuleState, syscalls: &super::SyscallTable, join_idx: u16) {
+    let up_cid = s.joins[join_idx as usize].up_cid;
+    free_join(s, join_idx);
+    if s.assembly.internal != 0 {
         // Scrub fetch complete: re-encode every missing shard and
         // PUT_KEYED it to its ranked home.
-        free_join(s, join_idx);
         scrub_dispatch_repairs_from_assembly(s, syscalls);
-        s.assembly.busy = 0;
-        s.assembly.internal = 0;
+        assembly_release(s);
         scrub_next_key(s, syscalls);
-        return true;
+        return;
     }
+    let body_len = s.assembly.body_len as usize;
     s.scratch[0] = super::body_wire::OP_GET;
     s.scratch[1..5].copy_from_slice(&(body_len as u32).to_le_bytes());
     s.scratch[5..5 + body_len].copy_from_slice(&s.assembly.shards[..body_len]);
     if !s.up_tx.push(up_cid, &s.scratch[..5 + body_len]) {
         s.apply_errors = s.apply_errors.wrapping_add(1);
     }
-    free_join(s, join_idx);
-    s.assembly.busy = 0;
+    assembly_release(s);
     s.upstream_acked = s.upstream_acked.wrapping_add(1);
-    true
+}
+
+/// The body cannot be rebuilt: say so to whoever asked, and release the
+/// assembly. A scrub gives the body up until a later round.
+unsafe fn assembly_failed(s: &mut ModuleState, syscalls: &super::SyscallTable, join_idx: u16) {
+    let internal = s.assembly.internal != 0;
+    assembly_release(s);
+    if internal {
+        free_join(s, join_idx);
+        s.scrub_lost = s.scrub_lost.wrapping_add(1);
+        scrub_next_key(s, syscalls);
+    } else {
+        nak_read(s, join_idx);
+    }
+}
+
+fn assembly_release(s: &mut ModuleState) {
+    s.assembly.busy = 0;
+    s.assembly.internal = 0;
 }
 
 // ── HEAD ───────────────────────────────────────────────────────────
@@ -890,52 +927,49 @@ unsafe fn handle_head(s: &mut ModuleState, syscalls: &super::SyscallTable, bytes
     advance_head(s, syscalls, join_idx);
 }
 
-/// Serially walk the ranked targets asking each for its shard;
+/// The next ranked target a HEAD has not asked, one that is answering
+/// before one that is quiet: a silent member is not waited out while
+/// another can answer.
+fn next_head_target(s: &ModuleState, j: &JoinSlot) -> Option<u8> {
+    let mut quiet = None;
+    for i in 0..j.target_count {
+        if j.asked & (1u16 << i) != 0 {
+            continue;
+        }
+        if !s.members.is_quiet(j.targets[i as usize]) {
+            return Some(i);
+        }
+        if quiet.is_none() {
+            quiet = Some(i);
+        }
+    }
+    quiet
+}
+
+/// Ask the ranked targets for their shards one at a time;
 /// the first blob that arrives answers the HEAD from its header.
 unsafe fn advance_head(s: &mut ModuleState, syscalls: &super::SyscallTable, join_idx: u16) {
-    let up_cid = s.joins[join_idx as usize].up_cid;
     loop {
-        let (digest, attempt, target_count, gen, last_errno, saw_nf) = {
-            let j = &s.joins[join_idx as usize];
-            (
-                j.digest,
-                j.attempt,
-                j.target_count,
-                j.gen,
-                j.last_errno,
-                j.saw_not_found,
-            )
-        };
-        if attempt >= target_count {
-            let errno = if saw_nf != 0 {
-                super::body_wire::ERR_NOT_FOUND
-            } else if last_errno != 0 {
-                last_errno
-            } else {
-                super::body_wire::ERR_IO
-            };
-            emit_nak(s, up_cid, errno);
-            free_join(s, join_idx);
-            s.upstream_naked = s.upstream_naked.wrapping_add(1);
+        let j = s.joins[join_idx as usize];
+        let Some(i) = next_head_target(s, &j) else {
+            nak_read(s, join_idx);
             return;
-        }
-        let member = s.joins[join_idx as usize].targets[attempt as usize];
-        let key = super::ec_wire::derive_shard_key(&digest, attempt);
+        };
+        s.joins[join_idx as usize].asked |= 1u16 << i;
+        let key = super::ec_wire::derive_shard_key(&j.digest, i);
         s.scratch[0] = super::body_wire::OP_GET;
         s.scratch[1..1 + super::body_wire::DIGEST_LEN].copy_from_slice(&key);
         if dispatch_to_target(
             s,
             syscalls,
-            member,
+            j.targets[i as usize],
             join_idx,
-            gen,
+            j.gen,
             1 + super::body_wire::DIGEST_LEN,
         ) {
             return;
         }
-        let j = &mut s.joins[join_idx as usize];
-        j.last_errno = super::body_wire::ERR_IO;
-        j.attempt = j.attempt.wrapping_add(1);
+        s.joins[join_idx as usize].failed(super::body_wire::ERR_IO);
     }
 }
 
@@ -1036,59 +1070,30 @@ unsafe fn apply_join_response(
                 s.upstream_acked = s.upstream_acked.wrapping_add(1);
             }
         }
-        KIND_GET => {
-            if resp_op == super::body_wire::OP_GET {
-                let _ = assembly_take_shard(s, syscalls, join_idx, from_target, resp);
-            } else {
-                {
-                    let j = &mut s.joins[join_idx as usize];
-                    j.fail = j.fail.wrapping_add(1);
-                    if nak_errno == super::body_wire::ERR_NOT_FOUND {
-                        j.saw_not_found = 1;
-                    } else if nak_errno != 0 {
-                        j.last_errno = nak_errno;
-                    }
-                }
-                if s.joins[join_idx as usize].fail > s.ec_m {
-                    resolve_get_failure(s, join_idx);
-                }
-            }
+        KIND_GET | KIND_SCRUB_FETCH => {
+            assembly_answer(s, syscalls, join_idx, from_target, resp_op, nak_errno, resp);
         }
         KIND_HEAD => {
-            if resp_op == super::body_wire::OP_GET {
-                let served = super::body_wire::decode_get_resp(resp)
+            let body_len = if resp_op == super::body_wire::OP_GET {
+                super::body_wire::decode_get_resp(resp)
                     .ok()
                     .and_then(|blob| super::ec_wire::decode_shard_header(blob).ok())
-                    .map(|hdr| {
-                        let mut out = [0u8; 16];
-                        if let Ok(n) =
-                            super::body_wire::encode_head_resp(&mut out, hdr.body_len as u64)
-                        {
-                            emit(s, up_cid, &out[..n]);
-                        }
-                    })
-                    .is_some();
-                if served {
-                    free_join(s, join_idx);
-                    s.upstream_acked = s.upstream_acked.wrapping_add(1);
-                } else {
-                    let j = &mut s.joins[join_idx as usize];
-                    j.last_errno = super::body_wire::ERR_IO;
-                    j.attempt = j.attempt.wrapping_add(1);
-                    advance_head(s, syscalls, join_idx);
-                }
+                    .filter(|h| h.body_digest == s.joins[join_idx as usize].digest)
+                    .map(|h| h.body_len)
             } else {
-                {
-                    let j = &mut s.joins[join_idx as usize];
-                    if nak_errno == super::body_wire::ERR_NOT_FOUND {
-                        j.saw_not_found = 1;
-                    } else if nak_errno != 0 {
-                        j.last_errno = nak_errno;
-                    }
-                    j.attempt = j.attempt.wrapping_add(1);
-                }
+                None
+            };
+            let Some(body_len) = body_len else {
+                s.joins[join_idx as usize].failed(nak_errno);
                 advance_head(s, syscalls, join_idx);
+                return;
+            };
+            let mut out = [0u8; 16];
+            if let Ok(n) = super::body_wire::encode_head_resp(&mut out, u64::from(body_len)) {
+                emit(s, up_cid, &out[..n]);
             }
+            free_join(s, join_idx);
+            s.upstream_acked = s.upstream_acked.wrapping_add(1);
         }
         KIND_DELETE => {
             {
@@ -1177,18 +1182,6 @@ unsafe fn apply_join_response(
                 scrub_probe_resolve(s, syscalls);
             }
         }
-        KIND_SCRUB_FETCH => {
-            if resp_op == super::body_wire::OP_GET {
-                let done = assembly_take_shard(s, syscalls, join_idx, from_target, resp);
-                if !done {
-                    s.joins[join_idx as usize].ack = s.joins[join_idx as usize].ack.wrapping_add(1);
-                    scrub_fetch_check(s, syscalls, join_idx);
-                }
-            } else {
-                s.joins[join_idx as usize].fail = s.joins[join_idx as usize].fail.wrapping_add(1);
-                scrub_fetch_check(s, syscalls, join_idx);
-            }
-        }
         KIND_SCRUB_REPAIR => {
             if resp_op == super::body_wire::OP_PUT_KEYED {
                 s.scrub_repairs_ok = s.scrub_repairs_ok.wrapping_add(1);
@@ -1204,21 +1197,6 @@ unsafe fn apply_join_response(
             free_join(s, join_idx);
             s.apply_errors = s.apply_errors.wrapping_add(1);
         }
-    }
-}
-
-/// After each scrub-fetch response: can the assembly still reach
-/// k shards? If not, give the body up now instead of waiting.
-unsafe fn scrub_fetch_check(s: &mut ModuleState, syscalls: &super::SyscallTable, join_idx: u16) {
-    let j = s.joins[join_idx as usize];
-    if j.in_use == 0 {
-        return;
-    }
-    let responded = j.ack.wrapping_add(j.fail);
-    let outstanding = j.need.saturating_sub(responded) as usize;
-    let present = s.assembly.present_mask.count_ones() as usize;
-    if present + outstanding < s.ec_k as usize {
-        scrub_fetch_failed(s, syscalls, join_idx);
     }
 }
 
@@ -1529,19 +1507,7 @@ unsafe fn scrub_probe_resolve(s: &mut ModuleState, syscalls: &super::SyscallTabl
         }
     }
     s.joins[join_idx as usize].need = dispatched;
-    if 1 + (dispatched as usize) < s.ec_k as usize {
-        scrub_fetch_failed(s, syscalls, join_idx);
-    }
-}
-
-/// The scrub fetch can't reach k shards — give this body up for
-/// now; a later round retries.
-unsafe fn scrub_fetch_failed(s: &mut ModuleState, syscalls: &super::SyscallTable, join_idx: u16) {
-    free_join(s, join_idx);
-    s.assembly.busy = 0;
-    s.assembly.internal = 0;
-    s.scrub_lost = s.scrub_lost.wrapping_add(1);
-    scrub_next_key(s, syscalls);
+    assembly_settle(s, syscalls, join_idx);
 }
 
 /// Re-encode every shard in `scrub_repair_mask` from the (fully

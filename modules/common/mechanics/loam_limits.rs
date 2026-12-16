@@ -258,6 +258,36 @@ pub const NAMESPACE_SLOTS: usize = if MINIMAL {
 /// from the graph's declared demand, not from a table this file sizes.
 pub const NAMESPACE_SUB_QUOTA: usize = 256;
 
+/// Partitions of the metadata plane one `namespace_router` instance holds:
+/// each is a log of its own, with its own leases and reservations. A count
+/// past it is refused at construction, so a graph that asks for more names
+/// a wider profile or runs a second instance.
+pub const NAMESPACE_PARTITIONS: usize = if MINIMAL {
+    1
+} else if CONSTRAINED {
+    4
+} else {
+    16
+};
+
+/// Requests one `namespace_router` instance has proposed and not yet
+/// answered. Answers go out in the order the requests came, so this is also
+/// how many wait behind the slowest. Past it a request stays in its channel.
+pub const NAMESPACE_INFLIGHT: usize = if SERVER {
+    1024
+} else if CONSTRAINED {
+    64
+} else {
+    256
+};
+
+/// How long a deletion reservation outlives the stamp it was taken at. A
+/// sweep holds one for seconds; a node that stops while holding one would
+/// otherwise refuse every volume flush until it came back. Judged against
+/// the stamps records carry, so it allows for the clocks of two nodes
+/// disagreeing, and a sweep gives up on its own at half of it.
+pub const GC_RESERVE_TTL_MS: u64 = 600_000;
+
 /// Object descriptor slots per `object_index` instance.
 pub const OBJECT_SLOTS: usize = if MINIMAL {
     64
@@ -373,8 +403,12 @@ pub const ROUTER_MEMBERS: usize = if MINIMAL {
 } else if CONSTRAINED {
     4
 } else {
-    8
+    ROUTER_MEMBERS_MAX
 };
+
+/// Members a router of any profile wires. What a client on one node
+/// allows a store on another, whose profile it does not know.
+pub const ROUTER_MEMBERS_MAX: usize = 8;
 
 /// Answers a body router awaits from its members at once. Derived,
 /// not chosen: every join fans to at most every member, so the table
@@ -392,6 +426,15 @@ pub const ROUTER_PENDING: usize = ROUTER_JOINS * ROUTER_MEMBERS;
 /// any healthy round trip and inside what a client waits. A protocol
 /// commitment rather than an arena size, so not profiled.
 pub const MEMBER_DEADLINE_MS: u64 = 10_000;
+
+/// How long a body router may take to answer a request, in
+/// milliseconds: one deadline for a member to stop holding up the
+/// router, and one for each member a read falls back through.
+///
+/// Derived, so that what waits on a router always waits longer than
+/// the router waits on its members. A client giving up first would
+/// take one dead replica for a dead store.
+pub const BODY_ANSWER_MS: u64 = MEMBER_DEADLINE_MS * (ROUTER_MEMBERS_MAX as u64 + 1);
 
 /// Admin ops in flight, composed writes in flight, and streamed
 /// composed writes in flight — the three `admin_router` tables.
@@ -541,8 +584,10 @@ pub const OBJECT_LISTS: usize = if MINIMAL {
 /// asked to collect it, in milliseconds. A module that stops asking does
 /// not undo what was decided; only the answer is dropped, so the table
 /// is not held by callers that went away. Also how long a request may
-/// wait for the gate's answer before it is answered `IO_FAILED`. A protocol
-/// bound, not an arena size.
+/// wait for the gate's answer before it is answered `IO_FAILED`, a `PUT`
+/// for its caller to ask again with the bytes still owed, and a streamed
+/// commit for a plane that answers `BUSY`. The namespace surface holds a
+/// write, and its answer, as long. A protocol bound, not an arena size.
 pub const OBJECT_HOLD_MS: u64 = 60_000;
 
 /// Cooperative step budget: operations one `module_step` handles

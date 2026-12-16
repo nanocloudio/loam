@@ -938,6 +938,35 @@ impl<const N: usize> PicNamespaceState<N> {
         }
     }
 
+    /// Drop every entry whose root's hash `of` names, because something
+    /// else now holds the truth about those keys. What they last changed
+    /// at goes with them, and what replaced them has no place in this
+    /// stream, so every window from before is LOST.
+    pub fn drop_roots(&mut self, of: impl Fn(u64) -> bool) {
+        for s in self.slots.iter_mut() {
+            if s.occupied && of(s.namespace_hash) {
+                *s = BindingSlot::empty();
+            }
+        }
+        self.change_seq = self.change_seq.wrapping_add(1);
+        self.change_horizon = self.change_seq;
+    }
+
+    /// Whether `n` more keys fit, in free slots or in ones that may be
+    /// evicted.
+    pub fn room_for(&self, n: usize) -> bool {
+        let mut room = 0usize;
+        for s in self.slots.iter() {
+            if !s.occupied || (s.snapshotted != 0 && s.locked == 0) {
+                room += 1;
+                if room >= n {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn occupied_count(&self) -> usize {
         self.slots.iter().filter(|s| s.occupied).count()
     }
@@ -980,11 +1009,15 @@ impl<const N: usize> PicNamespaceState<N> {
     /// bytes — strictly greater than `after`: the compactor's merge
     /// cursor over the (unsorted) arena. O(N) per call, bounded per
     /// step.
-    pub fn min_key_above(&self, after: Option<(&[u8], &[u8])>) -> Option<usize> {
+    pub fn min_key_above(
+        &self,
+        after: Option<(&[u8], &[u8])>,
+        of: impl Fn(u64) -> bool,
+    ) -> Option<usize> {
         let mut best: Option<usize> = None;
         for i in 0..N {
             let s = &self.slots[i];
-            if !s.occupied {
+            if !s.occupied || !of(s.namespace_hash) {
                 continue;
             }
             if let Some((ar, ap)) = after {

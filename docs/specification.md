@@ -44,7 +44,7 @@ where it is stated.
   [`loam_decision_wire.rs`](../modules/common/mechanics/loam_decision_wire.rs)
   — small, identity-bearing metadata (path bindings, object
   descriptors with `content_hash`, block volume metadata, placement
-  claims), capped at `MAX_INNER` = 4 KiB per record. Body durability
+  claims), capped at `MAX_INNER` = 2038 bytes per record. Body durability
   is proved independently: by content hash
   (`Fence::ContentHashed`), by local fsync (`Fence::LocalDurable`),
   and/or by a body-provider quorum whose witness is issued by the
@@ -56,18 +56,22 @@ where it is stated.
   a 1-node "cluster," a micro-DC, and a hyperscale fleet. Cluster
   topology decides how many Raft groups and which group routes a
   decision — never what a decision looks like.
-- **PARTITION-SHARD:** Each partition is a pure shard — its own PIC
-  instances (its own bindings, object index, block volumes) and its
-  own Raft replica group. Partitions share no state, never
-  coordinate, and never see each other's decisions. The routing
+- **PARTITION-SHARD:** Each partition is a pure shard: its own Raft
+  log, and its own bindings, object index and block volumes. No
+  decision in one depends on another's state, and they are ordered
+  only within themselves. Where the partitions' modules run is a
+  capacity choice: one `namespace_router` may hold several, sharing
+  an arena but no record. The one decision that spans them, a
+  deletion reservation, is taken in each. The routing
   function `(decision identity) -> partition_id` is stable across
   runs and locality-respecting: all decisions about a single path,
   ObjectId, or volume_id route to the same partition. Horizontal
   scale is achieved by raising the partition count; the
   per-partition code is unchanged. A single-partition graph is the
-  degenerate case of this rule, not an exception to it. Status:
-  deployments today are single-partition; the multi-partition graph
-  is a design target, not wired.
+  degenerate case of this rule, not an exception to it. Status: the
+  namespace runs partitioned (`examples/linux/clustor_multi3.yaml`),
+  routed by namespace root; the object index and the block allocator
+  are single-partition.
 - **TENANT-ISOLATED:** A tenant is identified by the `ns` field
   every namespace record on
   [`loam_wire.rs`](../modules/common/mechanics/loam_wire.rs)
@@ -89,15 +93,14 @@ of them.
 | Surface | Declared by | Reached by |
 | --- | --- | --- |
 | `storage.namespace` | `namespace_router` | contract — it exports `module_provides_contract` and `module_provider_dispatch`, so fluxor's loader registers it |
-| `storage.object` | `object_index` | its ports, named in graph YAML |
-| `storage.block` | `block_allocator` | its ports, named in graph YAML |
+| `storage.object` | `object_provider` | contract, on the same terms |
+| `storage.block` | `loam_volume` | contract, on its `blocks` channel |
 | `file.data` | — | file bytes reach the body plane through `admin_router`'s composed PutFile |
 
 A surface name binds to the module that can serve it. Descriptors
 are not object bytes and volume accounting is not a block device, so
-`storage.object` and `storage.block` name modules whose shape does
-not fit them, and the port-named route is the honest one until the
-surface moves to a module that does fit.
+`object_index` and `block_allocator` declare no surface: a graph
+reaches them by their ports.
 
 Everything else is internal and advertises nothing on the mesh —
 `body_store`, `body_fanout_router`, `ec_body_router`,

@@ -11,9 +11,10 @@
 //   - Determinism: same (key, fleet) → same ordered targets.
 //   - Minimal disruption on membership change: when one member
 //     leaves, only ~1/|fleet| of objects are reassigned.
-//   - Uniform load: SHA-quality mix would be ideal, but a 64-bit
-//     FNV-1a mix is good enough for the small fleet sizes we run
-//     and stays no_std + no-syscall.
+//   - Uniform load: an FNV-1a fold of the key and member, then a
+//     final avalanche. The member is the last byte folded in, so
+//     without the avalanche two members' weights differ by little
+//     more than a constant and some members win far too often.
 //
 // All compute is bounded: O(fleet_size * log(fleet_size)) per
 // pick_targets call. With MAX_FLEET=16 that's ~64 comparisons.
@@ -213,7 +214,7 @@ impl Fleet {
     }
 }
 
-/// FNV-1a 64-bit mixed weight of (key || member_id). Used as the
+/// The avalanched FNV-1a 64-bit weight of (key || member_id). Used as the
 /// rendezvous-hash sort key. Stable across machines and across
 /// fleet membership changes — when a member leaves, the remaining
 /// members keep their relative ordering for every key.
@@ -228,7 +229,14 @@ fn weight(key: &[u8; DIGEST_LEN], member: u8) -> u64 {
         i += 1;
     }
     h ^= member as u64;
-    h.wrapping_mul(FNV_PRIME)
+    h = h.wrapping_mul(FNV_PRIME);
+    // The 64-bit avalanche (MurmurHash3's finaliser): every input bit
+    // reaches every output bit, the high ones the ranking turns on most.
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^ (h >> 33)
 }
 
 /// Pick `n` distinct fleet members for `key`, ranked by descending

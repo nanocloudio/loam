@@ -1,42 +1,74 @@
 version = "0.1.0"
 hardware_targets = ["bcm2712", "linux"]
 
-# Bridge between loam's raft_metadata_client (loam_decision_wire:
-# Propose/Committed, raw records) and a Clustor replica group
-# (3-byte-enveloped MSG_CLIENT_PROPOSAL into raft_engine.proposals;
-# MSG_COMMITTED_ENTRY from apply_pipeline.committed_entries). The loam
-# Propose record travels VERBATIM as Clustor's opaque command body, so
-# the committed entry hands back everything needed (plane, correlation
-# id, inner) to synthesize the loam Committed with a real witness epoch
-# (the Raft commit index).
+# Bridge between loam's metadata plane (raw loam_decision_wire records)
+# and a Clustor replica group. The loam `Propose` travels VERBATIM as
+# Clustor's opaque command, so the committed entry hands back everything
+# the loam `Committed` needs. One bridge serves every partition the group
+# hosts: each record names its own.
 #
 # Params:
-#   witness_quorum — quorum size reported in Committed (default 1 for a
-#                    single-node group; set to the voter count).
+#   witness_quorum — replicas a commit required, reported in Committed
+#                    (default 1 for a single-node group; the majority
+#                    of the voters otherwise, so 2 for three).
+#   group_id       — name of this replicated log, folded into every
+#                    fence's source.
+#
+# The four snapshot ports go together: wire them all, or none. Without
+# them the group's log can never be trimmed, and a replica that has missed
+# entries its peers no longer keep cannot catch up.
 
 [[ports]]
 name = "proposals"
 direction = "input"
 content_type = "OctetStream"
-# raw loam_decision_wire Propose from raft_metadata_client.clustor_requests
+# Propose records from raft_metadata_client.clustor_requests
 
 [[ports]]
 name = "commits"
 direction = "output"
 content_type = "OctetStream"
-# raw loam_decision_wire Committed to raft_metadata_client.clustor_commits
+# Committed, SnapCapture and SnapImage records, in log order, to
+# raft_metadata_client.clustor_commits
 
 [[ports]]
 name = "clustor_in"
 direction = "input"
 content_type = "OctetStream"
-# clustor-enveloped MSG_COMMITTED_ENTRY from apply_pipeline.committed_entries
+# MSG_COMMITTED_ENTRY from consensus.committed_entries
 
 [[ports]]
 name = "clustor_out"
 direction = "output"
 content_type = "OctetStream"
-# clustor-enveloped MSG_CLIENT_PROPOSAL to raft_engine.proposals
+# MSG_CLIENT_PROPOSAL, each in its partition's envelope, to
+# consensus.proposals_partitioned
+
+[[ports]]
+name = "snapshot_ctl"
+direction = "input"
+content_type = "OctetStream"
+required = false
+# durability.app_snapshot_ctl
+
+[[ports]]
+name = "snapshot_parts"
+direction = "input"
+content_type = "OctetStream"
+required = false
+# SnapPart and SnapDone records from namespace_router.snapshot_parts
+
+[[ports]]
+name = "snapshot_export"
+direction = "output"
+content_type = "OctetStream"
+# durability.app_snapshot_body
+
+[[ports]]
+name = "install_ack"
+direction = "output"
+content_type = "OctetStream"
+# durability.app_install_ack
 
 [observability]
 exempt = "in-arena state counters (ops/errors/scrub tallies) readable by the host harness; typed MSG_METRIC_SAMPLE emission is not wired yet"

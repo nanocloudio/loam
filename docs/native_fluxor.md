@@ -25,6 +25,21 @@ Three modules declare a surface, and each is the one that can answer it:
 | `object_provider` | `storage.object` | `PRESENT` `PUT` `GET` `HEAD` `RANGE_GET` `DELETE` `RETAIN` `LIST` `PUT_STREAMED_*`, by provider dispatch, each under the capability its caller presented | For a write, the namespace's fence for its bind, as the admin plane's answer carries it; `Volatile` for a read |
 | `loam_volume` | `storage.block` | `CAPS` `EXEC` `SUBMIT` `REAP` on its `blocks` channel; `READ`, `WRITE`, `FLUSH`, with `FUA` and `PREFLUSH`. `DISCARD` is not advertised and is refused | `Volatile` for a staged write; `RevisionMonotone` at the volume's committed revision for a flush, a `FUA` write or a `PREFLUSH` |
 
+`BIND`, `DELETE` and `RENAME` take the path a channel write takes: the
+router gives each the revision after the key's present one, then logs
+and applies it on a step, or proposes it and applies it at its commit.
+The call answers `IN_PROGRESS` until that is done, and the caller asks
+again with the same bytes for the decision and its fence; an entry is
+found by the calling module and the request whole, so asking again is
+never a second write. Only a router with neither a log nor a metadata
+plane decides inside the call, and its fence is `Volatile`. A write that
+another overtook between its proposal and its commit is judged again
+over what that one left. `RETRY` says nothing was taken: the write table
+(`NS_WRITE_SLOTS`) is full, a sweep has reserved the target, replay has
+not converged, or the metadata plane declined the proposal. A proposal
+whose fate the router is not told within `OBJECT_HOLD_MS` is answered
+`IO_FAILED`, and may still commit.
+
 `LIST` answers one page of names under a prefix, in key
 order after a cursor, through the dispatch; the channel wire's
 `loam_wire::OP_LIST` serves the same name-ordered walk, with each
@@ -91,6 +106,24 @@ is the one fluxor's loader registers as a provider: it exports
 `module_provides_contract` and `module_provider_dispatch`, so a
 sibling reaches it by contract rather than by port name.
 
+### Answers on the channel wire
+
+`namespace_router` answers requests on `responses` in the order they
+came, because the wire names none of them. In replicated mode a write's
+answer is its commit's, so a request behind it waits: a read as much as a
+write. While the group has no quorum nothing behind an unanswered write is
+answered, and once `NAMESPACE_INFLIGHT` requests are waiting the rest stay
+in their channel. A proposal the proposer has no room for comes back as
+aborted, and the router passes that on as a refusal; one lost on its way
+to the leader is sent again until it commits. So every request that leaves
+the channel gets one answer. Calls through the contract do not
+share that queue: a `LOOKUP` there is answered at once from what has been
+applied.
+
+`LOOKUP` through the contract finds a key wherever it is held. One evicted
+from the arena is read from the snapshot, and the call answers `RETRY`
+while that read is being fetched.
+
 ## Execution principle
 
 Every module honours the fluxor step contract:
@@ -123,7 +156,8 @@ at service-class 8192 / 8192 / 1024 / 8192. The namespace arena is
 the exception: past its cap it becomes a hot cache over a compacted
 snapshot file ([`modules/README.md`](../modules/README.md),
 "Namespace scale").
-Multi-PIC deployments shard further by partition.
+A replicated namespace may be split over several partitions of its group,
+one log each, within one router; they share its arena.
 
 ## Both profiles, one write path
 

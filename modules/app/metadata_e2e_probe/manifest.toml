@@ -3,8 +3,8 @@ hardware_targets = ["bcm2712", "linux"]
 
 # Runtime e2e probe for the replicated metadata plane: sends one
 # loam_decision_wire Propose into raft_metadata_client.metadata_ops and
-# expects a Committed on metadata_results whose inner bytes round-trip
-# and whose witness_epoch is a real Raft commit index (> 0). Success =
+# expects its own Committed on metadata_results, whose inner bytes
+# round-trip and whose proof carries a real Raft commit index (> 0). Success =
 # "[meta_e2e] PASS" in the log.
 
 [[ports]]

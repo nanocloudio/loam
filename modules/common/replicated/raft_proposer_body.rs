@@ -4,19 +4,22 @@
 // PICs (`namespace_router`, `object_index`, `block_allocator`)
 // and a Clustor replica group. Two modes:
 //
-//   MODE_SINGLE_REPLICA (default; what runs today on a single
-//      device with no real Clustor peer): every Propose is
-//      durably logged, then immediately echoed back as a
-//      Committed event tagged `LocalDurable` (witness_quorum =
-//      1, witness_epoch = monotone u64). Producers consuming
-//      the `metadata_results` channel see the same byte shape
-//      they will see once a real Clustor PIC sits behind us.
+//   MODE_SINGLE_REPLICA (default; a single device with no Clustor
+//      peer): every Propose is durably logged, then echoed back as a
+//      Committed event whose proof claims one voter. Producers see the
+//      same byte shape a replica group gives them.
 //
-//   MODE_REPLICATED: each Propose is durably logged then
-//      forwarded to `clustor_requests`. Committed events
-//      arriving on `clustor_commits` carry an upstream
-//      witness (quorum/epoch) that we copy verbatim into the
-//      outgoing Committed on `metadata_results`.
+//   MODE_REPLICATED: each Propose is durably logged, then forwarded to
+//      `clustor_requests`. What arrives on `clustor_commits` is the
+//      GROUP's stream: every node's commits and the snapshot records
+//      between them. All of it goes on to `metadata_results`, in order
+//      and unchanged, because the consumer's state is the group's only
+//      if it applies everything the group committed. The one thing
+//      added is the mark on a commit that answers this node's own
+//      proposal.
+//
+// Nothing here is ever dropped for want of room: a record owed to
+// `metadata_results` holds the stream behind it.
 //
 // Durability: every Propose lands in the proposer's own WAL
 // before it leaves the PIC. After a restart, replay re-emits
@@ -27,7 +30,8 @@ use fluxor_rt::StepReturn;
 
 use fluxor_abi::answer;
 
-const READ_BUF: usize = 4200; // header + MAX_INNER
+/// The largest `Propose`.
+const READ_BUF: usize = super::wire::PROPOSE_HDR + super::wire::MAX_INNER;
 /// Reassembly capacity for `metadata_ops`. Holds one maximal record
 /// plus a read's worth of the next, so a record that straddles reads
 /// always has somewhere to land.
@@ -40,6 +44,41 @@ pub const MODE_REPLICATED: u8 = 1;
 /// generously past any election + group-commit latency).
 pub const FORWARD_RETRY_TICKS: u16 = 200;
 
+/// The most partitions one proposer writes to: as many as a replica
+/// group's one `consensus` hosts.
+pub const MAX_PARTITIONS: usize = 64;
+
+/// The bytes a boot record carries, drawn afresh at every start, so a
+/// node never takes an earlier start's commit for its own.
+pub const BOOT_NONCE: usize = 16;
+
+/// The longest record owed to `metadata_results`.
+const RESULT_MAX: usize = if super::wire::COMMITTED_HDR + super::wire::MAX_INNER
+    > super::wire::SNAP_PIECE_HDR + super::wire::SNAP_PIECE_MAX
+{
+    super::wire::COMMITTED_HDR + super::wire::MAX_INNER
+} else {
+    super::wire::SNAP_PIECE_HDR + super::wire::SNAP_PIECE_MAX
+};
+
+/// A partition's boot record, from this start of this node.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct BootEntry {
+    /// `BOOT_REC_*`.
+    pub state: u8,
+    /// Ticks since it was forwarded.
+    pub age: u16,
+    pub correlation_id: u32,
+}
+
+/// Not yet proposed.
+pub const BOOT_REC_OWED: u8 = 0;
+/// Forwarded, its commit not seen.
+pub const BOOT_REC_SENT: u8 = 1;
+/// Committed and passed on.
+pub const BOOT_REC_DONE: u8 = 2;
+
 /// Inline WAL-path buffer size: the register's `WAL_PATH_BUF`.
 pub const WAL_PATH_BUF: usize = super::limits::WAL_PATH_BUF;
 
@@ -48,6 +87,13 @@ pub const WAL_PATH_BUF: usize = super::limits::WAL_PATH_BUF;
 pub struct PendingEntry {
     pub in_use: u8,
     pub plane: u8,
+    /// The partition its producer chose.
+    pub partition: u16,
+    /// It came from the WAL at boot, not from a producer since.
+    pub replayed: u8,
+    /// The order proposals were taken in, which is the order they leave
+    /// in. The table's slots are reused, so their order says nothing.
+    pub seq: u32,
     /// Replicated mode: set once the proposal has been forwarded to
     /// the Clustor channel; cleared again by the catch-up if no commit
     /// arrives within FORWARD_RETRY_TICKS (proposals sent before the
@@ -86,15 +132,22 @@ pub struct ModuleState {
     pub wal_path: [u8; WAL_PATH_BUF],
     pub wal_path_len: u16,
     pub mode: u8,
+    /// How many partitions the group hosts.
+    pub partitions: u16,
     /// Number of WAL-replayed proposals whose commit hasn't
     /// round-tripped yet. When this reaches 0 (immediately on a fresh
-    /// boot), a single OP_REPLAY_DRAINED marker is emitted on
-    /// `metadata_results` so read surfaces know replay converged.
+    /// boot), one boot record is proposed per partition. Its commit is
+    /// what tells read surfaces that their state has caught up.
     pub replay_outstanding: u32,
-    pub replay_marker_sent: u8,
-    /// One-shot: the WAL has been rotated this boot (see the marker
+    /// `nonce` holds this start's bytes.
+    pub nonce_drawn: u8,
+    /// The last answer drawing them gave.
+    pub nonce_rc: i32,
+    pub nonce: [u8; BOOT_NONCE],
+    pub boot_records: [BootEntry; MAX_PARTITIONS],
+    /// One-shot: the WAL has been rotated this boot (see the rotation
     /// block in module_step). The proposer WAL is a delivery buffer —
-    /// every replayed record has committed downstream by marker time,
+    /// every replayed record has committed downstream by rotation time,
     /// so the history is dead weight that would replay through Raft
     /// again next boot (observed: 4-minute boots at ~260 records).
     pub wal_rotated: u8,
@@ -123,6 +176,9 @@ pub struct ModuleState {
     /// Its partial record lives in the appender's idle frame buffer,
     /// which no append needs until boot is done.
     pub replay: super::wal::WalReplay,
+    /// The repair of a tail the last run left torn, between the replay
+    /// and the first proposal.
+    pub tail: super::wal::WalTail,
     /// Replayed records that did not decode or found no pending slot.
     pub replay_errors: u32,
     /// The WAL's rotation (see `wal_rotated`), resumed across steps.
@@ -141,6 +197,9 @@ pub struct ModuleState {
     /// then parses across the seam — corrupting the NEXT record rather
     /// than the one that was cut. The remainder is resumed instead.
     pub forward_out: super::reply_out::ReplyOut<{ super::wal::APPEND_SCRATCH }>,
+    /// The record owed to `metadata_results`. While one is, nothing
+    /// that would produce another is taken.
+    pub results_out: super::reply_out::ReplyOut<RESULT_MAX>,
     /// A Propose has left `metadata_ops` and is staged for durability.
     /// It is not reserved, forwarded, or aborted until the append
     /// resolves, and no other proposal is consumed meanwhile.
@@ -155,6 +214,7 @@ pub struct ModuleState {
     pub ops_asm: [u8; OPS_ASM],
     pub ops_asm_len: usize,
     pub next_correlation_id: u32,
+    pub next_seq: u32,
     /// Node id stamped into the high byte of every assigned
     /// correlation id. Proposals from different nodes in a
     /// replica group land in disjoint correlation spaces, so a
@@ -178,6 +238,8 @@ pub const BOOT_READY: u8 = 0;
 pub const BOOT_OPEN: u8 = 1;
 /// The WAL is open and being replayed into the pending table.
 pub const BOOT_REPLAY: u8 = 2;
+/// Replayed; a torn tail is being cut off before anything is appended.
+pub const BOOT_TAIL: u8 = 3;
 
 /// Replayed records handed to the pending table per step. Bounds a boot
 /// step's work; a long log spans more steps rather than one long one.
@@ -271,10 +333,10 @@ unsafe fn init_state(
     s.mode = MODE_SINGLE_REPLICA;
     s.next_correlation_id = 1;
     s.next_epoch = 1;
-    // Channel-only boots (no WAL) have nothing to replay: the marker
-    // goes out on the first step.
+    // Channel-only boots (no WAL) have nothing to replay: the boot
+    // records go out on the first step.
+    s.partitions = 1;
     s.replay_outstanding = 0;
-    s.replay_marker_sent = 0;
     s.wal_rotated = 0;
     // Zeroed (above) is a valid idle opener, unstarted replay and idle
     // rotator; a channel-only boot has nothing to open.
@@ -305,6 +367,7 @@ pub unsafe fn begin_wal_boot_from_state(state_ptr: *mut u8) -> i32 {
         // A boot re-armed mid-open must not leak the descriptor the
         // abandoned open holds.
         s.opener.abandon(sys);
+        s.tail.abandon(sys);
     }
     s.wal_file = -1;
     s.wal_unavailable = 0;
@@ -404,7 +467,7 @@ unsafe fn boot(state_ptr: *mut u8, sys: &super::SyscallTable) -> bool {
                 // The WAL holds the Propose verbatim, so a replayed entry
                 // still carries the correlation id its producer chose and
                 // its eventual result stays addressable.
-                if reserve_pending(s_cb, p.plane, p.correlation_id, p.inner).is_err() {
+                if reserve_pending(s_cb, &p, true).is_err() {
                     s_cb.replay_errors = s_cb.replay_errors.wrapping_add(1);
                 }
             } else {
@@ -419,7 +482,7 @@ unsafe fn boot(state_ptr: *mut u8, sys: &super::SyscallTable) -> bool {
                 // Pending entries now hold the replayed proposals; the
                 // first few steps will drain them downstream.
                 s.apply_errors = s.replay_errors;
-                s.boot = BOOT_READY;
+                s.boot = BOOT_TAIL;
             }
             // A log that could not be read back may hold proposals the
             // table lacks, so it is no log to propose against. What did
@@ -443,7 +506,19 @@ unsafe fn boot(state_ptr: *mut u8, sys: &super::SyscallTable) -> bool {
             }
         }
         s.replay_outstanding = n;
-        s.replay_marker_sent = 0;
+    }
+    if s.boot == BOOT_TAIL {
+        let len = (s.wal_path_len as usize).min(WAL_PATH_BUF);
+        let path = core::slice::from_raw_parts(s.wal_path.as_ptr(), len);
+        match s.tail.poll(sys, s.wal_file, path, s.replay.end()) {
+            super::wal::TailPoll::Pending => return false,
+            super::wal::TailPoll::Ready(file) => {
+                s.wal_file = file;
+                s.boot = BOOT_READY;
+            }
+            // What replayed is real and still drains downstream.
+            super::wal::TailPoll::Failed(rc) => wal_failed(s, rc),
+        }
     }
     true
 }
@@ -480,38 +555,65 @@ unsafe fn poll_rotation(s: &mut ModuleState, sys: &super::SyscallTable) {
     }
 }
 
+/// The next node-scoped correlation id: `self_id` in the high byte, a
+/// 24-bit local counter below it (wraps past zero).
+fn take_id(s: &mut ModuleState) -> u32 {
+    let id = ((s.self_id as u32) << 24) | (s.next_correlation_id & 0x00FF_FFFF);
+    s.next_correlation_id = s.next_correlation_id.wrapping_add(1) & 0x00FF_FFFF;
+    if s.next_correlation_id == 0 {
+        s.next_correlation_id = 1;
+    }
+    id
+}
+
 /// Reserve a pending slot, copy the inner bytes, and assign a
-/// fresh correlation id. Returns the assigned correlation id.
+/// fresh correlation id.
 unsafe fn reserve_pending(
     s: &mut ModuleState,
-    plane: u8,
-    origin_correlation_id: u32,
-    inner: &[u8],
-) -> Result<u32, ()> {
-    if inner.len() > super::wire::MAX_INNER {
+    p: &super::wire::DecodedPropose<'_>,
+    replayed: bool,
+) -> Result<(), ()> {
+    if p.inner.len() > super::wire::MAX_INNER {
         return Err(());
     }
-    for slot in s.pending.iter_mut() {
-        if slot.in_use == 0 {
-            slot.in_use = 1;
-            slot.plane = plane;
-            slot.origin_correlation_id = origin_correlation_id;
-            // Node-scoped id: self_id in the high byte, a 24-bit
-            // local counter below it (wraps past zero).
-            slot.correlation_id =
-                ((s.self_id as u32) << 24) | (s.next_correlation_id & 0x00FF_FFFF);
-            slot.inner_len = inner.len() as u16;
-            let dst = slot.inner.as_mut_ptr();
-            let src = inner.as_ptr();
-            core::ptr::copy_nonoverlapping(src, dst, inner.len());
-            s.next_correlation_id = s.next_correlation_id.wrapping_add(1) & 0x00FF_FFFF;
-            if s.next_correlation_id == 0 {
-                s.next_correlation_id = 1;
-            }
-            return Ok(slot.correlation_id);
+    for i in 0..super::limits::PROPOSER_PENDING {
+        if s.pending[i].in_use != 0 {
+            continue;
         }
+        let id = take_id(s);
+        let seq = s.next_seq;
+        s.next_seq = seq.wrapping_add(1);
+        let slot = &mut s.pending[i];
+        slot.in_use = 1;
+        slot.plane = p.plane;
+        slot.partition = p.partition;
+        slot.replayed = replayed as u8;
+        slot.seq = seq;
+        slot.forwarded = 0;
+        slot.forward_age = 0;
+        slot.origin_correlation_id = p.correlation_id;
+        slot.correlation_id = id;
+        slot.inner_len = p.inner.len() as u16;
+        core::ptr::copy_nonoverlapping(p.inner.as_ptr(), slot.inner.as_mut_ptr(), p.inner.len());
+        return Ok(());
     }
     Err(())
+}
+
+/// Free the pending entry at `at`: its proposal is decided.
+fn free_pending(s: &mut ModuleState, at: usize) {
+    let slot = &mut s.pending[at];
+    slot.in_use = 0;
+    slot.inner_len = 0;
+    if slot.replayed != 0 {
+        s.replay_outstanding = s.replay_outstanding.saturating_sub(1);
+    }
+}
+
+/// Offer what is owed to `metadata_results`. False while any is: the
+/// caller then takes nothing that would produce another record.
+unsafe fn flush_results(s: &mut ModuleState, sys: &super::SyscallTable) -> bool {
+    s.results_out.flush(sys.channel_write, s.results_out_chan)
 }
 
 /// Tell the producer its proposal did not enter the plane, addressed by
@@ -520,20 +622,15 @@ unsafe fn reserve_pending(
 /// A refusal that is only counted is indistinguishable from one still in
 /// flight: the producer waits out its own timeout and, under sustained
 /// offered load, keeps offering into a plane that is already refusing.
-/// Every path that declines a proposal emits this.
-unsafe fn emit_aborted_for(s: &mut ModuleState, origin_correlation_id: u32) {
-    let scratch_ptr: *mut u8 = s.append_scratch.as_mut_ptr();
-    let scratch_cap = s.append_scratch.len();
-    let scratch = core::slice::from_raw_parts_mut(scratch_ptr, scratch_cap);
-    let n = match super::wire::encode_aborted(scratch, origin_correlation_id) {
-        Ok(n) => n,
-        Err(_) => return,
-    };
-    let sys = match s.syscalls.as_ref() {
-        Some(t) => t,
-        None => return,
-    };
-    (sys.channel_write)(s.results_out_chan, scratch.as_ptr(), n);
+/// Every path that declines a proposal emits this, with nothing else
+/// owed (`flush_results`).
+fn emit_aborted_for(s: &mut ModuleState, origin_correlation_id: u32) {
+    let mut rec = [0u8; 8];
+    if let Ok(n) = super::wire::encode_aborted(&mut rec, origin_correlation_id) {
+        if !s.results_out.stage(&rec[..n]) {
+            s.apply_errors = s.apply_errors.wrapping_add(1);
+        }
+    }
     s.aborted = s.aborted.wrapping_add(1);
 }
 
@@ -557,15 +654,27 @@ pub unsafe fn in_flight(state_ptr: *const u8) -> u32 {
     n
 }
 
-#[allow(
-    clippy::manual_find,
-    reason = "find_pending hands back a mutable borrow of the pending entry; iter_mut().find() pulls core::panicking paths the bare-metal SDK does not carry"
-)]
-unsafe fn find_pending(s: &mut ModuleState, correlation_id: u32) -> Option<&mut PendingEntry> {
-    for slot in s.pending.iter_mut() {
-        if slot.in_use != 0 && slot.correlation_id == correlation_id {
-            return Some(slot);
+/// How many partitions are still waiting for this start's boot record to
+/// commit.
+pub fn boots_outstanding(s: &ModuleState) -> u32 {
+    let partitions = (s.partitions as usize).min(MAX_PARTITIONS);
+    let mut n = 0u32;
+    for b in s.boot_records.iter().take(partitions) {
+        if b.state != BOOT_REC_DONE {
+            n += 1;
         }
+    }
+    n
+}
+
+/// The pending entry the group knows by `correlation_id`.
+fn find_pending(s: &ModuleState, correlation_id: u32) -> Option<usize> {
+    let mut i = 0usize;
+    while i < super::limits::PROPOSER_PENDING {
+        if s.pending[i].in_use != 0 && s.pending[i].correlation_id == correlation_id {
+            return Some(i);
+        }
+        i += 1;
     }
     None
 }
@@ -612,143 +721,221 @@ fn local_source(s: &ModuleState) -> [u8; 16] {
     out
 }
 
-/// Emit a Committed record for `correlation_id` on the results
-/// channel. Releases the pending slot on success.
-///
-/// SAFETY: `s` must be valid for the duration. Internally we
-/// alias raw pointers into `s.pending[i].inner` and
-/// `s.append_scratch` — the body runs single-threaded so this
-/// non-overlapping write is sound.
-unsafe fn emit_committed_for(
-    s: &mut ModuleState,
-    correlation_id: u32,
-    proof: &super::wire::CommitProof,
-) -> bool {
-    // Pull the fields we need from the pending entry, then drop
-    // the &mut PendingEntry borrow so we can use `s.syscalls` and
-    // `s.append_scratch` freely.
-    let (plane, origin, inner_len, inner_ptr) = {
-        let pending = match find_pending(s, correlation_id) {
-            Some(p) => p,
-            None => return false,
-        };
-        (
-            pending.plane,
-            pending.origin_correlation_id,
-            pending.inner_len as usize,
-            pending.inner.as_ptr(),
-        )
+/// Single-replica: commit the pending entry at `at` here and now, as the
+/// next entry of this node's own log. Call with nothing owed to
+/// `metadata_results`.
+unsafe fn commit_locally(s: &mut ModuleState, sys: &super::SyscallTable, at: usize) {
+    let index = s.next_epoch;
+    s.next_epoch = index.wrapping_add(1);
+    let proof = local_proof(s, index);
+    let mut rec = [0u8; RESULT_MAX];
+    let slot = &s.pending[at];
+    let head = super::wire::CommitHead {
+        plane: slot.plane,
+        partition: slot.partition,
+        flags: super::wire::COMMIT_OWN,
+        id: slot.correlation_id,
+        correlation_id: slot.origin_correlation_id,
     };
-    let scratch_ptr: *mut u8 = s.append_scratch.as_mut_ptr();
-    let scratch_cap = s.append_scratch.len();
-    let inner = core::slice::from_raw_parts(inner_ptr, inner_len);
-    let scratch = core::slice::from_raw_parts_mut(scratch_ptr, scratch_cap);
-    let n = match super::wire::encode_committed(scratch, plane, origin, proof, inner) {
-        Ok(n) => n,
-        Err(_) => return false,
-    };
-    let results_chan = s.results_out_chan;
-    let sys_ptr = s.syscalls;
-    let sys = match sys_ptr.as_ref() {
-        Some(t) => t,
-        None => return false,
-    };
-    let wrote = (sys.channel_write)(results_chan, scratch.as_ptr(), n);
-    if wrote < 0 || (wrote as usize) != n {
-        return false;
-    }
-    // Free the pending slot only after the downstream write
-    // succeeded; on failure the entry stays and the next tick
-    // retries.
-    if let Some(pending) = find_pending(s, correlation_id) {
-        pending.in_use = 0;
-        pending.inner_len = 0;
-        if s.replay_outstanding > 0 {
-            // Replayed pendings were forwarded before any live ingest
-            // and Raft commits in submission order, so the first
-            // `replay_outstanding` frees are the replayed ones.
-            s.replay_outstanding -= 1;
+    let len = (slot.inner_len as usize).min(super::wire::MAX_INNER);
+    match super::wire::encode_committed(&mut rec, &head, &proof, &slot.inner[..len]) {
+        Ok(n) if s.results_out.stage(&rec[..n]) => {
+            s.committed = s.committed.wrapping_add(1);
         }
+        _ => s.apply_errors = s.apply_errors.wrapping_add(1),
     }
-    s.committed = s.committed.wrapping_add(1);
-    true
+    free_pending(s, at);
+    let _ = flush_results(s, sys);
 }
 
-/// Forward a pending proposal on `clustor_out_chan` (Replicated
-/// mode). Doesn't free the pending slot — that happens when the
-/// Committed event arrives on `clustor_in_chan`.
-unsafe fn forward_to_clustor(s: &mut ModuleState, correlation_id: u32) -> bool {
+/// Send one proposal of this node's to the group. False while the
+/// channel has not taken it.
+unsafe fn forward(
+    s: &mut ModuleState,
+    sys: &super::SyscallTable,
+    plane: u8,
+    partition: u16,
+    id: u32,
+    inner: *const [u8],
+) -> bool {
     if s.clustor_out_chan < 0 {
         return false;
     }
-    let (plane, inner_len, inner_ptr) = {
-        let pending = match find_pending(s, correlation_id) {
-            Some(p) => p,
-            None => return false,
-        };
-        (
-            pending.plane,
-            pending.inner_len as usize,
-            pending.inner.as_ptr(),
-        )
-    };
-    let scratch_ptr: *mut u8 = s.append_scratch.as_mut_ptr();
-    let scratch_cap = s.append_scratch.len();
-    let inner = core::slice::from_raw_parts(inner_ptr, inner_len);
-    let scratch = core::slice::from_raw_parts_mut(scratch_ptr, scratch_cap);
-    let n = match super::wire::encode_propose(scratch, plane, correlation_id, inner) {
-        Ok(n) => n,
-        Err(_) => return false,
-    };
-    let out_chan = s.clustor_out_chan;
-    let sys_ptr = s.syscalls;
-    let sys = match sys_ptr.as_ref() {
-        Some(t) => t,
-        None => return false,
+    // `inner` lies in the state this module steps alone, and
+    // `append_scratch` beside it, never over it.
+    let scratch: &mut [u8] = &mut *(&mut s.append_scratch as *mut [u8]);
+    let Ok(n) = super::wire::encode_propose(scratch, plane, partition, id, &*inner) else {
+        return false;
     };
     if !s.forward_out.stage(&scratch[..n]) {
         return false;
     }
-    s.forward_out.flush(sys.channel_write, out_chan)
+    // Staged is sent: what the channel has not taken is resumed, and
+    // nothing overtakes it.
+    let _ = s.forward_out.flush(sys.channel_write, s.clustor_out_chan);
+    true
 }
 
-/// Take a durably-logged proposal into the pending table and start it
-/// downstream.
+/// Move the pending table on, oldest proposal first: to the group, or,
+/// with no group, straight to its commit. Bounded by the step budget.
+unsafe fn drive(s: &mut ModuleState, sys: &super::SyscallTable) {
+    const N: usize = super::limits::OPS_PER_STEP as usize;
+    // The N oldest entries still to leave, in order.
+    let mut next: [(u32, usize); N] = [(0, 0); N];
+    let mut count = 0usize;
+    for i in 0..super::limits::PROPOSER_PENDING {
+        let slot = &mut s.pending[i];
+        if slot.in_use == 0 {
+            continue;
+        }
+        if slot.forwarded != 0 {
+            slot.forward_age = slot.forward_age.saturating_add(1);
+            if slot.forward_age < FORWARD_RETRY_TICKS {
+                continue;
+            }
+            // No commit came: it was proposed to a group with no leader,
+            // most likely. Send it again.
+            slot.forwarded = 0;
+            slot.forward_age = 0;
+        }
+        let seq = slot.seq;
+        let mut at = count;
+        while at > 0 && (seq.wrapping_sub(next[at - 1].0) as i32) < 0 {
+            if at < N {
+                next[at] = next[at - 1];
+            }
+            at -= 1;
+        }
+        if at < N {
+            next[at] = (seq, i);
+            if count < N {
+                count += 1;
+            }
+        }
+    }
+    for &(_, at) in next.iter().take(count) {
+        if s.mode == MODE_REPLICATED {
+            if !s.forward_out.flush(sys.channel_write, s.clustor_out_chan) {
+                return;
+            }
+            let slot = &s.pending[at];
+            let (plane, partition, id) = (slot.plane, slot.partition, slot.correlation_id);
+            let len = (slot.inner_len as usize).min(super::wire::MAX_INNER);
+            let inner = &slot.inner[..len] as *const [u8];
+            if !forward(s, sys, plane, partition, id, inner) {
+                return;
+            }
+            s.pending[at].forwarded = 1;
+            s.pending[at].forward_age = 0;
+        } else {
+            if !flush_results(s, sys) {
+                return;
+            }
+            commit_locally(s, sys, at);
+        }
+    }
+}
+
+/// Once every replayed proposal has committed, propose this start's boot
+/// record in each partition. Its commit is past everything the group had
+/// committed when it was proposed, which is what lets a consumer answer
+/// reads from its own state.
+unsafe fn boot_records(s: &mut ModuleState, sys: &super::SyscallTable) {
+    if s.replay_outstanding != 0 || s.nonce_drawn == 0 {
+        return;
+    }
+    let partitions = (s.partitions as usize).min(MAX_PARTITIONS);
+    let mut sent = 0u32;
+    for i in 0..partitions {
+        let b = &mut s.boot_records[i];
+        match b.state {
+            BOOT_REC_DONE => continue,
+            BOOT_REC_SENT => {
+                b.age = b.age.saturating_add(1);
+                if b.age < FORWARD_RETRY_TICKS {
+                    continue;
+                }
+                b.state = BOOT_REC_OWED;
+            }
+            _ => {}
+        }
+        if sent >= super::limits::OPS_PER_STEP {
+            continue;
+        }
+        if s.boot_records[i].correlation_id == 0 {
+            s.boot_records[i].correlation_id = take_id(s);
+        }
+        let id = s.boot_records[i].correlation_id;
+        if s.mode == MODE_REPLICATED {
+            if !s.forward_out.flush(sys.channel_write, s.clustor_out_chan) {
+                return;
+            }
+            let inner = &s.nonce as *const [u8];
+            if !forward(s, sys, super::wire::PLANE_BOOT, i as u16, id, inner) {
+                return;
+            }
+            s.boot_records[i].state = BOOT_REC_SENT;
+            s.boot_records[i].age = 0;
+        } else {
+            if !flush_results(s, sys) {
+                return;
+            }
+            let index = s.next_epoch;
+            s.next_epoch = index.wrapping_add(1);
+            let proof = local_proof(s, index);
+            let head = super::wire::CommitHead {
+                plane: super::wire::PLANE_BOOT,
+                partition: i as u16,
+                flags: super::wire::COMMIT_OWN,
+                id,
+                correlation_id: 0,
+            };
+            let mut rec = [0u8; super::wire::COMMITTED_HDR + BOOT_NONCE];
+            if let Ok(n) = super::wire::encode_committed(&mut rec, &head, &proof, &s.nonce) {
+                let _ = s.results_out.stage(&rec[..n]);
+            }
+            s.boot_records[i].state = BOOT_REC_DONE;
+            let _ = flush_results(s, sys);
+        }
+        sent += 1;
+    }
+}
+
+/// Draw this start's nonce, and start the correlation ids somewhere this
+/// node's earlier starts did not. The group's log still holds their
+/// proposals and hands them back. False until it is drawn: no proposal
+/// may leave before its id is known to be its own.
+unsafe fn draw_nonce(s: &mut ModuleState, sys: &super::SyscallTable) -> bool {
+    if s.nonce_drawn != 0 {
+        return true;
+    }
+    if s.mode == MODE_REPLICATED {
+        let mut r = [0u8; BOOT_NONCE];
+        let rc = fluxor_rt::dev_csprng_fill(sys, r.as_mut_ptr(), r.len());
+        s.nonce_rc = rc;
+        if rc != 0 {
+            return false;
+        }
+        s.nonce = r;
+        s.next_correlation_id = u32::from_le_bytes([r[0], r[1], r[2], 0]).max(1);
+    }
+    s.nonce_drawn = 1;
+    true
+}
+
+/// Take a durably-logged proposal into the pending table.
 ///
 /// A full table means the plane is already carrying `super::limits::PROPOSER_PENDING`
 /// proposals it has not resolved — upstream is offering faster than
 /// downstream is committing, which is exactly the state a producer has
 /// to see to back off.
-unsafe fn admit_proposal(s: &mut ModuleState, plane: u8, origin: u32, inner: &[u8]) {
-    let cid = match reserve_pending(s, plane, origin, inner) {
-        Ok(cid) => cid,
-        Err(_) => {
-            s.apply_errors = s.apply_errors.wrapping_add(1);
-            emit_aborted_for(s, origin);
-            return;
-        }
-    };
-    s.proposed = s.proposed.wrapping_add(1);
-
-    match s.mode {
-        MODE_REPLICATED => {
-            if forward_to_clustor(s, cid) {
-                if let Some(p) = find_pending(s, cid) {
-                    p.forwarded = 1;
-                    p.forward_age = 0;
-                }
-            }
-        }
-        _ => {
-            // Single-replica: emit Committed immediately with a
-            // synthetic LocalDurable witness (quorum = 1, epoch =
-            // monotone counter).
-            let index = s.next_epoch;
-            s.next_epoch = s.next_epoch.wrapping_add(1);
-            let proof = local_proof(s, index);
-            emit_committed_for(s, cid, &proof);
-        }
+unsafe fn admit_proposal(s: &mut ModuleState, p: &super::wire::DecodedPropose<'_>) {
+    if reserve_pending(s, p, false).is_err() {
+        s.apply_errors = s.apply_errors.wrapping_add(1);
+        emit_aborted_for(s, p.correlation_id);
+        return;
     }
+    s.proposed = s.proposed.wrapping_add(1);
 }
 
 /// Resolve the proposal a staged append took off `metadata_ops`.
@@ -766,24 +953,145 @@ unsafe fn resolve_staged(s: &mut ModuleState, durable: bool) {
         return;
     }
     record[..n].copy_from_slice(s.appender.payload());
-    let (plane, origin, inner_len, inner) = match super::wire::decode_propose(&record[..n]) {
-        Ok(d) => {
-            let mut inner = [0u8; super::wire::MAX_INNER];
-            let len = d.inner.len().min(inner.len());
-            inner[..len].copy_from_slice(&d.inner[..len]);
-            (d.plane, d.correlation_id, len, inner)
-        }
-        Err(_) => {
-            s.apply_errors = s.apply_errors.wrapping_add(1);
-            return;
-        }
+    let Ok(p) = super::wire::decode_propose(&record[..n]) else {
+        s.apply_errors = s.apply_errors.wrapping_add(1);
+        return;
     };
     if !durable {
         s.apply_errors = s.apply_errors.wrapping_add(1);
-        emit_aborted_for(s, origin);
+        emit_aborted_for(s, p.correlation_id);
         return;
     }
-    admit_proposal(s, plane, origin, &inner[..inner_len]);
+    admit_proposal(s, &p);
+}
+
+/// Pass the group's stream on: every record, in order, as it came, but
+/// for the mark on a commit that answers this node's own proposal.
+unsafe fn pass_commits(s: &mut ModuleState, sys: &super::SyscallTable) {
+    if s.clustor_in_chan < 0 {
+        return;
+    }
+    let mut off = 0usize;
+    loop {
+        if !flush_results(s, sys) {
+            break;
+        }
+        // Record boundaries and field offsets both come from the wire
+        // module: it owns the layout, so a change there reaches this
+        // drain without anyone remembering to update an offset here.
+        let rec_len = match super::wire::record_len(&s.cin_asm[off..s.cin_asm_len]) {
+            Ok(Some(n)) => n,
+            Ok(None) => {
+                if off > 0 {
+                    s.cin_asm.copy_within(off..s.cin_asm_len, 0);
+                    s.cin_asm_len -= off;
+                    off = 0;
+                }
+                let space = s.cin_asm.len() - s.cin_asm_len;
+                if space == 0 {
+                    break;
+                }
+                let n = (sys.channel_read)(
+                    s.clustor_in_chan,
+                    s.cin_asm.as_mut_ptr().add(s.cin_asm_len),
+                    space,
+                );
+                if n <= 0 {
+                    break;
+                }
+                s.cin_asm_len += (n as usize).min(space);
+                continue;
+            }
+            // Unknown opcode. Skip one byte to resync rather than
+            // stall forever on a stream we cannot parse.
+            Err(_) => {
+                s.apply_errors = s.apply_errors.wrapping_add(1);
+                off += 1;
+                continue;
+            }
+        };
+        let rec = &s.cin_asm[off..off + rec_len] as *const [u8];
+        // The state is this module's alone, and nothing below touches
+        // the reassembly buffer.
+        let rec = &*rec;
+        off += rec_len;
+        match rec[0] {
+            super::wire::OP_COMMITTED => pass_commit(s, rec),
+            super::wire::OP_SNAP_CAPTURE | super::wire::OP_SNAP_IMAGE => {
+                if !s.results_out.stage(rec) {
+                    s.apply_errors = s.apply_errors.wrapping_add(1);
+                }
+            }
+            super::wire::OP_ABORTED => {
+                // The group refused this proposal. Free the slot and
+                // pass the refusal on, re-addressed from the
+                // node-scoped id the group answered to the id the
+                // producer is waiting on.
+                let found = super::wire::decode_aborted(rec)
+                    .ok()
+                    .and_then(|a| find_pending(s, a.correlation_id));
+                if let Some(at) = found {
+                    let origin = s.pending[at].origin_correlation_id;
+                    free_pending(s, at);
+                    emit_aborted_for(s, origin);
+                } else {
+                    s.aborted = s.aborted.wrapping_add(1);
+                }
+            }
+            _ => s.apply_errors = s.apply_errors.wrapping_add(1),
+        }
+    }
+    if off > 0 {
+        s.cin_asm.copy_within(off..s.cin_asm_len, 0);
+        s.cin_asm_len -= off;
+    }
+}
+
+/// Pass one commit on, marked if it is this node's own.
+///
+/// Its id alone does not say so: the log keeps what this node proposed
+/// before it last started, under ids that can come round again. The
+/// entry is this proposal's only if it says the same thing.
+unsafe fn pass_commit(s: &mut ModuleState, rec: &[u8]) {
+    let Ok(c) = super::wire::decode_committed(rec) else {
+        s.apply_errors = s.apply_errors.wrapping_add(1);
+        return;
+    };
+    let mut origin = None;
+    if c.head.plane == super::wire::PLANE_BOOT {
+        let at = c.head.partition as usize;
+        if at < MAX_PARTITIONS
+            && s.boot_records[at].state != BOOT_REC_DONE
+            && s.boot_records[at].correlation_id == c.head.id
+            && s.nonce_drawn != 0
+            && c.inner == &s.nonce[..]
+        {
+            s.boot_records[at].state = BOOT_REC_DONE;
+            origin = Some(0);
+        }
+    } else if let Some(at) = find_pending(s, c.head.id) {
+        let p = &s.pending[at];
+        let len = (p.inner_len as usize).min(super::wire::MAX_INNER);
+        if p.partition == c.head.partition && p.plane == c.head.plane && &p.inner[..len] == c.inner
+        {
+            origin = Some(p.origin_correlation_id);
+            free_pending(s, at);
+            s.committed = s.committed.wrapping_add(1);
+        }
+    }
+    let staged = match origin {
+        None => s.results_out.stage(rec),
+        Some(origin) => {
+            let mut own = [0u8; RESULT_MAX];
+            let n = rec.len().min(RESULT_MAX);
+            own[..n].copy_from_slice(&rec[..n]);
+            super::wire::mark_committed_own(&mut own[..n], origin);
+            s.results_out.stage(&own[..n])
+        }
+    };
+    if !staged {
+        s.apply_errors = s.apply_errors.wrapping_add(1);
+    }
 }
 
 /// # Safety
@@ -816,28 +1124,24 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         poll_rotation(s, syscalls);
     }
 
-    // A Propose still owed to the Clustor channel owns the step. It
-    // has already been logged and reserved, so re-encoding it later
-    // would double-forward; the remainder is resumed instead, and no
-    // new proposal is taken while it is outstanding.
-    if s.clustor_out_chan >= 0
-        && !s
-            .forward_out
-            .flush(syscalls.channel_write, s.clustor_out_chan)
-    {
-        return StepReturn::Continue;
-    }
+    // The group's stream first, and whatever else is stuck: a consumer
+    // may be unable to take the commits that would let it propose more,
+    // but never the other way round.
+    pass_commits(s, syscalls);
 
-    // A staged append owns the step until it resolves: the proposal it
-    // describes has left `metadata_ops` and no other work may overtake
-    // it, reuse the frame buffer, or be admitted ahead of it.
-    if s.wal_staged != 0 {
+    // A staged append holds intake until it resolves: the proposal it
+    // describes has left `metadata_ops` and no other may overtake it,
+    // reuse the frame buffer, or be admitted ahead of it. A refusal
+    // needs `metadata_results` to carry it, so it resolves only when
+    // that channel owes nothing.
+    if s.wal_staged != 0 && flush_results(s, syscalls) {
         match s.appender.poll(syscalls, s.wal_file) {
-            super::wal::AppendState::Pending => return StepReturn::Continue,
+            super::wal::AppendState::Pending => {}
             super::wal::AppendState::Durable => resolve_staged(s, true),
             _ => resolve_staged(s, false),
         }
     }
+    let intake = s.wal_staged == 0 && !s.rotator.busy() && draw_nonce(s, syscalls);
 
     // ── 1. Drain inbound Propose requests from public PICs. ────
     //
@@ -846,7 +1150,7 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     // both are normal. Refill a reassembly buffer, then take whole
     // records off the front of it — up to the step budget, leaving the
     // rest for the next step rather than dropping it.
-    if s.ops_in_chan >= 0 && !s.rotator.busy() {
+    if s.ops_in_chan >= 0 && intake {
         loop {
             let space = OPS_ASM - s.ops_asm_len;
             if space < READ_BUF {
@@ -866,7 +1170,7 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
 
     let mut handled: u32 = 0;
     let mut ops_off: usize = 0;
-    while handled < super::limits::OPS_PER_STEP && !s.rotator.busy() {
+    while intake && handled < super::limits::OPS_PER_STEP && flush_results(s, syscalls) {
         let rec_len = match super::wire::record_len(&s.ops_asm[ops_off..s.ops_asm_len]) {
             // A whole record is present.
             Ok(Some(len)) => len,
@@ -895,6 +1199,14 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         };
 
         let origin = decoded.correlation_id;
+
+        // No log of the group's takes it.
+        if decoded.partition >= s.partitions {
+            s.apply_errors = s.apply_errors.wrapping_add(1);
+            emit_aborted_for(s, origin);
+            handled = handled.wrapping_add(1);
+            continue;
+        }
 
         // A configured WAL that would not open means this proposer has
         // no durable backing. Accepting proposals anyway would ack
@@ -929,7 +1241,7 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
             }
         }
 
-        admit_proposal(s, decoded.plane, origin, decoded.inner);
+        admit_proposal(s, &decoded);
         handled = handled.wrapping_add(1);
     }
     // Keep whatever the step budget did not reach. Records left here
@@ -944,105 +1256,18 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         s.ops_asm_len = remaining;
     }
 
-    // ── 2. Drain inbound Committed events from Clustor PIC. ────
-    if s.clustor_in_chan >= 0 {
-        // Refill reassembly from the byte stream.
-        loop {
-            let space = s.cin_asm.len() - s.cin_asm_len;
-            if space == 0 {
-                break;
-            }
-            let n = (syscalls.channel_read)(
-                s.clustor_in_chan,
-                s.cin_asm.as_mut_ptr().add(s.cin_asm_len),
-                space,
-            );
-            if n <= 0 {
-                break;
-            }
-            s.cin_asm_len += n as usize;
-        }
-        // Record boundaries and field offsets both come from the wire
-        // module: it owns the layout, so a change there reaches this
-        // drain without anyone remembering to update an offset here.
-        let mut off = 0usize;
-        while off < s.cin_asm_len {
-            let rec_len = match super::wire::record_len(&s.cin_asm[off..s.cin_asm_len]) {
-                Ok(Some(n)) => n,
-                // A whole record has not arrived yet: leave the tail
-                // for the next read.
-                Ok(None) => break,
-                // Unknown opcode. Skip one byte to resync rather than
-                // stall forever on a stream we cannot parse.
-                Err(_) => {
-                    s.apply_errors = s.apply_errors.wrapping_add(1);
-                    off += 1;
-                    continue;
-                }
-            };
-            match s.cin_asm[off] {
-                super::wire::OP_COMMITTED => {
-                    match super::wire::decode_committed(&s.cin_asm[off..off + rec_len]) {
-                        Ok(c) => {
-                            let proof = c.proof;
-                            let corr = c.correlation_id;
-                            emit_committed_for(s, corr, &proof);
-                        }
-                        Err(_) => {
-                            s.apply_errors = s.apply_errors.wrapping_add(1);
-                        }
-                    }
-                    off += rec_len;
-                }
-                super::wire::OP_ABORTED => {
-                    let corr = u32::from_le_bytes([
-                        s.cin_asm[off + 1],
-                        s.cin_asm[off + 2],
-                        s.cin_asm[off + 3],
-                        s.cin_asm[off + 4],
-                    ]);
-                    // The group refused this proposal. Free the slot and
-                    // pass the refusal on, re-addressed from the
-                    // node-scoped id the group answered to the id the
-                    // producer is waiting on.
-                    if let Some(p) = find_pending(s, corr) {
-                        let origin = p.origin_correlation_id;
-                        p.in_use = 0;
-                        p.inner_len = 0;
-                        emit_aborted_for(s, origin);
-                    } else {
-                        s.aborted = s.aborted.wrapping_add(1);
-                    }
-                    off += rec_len;
-                }
-                _ => {
-                    s.apply_errors = s.apply_errors.wrapping_add(1);
-                    off += 1; // resync
-                }
-            }
-        }
-        if off > 0 {
-            s.cin_asm.copy_within(off..s.cin_asm_len, 0);
-            s.cin_asm_len -= off;
-        }
-    }
-
-    // ── Replay-drained marker: one-shot, once every replayed
-    // proposal has committed (immediately on a fresh boot). Read
-    // surfaces downstream gate on it.
-    if s.replay_marker_sent == 0 && s.replay_outstanding == 0 {
-        let m = [super::wire::OP_REPLAY_DRAINED];
-        let wrote = (syscalls.channel_write)(s.results_out_chan, m.as_ptr(), 1);
-        if wrote == 1 {
-            s.replay_marker_sent = 1;
-        } // else: channel full — retry next tick
+    // ── 2. Send what is pending on its way, then this start's boot
+    // records, which go after everything replayed.
+    if draw_nonce(s, syscalls) {
+        drive(s, syscalls);
+        boot_records(s, syscalls);
     }
 
     // WAL rotation: once replay has drained AND no pending proposal
     // is in flight, every logged record is committed downstream —
     // rotate so the next boot replays only its own tail.
     if s.wal_rotated == 0
-        && s.replay_marker_sent == 1
+        && s.replay_outstanding == 0
         && s.wal_file >= 0
         && s.wal_staged == 0
         && !s.rotator.busy()
@@ -1058,76 +1283,6 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
             // Started here, resumed at the top of later steps until it
             // decides; intake waits for it.
             poll_rotation(s, syscalls);
-        }
-    }
-
-    // ── 3. Single-replica catch-up: re-drive any pending entry
-    // whose Committed emission failed last tick (e.g. downstream
-    // backpressure). Bounded per-tick work.
-    if s.mode == MODE_REPLICATED {
-        // Replicated catch-up: forward any pending entry that hasn't
-        // been sent to Clustor yet — WAL-replayed proposals after a
-        // restart land here. Forward-once (the flag), bounded per
-        // tick; the slot frees when the Committed round-trips.
-        let mut to_fwd: [u32; super::limits::OPS_PER_STEP as usize] =
-            [0; super::limits::OPS_PER_STEP as usize];
-        let mut to_fwd_n: usize = 0;
-        for slot in s.pending.iter_mut() {
-            if slot.in_use == 0 {
-                continue;
-            }
-            if slot.forwarded != 0 {
-                slot.forward_age = slot.forward_age.saturating_add(1);
-                if slot.forward_age >= FORWARD_RETRY_TICKS {
-                    // commit never arrived — likely swallowed by a
-                    // pre-leadership window. Re-forward.
-                    slot.forwarded = 0;
-                    slot.forward_age = 0;
-                }
-            }
-            if slot.forwarded == 0 && (to_fwd_n as u32) < super::limits::OPS_PER_STEP {
-                to_fwd[to_fwd_n] = slot.correlation_id;
-                to_fwd_n += 1;
-            }
-        }
-        let mut i = 0usize;
-        while i < to_fwd_n {
-            let cid = to_fwd[i];
-            if forward_to_clustor(s, cid) {
-                if let Some(p) = find_pending(s, cid) {
-                    p.forwarded = 1;
-                    p.forward_age = 0;
-                }
-            } else {
-                break; // backpressure: retry next tick
-            }
-            i += 1;
-        }
-    }
-
-    if s.mode == MODE_SINGLE_REPLICA {
-        let mut retried: u32 = 0;
-        // Snapshot the correlation ids first to avoid holding a
-        // mutable borrow of `s.pending` across the emit call,
-        // which itself touches `s.append_scratch`.
-        let mut to_retry: [u32; super::limits::OPS_PER_STEP as usize] =
-            [0; super::limits::OPS_PER_STEP as usize];
-        let mut to_retry_n: usize = 0;
-        for slot in s.pending.iter() {
-            if slot.in_use != 0 && (to_retry_n as u32) < super::limits::OPS_PER_STEP {
-                to_retry[to_retry_n] = slot.correlation_id;
-                to_retry_n += 1;
-            }
-        }
-        while retried < to_retry_n as u32 {
-            let cid = to_retry[retried as usize];
-            let index = s.next_epoch;
-            s.next_epoch = s.next_epoch.wrapping_add(1);
-            let proof = local_proof(s, index);
-            if !emit_committed_for(s, cid, &proof) {
-                break;
-            }
-            retried = retried.wrapping_add(1);
         }
     }
 

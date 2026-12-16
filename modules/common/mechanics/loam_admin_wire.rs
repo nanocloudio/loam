@@ -52,6 +52,8 @@ pub const OP_VOLUME: u8 = 0x50;
 pub const OP_LOOKUP: u8 = 0x51;
 /// Change a live key's retention or legal hold.
 pub const OP_RETAIN: u8 = 0x52;
+/// Ends a streamed write without committing it.
+pub const OP_PUT_FILE_ABORT: u8 = 0x55;
 
 pub const STATUS_OK: u8 = 0x01;
 pub const STATUS_NAK: u8 = 0xFF;
@@ -1497,6 +1499,12 @@ pub fn decode_admin_list_files_ack(
 //     → replies with a standard AdminPutFileAck (op 0x43): the
 //       commit chains into the same object + bind stages a
 //       single-frame PutFile runs.
+//   PutFileAbort   [op=0x55][cid][pfid:u8]
+//   PutFileAbortAck[op=0x55][cid][status]
+//
+// A write ends at its commit, at its abort, at any chunk answered other
+// than OK, when the session that opened it ends, or after a long idle
+// spell. Its pfid names nothing from then on.
 //
 // The digest is declared at OPEN (the caller has the whole object
 // spooled) — the body plane verifies it at its own commit, so a
@@ -1679,6 +1687,60 @@ pub fn decode_put_file_open_ack(src: &[u8]) -> Result<(u32, u8, u8), WireError> 
         src[5],
         src[6],
     ))
+}
+
+pub fn encode_put_file_abort(
+    dst: &mut [u8],
+    correlation_id: u32,
+    pfid: u8,
+) -> Result<usize, WireError> {
+    encode_cid_byte(dst, OP_PUT_FILE_ABORT, correlation_id, pfid)
+}
+
+pub fn decode_put_file_abort(src: &[u8]) -> Result<(u32, u8), WireError> {
+    decode_cid_byte(src, OP_PUT_FILE_ABORT)
+}
+
+pub fn encode_put_file_abort_ack(
+    dst: &mut [u8],
+    correlation_id: u32,
+    status: u8,
+) -> Result<usize, WireError> {
+    encode_cid_byte(dst, OP_PUT_FILE_ABORT, correlation_id, status)
+}
+
+pub fn decode_put_file_abort_ack(src: &[u8]) -> Result<(u32, u8), WireError> {
+    decode_cid_byte(src, OP_PUT_FILE_ABORT)
+}
+
+/// `[op][cid:u32][byte]`, the abort's request and its answer alike.
+fn encode_cid_byte(
+    dst: &mut [u8],
+    op: u8,
+    correlation_id: u32,
+    byte: u8,
+) -> Result<usize, WireError> {
+    let needed = 6;
+    if dst.len() < needed {
+        return Err(WireError::BufferTooSmall {
+            needed,
+            actual: dst.len(),
+        });
+    }
+    dst[0] = op;
+    dst[1..5].copy_from_slice(&correlation_id.to_le_bytes());
+    dst[5] = byte;
+    Ok(needed)
+}
+
+fn decode_cid_byte(src: &[u8], op: u8) -> Result<(u32, u8), WireError> {
+    if src.len() < 6 {
+        return Err(WireError::Truncated);
+    }
+    if src[0] != op {
+        return Err(WireError::BadOpcode { observed: src[0] });
+    }
+    Ok((u32::from_le_bytes([src[1], src[2], src[3], src[4]]), src[5]))
 }
 
 pub fn encode_put_file_chunk(
@@ -2034,7 +2096,7 @@ pub fn request_len(src: &[u8]) -> Result<usize, WireError> {
             + u8_at(13 + DIGEST_LEN + 8)?),
         OP_RETAIN => Ok(RETAIN_HDR + u16_at(5)? + u16_at(7)?),
         OP_PUT_FILE_CHUNK => Ok(10 + u32_at(6)?),
-        OP_PUT_FILE_COMMIT => Ok(6),
+        OP_PUT_FILE_COMMIT | OP_PUT_FILE_ABORT => Ok(6),
         OP_READ_FILE_RANGE => Ok(22 + u16_at(17)? + u16_at(19)? + u8_at(21)?),
         OP_PUT_BODY_KEYED => Ok(1 + 4 + DIGEST_LEN + 4 + u32_at(37)?),
         OP_DELETE_BODY => Ok(1 + 4 + DIGEST_LEN),
@@ -2057,7 +2119,7 @@ pub fn response_len(src: &[u8]) -> Result<usize, WireError> {
     };
     match op {
         OP_BIND | OP_DELETE_FILE | OP_RETAIN => fenced_len(src, 6),
-        OP_PUT_FILE_CHUNK | OP_PUT_BODY_KEYED => Ok(6),
+        OP_PUT_FILE_CHUNK | OP_PUT_FILE_ABORT | OP_PUT_BODY_KEYED => Ok(6),
         OP_DELETE_BODY => Ok(7),
         OP_PUT_FILE_OPEN => Ok(7),
         OP_STAT_FILE => Ok(STAT_ACK_HDR + *src.get(14).ok_or(WireError::Truncated)? as usize),
@@ -2124,6 +2186,7 @@ pub fn refusal(frame: &[u8], status: u8, out: &mut [u8]) -> usize {
         OP_LIST_FILES => encode_admin_list_files_status(out, cid, status),
         OP_PUT_FILE_OPEN => encode_put_file_open_ack(out, cid, status, 0),
         OP_PUT_FILE_CHUNK => encode_put_file_chunk_ack(out, cid, status),
+        OP_PUT_FILE_ABORT => encode_put_file_abort_ack(out, cid, status),
         OP_READ_FILE_RANGE => encode_read_file_range_ack(out, cid, status, None),
         OP_STAT_FILE => encode_stat_file_ack(out, cid, status, 0, &Policy::NONE),
         OP_RETAIN => encode_admin_retain_ack(out, cid, status, &[]),
@@ -2312,6 +2375,10 @@ pub fn request_scope(frame: &[u8]) -> Option<(Scope<'_>, Need)> {
             Scope::Stream(decode_put_file_commit(frame).ok()?.1),
             Need::Write,
         ),
+        OP_PUT_FILE_ABORT => (
+            Scope::Stream(decode_put_file_abort(frame).ok()?.1),
+            Need::Write,
+        ),
         OP_PUT_BODY => {
             decode_admin_put_body(frame).ok()?;
             (Scope::Bodies, Need::Write)
@@ -2497,6 +2564,9 @@ pub struct DecodedAdminLease<'a> {
     pub holder: [u8; LEASE_HOLDER_LEN],
     pub ttl_ms: u32,
 }
+
+/// Largest lease request this profile's key ceilings make.
+pub const LEASE_REQ_MAX: usize = LEASE_REQ_HDR + super::limits::MAX_ROOT + super::limits::MAX_PATH;
 
 pub fn encode_admin_lease(
     dst: &mut [u8],

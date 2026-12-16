@@ -37,7 +37,10 @@ pub mod wal;
 pub mod body;
 
 mod params_def {
-    use super::body::{ModuleState, MODE_REPLICATED, MODE_SINGLE_REPLICA, WAL_PATH_BUF};
+    use super::body::{
+        ModuleState, MAX_PARTITIONS, MODE_REPLICATED, MODE_SINGLE_REPLICA, WAL_PATH_BUF,
+    };
+    use fluxor_rt::*;
 
     fluxor_rt::define_params! {
         ModuleState;
@@ -61,6 +64,12 @@ mod params_def {
             => |s, d, len| {
                 if len == 0 { return; }
                 s.self_id = *d;
+            };
+        // How many partitions the group hosts, as its `consensus` and
+        // `durability` are told and as the consumers are.
+        4, partitions, u16, 1
+            => |s, d, len| {
+                s.partitions = p_u16(d, len, 0, 1).clamp(1, MAX_PARTITIONS as u16);
             };
     }
 }
@@ -144,7 +153,8 @@ pub unsafe extern "C" fn module_step(state_ptr: *mut u8) -> StepReturn {
 /// means it is not open: `-0000000b`, `RETRY`, while the open is still
 /// undecided, otherwise the provider's refusal code), `p`/`c`/`a`
 /// proposals taken in, committed and refused, `e` decode and append
-/// failures, `q` in flight.
+/// failures, `q` in flight, `b` partitions whose boot record has not
+/// committed, so whose reads are still gated.
 unsafe fn heartbeat(state_ptr: *mut u8) {
     if state_ptr.is_null() {
         return;
@@ -161,7 +171,7 @@ unsafe fn heartbeat(state_ptr: *mut u8) {
         None => return,
     };
     let mut line =
-        *b"[loam-mp] wal=+00000000 p=00000000 c=00000000 a=00000000 e=00000000 q=00000000";
+        *b"[loam-mp] wal=+00000000 p=00000000 c=00000000 a=00000000 e=00000000 q=00000000 b=00000000";
     // Report the descriptor when the WAL opened, and the provider's
     // refusal code when it did not — the code is what separates "no
     // such path" from "the provider rejected the name".
@@ -180,6 +190,7 @@ unsafe fn heartbeat(state_ptr: *mut u8) {
     write_hex(&mut line, 48, s.aborted);
     write_hex(&mut line, 59, s.apply_errors);
     write_hex(&mut line, 70, body::in_flight(state_ptr));
+    write_hex(&mut line, 81, body::boots_outstanding(s));
     dev_log(sys, 3, line.as_ptr(), line.len());
 }
 

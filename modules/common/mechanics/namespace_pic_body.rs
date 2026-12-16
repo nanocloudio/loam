@@ -49,23 +49,102 @@ use fluxor_rt::StepReturn;
 
 use fluxor_abi::answer;
 
+#[path = "../../common/mechanics/namespace_image.rs"]
+pub mod image;
+use image::PartState;
+
 const ARENA_CAPACITY: usize = super::limits::NAMESPACE_SLOTS;
 /// Concurrent `LOOKUP` handles. Bounded like every other arena here:
 /// a provider that can be asked for unlimited handles is a provider
 /// with an unbounded step.
 pub const NS_OPEN_MAX: usize = 16;
 
-/// One resolved-entry handle. `slot` indexes the binding arena;
-/// `revision` pins the view the lookup observed.
+/// One resolved-entry handle: the key, wherever its binding lives, and
+/// `revision`, which pins the view the lookup observed.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct NsOpenSlot {
     pub in_use: u8,
-    pub slot: u32,
+    pub path_len: u16,
+    pub path: [u8; super::limits::MAX_PATH],
     pub revision: u64,
     /// The opener's owner record: the handle answers it alone.
     pub owner: [u8; 8],
 }
+
+/// `storage.namespace` writes taken and not yet collected, over every
+/// caller. Past it a write is answered `RETRY`: nothing was taken.
+pub const NS_WRITE_SLOTS: usize = 8;
+
+/// The longest write request this surface holds, its fence trailer
+/// included: a rename of two names, or a bind of one and its target, at
+/// whichever ceiling is lower, the contract's or the arena's. A longer one
+/// names a key no record can carry. Holds the record built from it too,
+/// whose fixed fields are shorter than the trailer.
+const WRITE_ARG_BUF: usize = {
+    use super::abi::contracts::storage::namespace as ns;
+    let path = if super::limits::MAX_PATH < ns::PATH_MAX {
+        super::limits::MAX_PATH
+    } else {
+        ns::PATH_MAX
+    };
+    let rename = ns::rename::arg_len(path, path);
+    let bind = ns::bind::arg_len(path, super::limits::MAX_OBJECT_ID);
+    if rename > bind {
+        rename
+    } else {
+        bind
+    }
+};
+
+/// How long a decided answer waits to be collected, and an undecided
+/// write for its decision: the object surface's figure.
+const WRITE_HOLD_MS: u64 = super::limits::OBJECT_HOLD_MS;
+
+/// Set in the correlation id of every proposal this surface makes, and
+/// never in one made for a channel request, so a commit says whose it is.
+const WRITE_CORR: u32 = 0x8000_0000;
+
+const W_FREE: u8 = 0;
+/// Taken, and not yet logged or proposed.
+const W_QUEUED: u8 = 1;
+/// The staged append is its record (`stage_writer` names it).
+const W_STAGED: u8 = 2;
+/// Proposed; its commit decides it.
+const W_PROPOSED: u8 = 3;
+/// Decided; `rc` and `fence` wait for the caller to ask again.
+const W_DECIDED: u8 = 4;
+
+/// One `BIND`, `DELETE` or `RENAME` taken off the provider surface. It is
+/// logged and applied on the step, or proposed and applied at its commit,
+/// as a channel request is; its caller is answered `IN_PROGRESS` until
+/// then and asks again with the same bytes, which is how this entry is
+/// found: by the calling module and the request whole.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct NsWrite {
+    pub state: u8,
+    /// Its owner was released: its answer is dropped when it is decided.
+    pub orphan: u8,
+    pub fence_len: u8,
+    pub op: u32,
+    pub rc: i32,
+    /// The proposal's correlation id, and the hash of the record in it.
+    pub corr: u32,
+    pub rec_hash: u64,
+    /// Position in the order writes were taken.
+    pub taken: u64,
+    /// When it was taken, then when it was decided.
+    pub since_ms: u64,
+    pub owner: [u8; 8],
+    pub module: [u8; 8],
+    /// Request length, its trailer included. The trailer's bytes are zero
+    /// here: they are no part of the request.
+    pub arg_len: u16,
+    pub arg: [u8; WRITE_ARG_BUF],
+    pub fence: [u8; super::abi::fence::WIRE_MAX_LEN],
+}
+
 const READ_BUF: usize = 256;
 /// Reassembly capacity for `requests`. Sized to hold a full step's
 /// budget plus one more read, so refilling never starves the step: a
@@ -79,6 +158,41 @@ const REQ_ASM: usize =
 /// `open_wal_from_state` after init. The register's `WAL_PATH_BUF`, so
 /// the snapshot and rotation names derived from it always fit.
 pub const WAL_PATH_BUF: usize = super::limits::WAL_PATH_BUF;
+
+/// Partitions this module can hold, and the count that names one's table
+/// entry.
+pub const NS_PARTITIONS: usize = super::limits::NAMESPACE_PARTITIONS;
+const _: () = assert!(NS_PARTITIONS.is_power_of_two());
+
+/// Requests proposed and not yet answered.
+pub const INFLIGHT: usize = super::limits::NAMESPACE_INFLIGHT;
+
+/// The longest answer to a mutating request.
+const ANSWER_MAX: usize = super::wire::WRITE_ACK_MAX;
+const _: () = assert!(
+    ANSWER_MAX >= super::wire::LEASE_RESP_LEN && ANSWER_MAX >= super::wire::VOLUME_RESP_LEN
+);
+
+/// A channel request proposed to the metadata plane, or one already
+/// answered that must wait its turn. Requesters match answers to requests
+/// by order alone, so none leaves before those ahead of it.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Asked {
+    pub corr: u32,
+    /// Hash of the record proposed. A correlation id can come round again
+    /// across a restart; the record behind it does not change.
+    pub hash: u64,
+    /// The next partition to propose it to, and the one past the last.
+    pub next: u16,
+    pub end: u16,
+    /// Partitions that have not decided it.
+    pub owed: u16,
+    /// A reservation some partition did not grant, or could not decide.
+    pub refused: u8,
+    pub len: u8,
+    pub answer: [u8; ANSWER_MAX],
+}
 
 /// The namespace PIC answers with a 1-byte ack or an encoded lookup /
 /// list / referenced response, all bounded by a read buffer.
@@ -106,34 +220,41 @@ pub struct ModuleState {
     pub metadata_ops_chan: i32,
     pub committed_chan: i32,
     pub replicated: u8,
-    /// Count of proposals THIS router forwarded whose commit hasn't
-    /// round-tripped yet. drain_committed only acks `responses` while
-    /// this is non-zero: replayed commits (proposer-WAL or Raft-log
-    /// replay at boot) arrive when it is 0 and are applied WITHOUT
-    /// acking — they answer no live request, and unsolicited ack bytes
-    /// would desynchronize the requester's response stream. Raft's
-    /// total order keeps the FIFO count aligned for live requests.
+    /// How many of `asked` are taken, and the oldest of them. A commit
+    /// answers one only under the correlation id it was proposed with:
+    /// every other node's commits, and this one's from before it started,
+    /// apply here and answer nobody.
     pub outstanding: u32,
-    /// Set when the proposer's OP_REPLAY_DRAINED marker arrives on
-    /// `committed`. Until then (replicated mode only) LOOKUPs answer
+    pub asked_head: u32,
+    pub asked: [Asked; INFLIGHT],
+    /// The last correlation id given to a request.
+    pub asked_corr: u32,
+    /// Every partition's state holds what the group had committed when
+    /// this node started. Until then (replicated mode only) LOOKUPs answer
     /// with a NOT_READY nak so readers retry instead of consuming a
     /// mid-replay (stale) pointer. Direct-apply mode is born ready.
     pub read_ready: u8,
+    /// `partitions` param: how many partitions the group hosts.
+    pub partitions: u16,
+    pub parts: [PartState; NS_PARTITIONS],
+    /// The partition `apply_record` is applying to, and the id of the
+    /// record it came in: 0 for one no node proposed.
+    pub ap_part: u16,
+    pub ap_id: u32,
+    /// Output for a capture's pieces and an image's outcome, or -1.
+    pub snapshot_chan: i32,
+    pub snap_out: image::SnapOut,
+    /// The capture or image under way.
+    pub snap: image::Snap,
+    pub captures: u32,
+    pub images: u32,
+    /// Records appended to the log since it was last replaced.
+    pub log_records: u32,
     /// Reassembly for the `committed` byte stream: records coalesce
     /// across channel reads (atomic writes, streaming reads), so the
     /// drain walks complete records and carries partial tails.
     pub cmt_asm: [u8; 8192],
     pub cmt_asm_len: usize,
-    /// Proof from the most recently applied committed record, and
-    /// whether one has been applied at all.
-    ///
-    /// The fence this PIC reports is only ever as strong as the last
-    /// commit it actually applied, so the proof is retained at the
-    /// point of application rather than reconstructed later. Cleared
-    /// state means nothing has been applied and there is nothing to
-    /// claim.
-    pub last_proof: super::decision::CommitProof,
-    pub has_proof: u8,
     /// Reassembly for the `requests` byte stream. A batching producer
     /// puts several records into one read and a read can end
     /// mid-record; both are the stream behaving normally.
@@ -148,6 +269,15 @@ pub struct ModuleState {
     /// records the revision it observed so a later `STAT` answers
     /// against the same view, which is what the surface promises.
     pub ns_open: [NsOpenSlot; NS_OPEN_MAX],
+    /// Writes taken off the provider surface (see `NsWrite`).
+    pub writes: [NsWrite; NS_WRITE_SLOTS],
+    /// Writes taken so far, which orders `writes`.
+    pub writes_taken: u64,
+    /// The last correlation id given to a proposal of one.
+    pub write_corr: u32,
+    /// A surface write had the last append, so requests go first on the
+    /// next step: neither stream can keep the log from the other.
+    pub writes_yield: u8,
     /// The answer this module owes. A channel that refuses the write
     /// leaves it owed rather than lost; no new work is taken until it
     /// lands.
@@ -173,6 +303,9 @@ pub struct ModuleState {
     /// Resumable WAL replay for the boot. Its buffer is the appender's
     /// frame, idle until the boot is done.
     pub replay: super::wal::WalReplay,
+    /// The repair of a tail the last run left torn, between the replay
+    /// and the first request.
+    pub tail: super::wal::WalTail,
     /// Length of a replayed record the arena could not decide yet (a
     /// snapshot read it needs is being fetched), or 0. It stays in the
     /// replay buffer and is applied before any later record.
@@ -191,29 +324,15 @@ pub struct ModuleState {
     /// has been taken off its stream and is not applied, acked, or
     /// discarded until the append resolves.
     pub wal_stage: u8,
-    /// Committed-stream staging: whether the record answers a live
-    /// local request and therefore owes an ack byte.
-    pub wal_stage_live: u8,
     /// The staged record is durable but its apply could not be decided
     /// yet: a snapshot read it needs is being fetched. The appender is
     /// idle and still holds the payload; the step re-applies it, and
     /// takes no other work, until it decides.
     pub stage_durable: u8,
-    /// Proof of the committed record staged, retained like `last_proof`
-    /// once that record applies.
-    pub stage_proof: super::decision::CommitProof,
-    /// Object ids a lifecycle sweep has reserved for deletion, by
-    /// hash. A BIND naming a reserved id is refused with
-    /// `NAK_RESERVED` so the sweep's absence proof holds up to the
-    /// deletion. Logged with the binds they exclude, and not
-    /// reinstated on replay — see `loam_wire::encode_gc_reserve_req`.
-    pub gc_reserved: [u64; GC_RESERVE_MAX],
-    /// Volume writer leases. Logged and, in replicated mode, proposed
-    /// like any mutating record, so every replica applies the same
-    /// verdicts in the same order. Carried across a WAL rotation by
-    /// seeding the new log with the table (`OP_LEASE_RESTORE`): no
-    /// snapshot holds it, and a fence forgotten is a fence reissued.
-    pub leases: super::state::LeaseTable<{ super::limits::LEASE_SLOTS }>,
+    /// The `writes` entry the staged record belongs to, as its index + 1;
+    /// 0 for a record off a channel. Its answer goes there, never to
+    /// `responses`.
+    pub stage_writer: u8,
     /// The verdict `apply_op` reached on the lease record it just
     /// applied, encoded for `respond_applied`. A verdict cannot be
     /// re-derived from the table afterwards the way a reservation can:
@@ -242,6 +361,8 @@ pub struct ModuleState {
     /// that ends a compaction resolves; `cmp_phase` is where it is.
     pub cmp_running: u8,
     pub cmp_phase: u8,
+    /// The compaction is putting an image in place (`image`).
+    pub cmp_image: u8,
     pub cmp_target_slot: u8,
     /// The generation being written. Owns the record bytes the
     /// provider has not taken yet.
@@ -368,6 +489,7 @@ pub const SUB_ARENA_BASE: usize = 2 * SUB_PAGE_HEAP_BYTES;
 /// the spare slots absorb a second sweep instance without making the
 /// table a queue.
 pub const GC_RESERVE_MAX: usize = 4;
+
 /// Nak byte for a BIND refused because its object id is reserved for
 /// deletion. Distinct from the generic 0xFF so a client can tell
 /// "retry this" from "this was wrong".
@@ -379,6 +501,10 @@ pub const BOOT_WAL: u8 = 1;
 pub const BOOT_SNAP: u8 = 2;
 pub const BOOT_REPLAY: u8 = 3;
 pub const BOOT_FAILED: u8 = 4;
+/// Replayed; a torn tail is being cut off before anything is appended.
+pub const BOOT_TAIL: u8 = 5;
+/// The record that ends the last run's reservations is being appended.
+pub const BOOT_MARK: u8 = 6;
 
 /// Replayed records handed to the arena per boot step. Bounded so a long
 /// log boots across steps rather than holding one past its deadline.
@@ -398,6 +524,15 @@ pub const WAL_STAGE_COMMITTED: u8 = 2;
 
 /// Compactor work bound per step.
 const CMP_RECORDS_PER_STEP: usize = 32;
+/// Committed records taken per step: what the metadata plane can commit in
+/// one, several times over, so a backlog drains.
+const COMMITS_PER_STEP: usize = 64;
+
+/// A log this many times the arena in records is replaced by one holding
+/// only what stands. Compaction replaces it too, but is paced by how many
+/// keys there are, and one key written for ever never fills an arena.
+const LOG_ROTATE_ARENAS: u32 = 8;
+
 /// Compaction triggers at 3/4 arena occupancy.
 const CMP_TRIGGER_NUM: usize = 3;
 const CMP_TRIGGER_DEN: usize = 4;
@@ -487,6 +622,7 @@ pub unsafe fn arm_wal_boot(state_ptr: *mut u8, wal_path: &[u8]) -> i32 {
     s.wal_opener = super::wal::WalOpener::new();
     s.snap_opener = super::snapshot::SnapBestOpener::new();
     s.replay.reset();
+    s.tail = super::wal::WalTail::new();
     s.replay_hold = 0;
     s.boot = BOOT_WAL;
     0
@@ -534,8 +670,8 @@ unsafe fn boot_step(s: &mut ModuleState, syscalls: &super::SyscallTable) -> Resu
                         // previous file.
                         s.appender.reset();
                         s.wal_stage = WAL_STAGE_NONE;
-                        s.wal_stage_live = 0;
                         s.stage_durable = 0;
+                        s.stage_writer = 0;
                         s.replay.reset();
                         s.replay_hold = 0;
                         // `minimal` carries no snapshot tier: the arena
@@ -570,11 +706,70 @@ unsafe fn boot_step(s: &mut ModuleState, syscalls: &super::SyscallTable) -> Resu
                     s.boot = BOOT_REPLAY;
                 }
             },
-            BOOT_REPLAY => {
-                if !replay_slice(s, syscalls) {
-                    return Ok(false);
+            BOOT_REPLAY => match replay_slice(s, syscalls) {
+                Ok(false) => return Ok(false),
+                Ok(true) => s.boot = BOOT_TAIL,
+                // A log that could not be read back holds records the
+                // arena lacks; serving on top of it would acknowledge
+                // against a state the next boot does not reproduce.
+                Err(rc) => {
+                    let _ = super::wal::wal_close(syscalls, s.wal_file);
+                    s.wal_file = -1;
+                    s.boot = BOOT_FAILED;
+                    s.boot_answer = rc;
+                    return Err(rc);
                 }
-                s.boot = BOOT_READY;
+            },
+            BOOT_TAIL => match s.tail.poll(syscalls, s.wal_file, path, s.replay.end()) {
+                super::wal::TailPoll::Pending => return Ok(false),
+                super::wal::TailPoll::Ready(file) => {
+                    s.wal_file = file;
+                    s.boot = BOOT_READY;
+                    // A reservation belongs to a sweep in one process, and
+                    // the restart ended it. The log has to say so, not
+                    // only this arena: the next replay would refuse the
+                    // binds taken from here on. In replicated mode the
+                    // log that says so is the group's (`PLANE_BOOT`).
+                    if s.replicated == 0 && s.parts[0].gc.iter().any(|r| r.taken != 0) {
+                        s.boot = BOOT_MARK;
+                    }
+                }
+                super::wal::TailPoll::Failed(rc) => {
+                    s.wal_file = -1;
+                    s.boot = BOOT_FAILED;
+                    s.boot_answer = rc;
+                    return Err(rc);
+                }
+            },
+            BOOT_MARK => {
+                let mark = image::CommitAt {
+                    plane: super::decision::PLANE_BOOT,
+                    partition: 0,
+                    partitions: s.partitions,
+                    term: 0,
+                    index: 0,
+                    id: 0,
+                    inner: &[],
+                };
+                let mut rec = [0u8; image::COMMIT_AT_HDR];
+                let n = image::encode_commit_at(&mark, &mut rec).unwrap_or(0);
+                let state = if s.appender.busy() {
+                    s.appender.poll(syscalls, s.wal_file)
+                } else {
+                    s.appender.begin(syscalls, s.wal_file, &rec[..n])
+                };
+                match state {
+                    super::wal::AppendState::Pending => return Ok(false),
+                    super::wal::AppendState::Durable => {
+                        s.parts[0].node_started(0);
+                        s.boot = BOOT_READY;
+                    }
+                    _ => {
+                        s.boot = BOOT_FAILED;
+                        s.boot_answer = answer::IO_FAILED;
+                        return Err(s.boot_answer);
+                    }
+                }
             }
             // `BOOT_FAILED`: refused on this step and every later one,
             // with the answer the refused open stood for.
@@ -583,8 +778,9 @@ unsafe fn boot_step(s: &mut ModuleState, syscalls: &super::SyscallTable) -> Resu
     }
 }
 
-/// Replay up to `REPLAY_PER_STEP` WAL records into the arena. True once
-/// the log is replayed.
+/// Replay up to `REPLAY_PER_STEP` WAL records into the arena. `Ok(true)`
+/// once the log is replayed, `Err` with the provider's answer when it
+/// could not be read.
 ///
 /// Records are taken one per `WalReplay::poll` so that a record whose
 /// apply cannot be decided yet — a snapshot read it needs is being
@@ -592,17 +788,14 @@ unsafe fn boot_step(s: &mut ModuleState, syscalls: &super::SyscallTable) -> Resu
 /// (`replay_hold`), and is applied before anything after it. A poll that
 /// hands over no record and is not done is the provider fetching: the
 /// replay resumes on a later step where it stopped.
-///
-/// A replay that fails to read part-way keeps what it applied, as the
-/// one-shot replay did: the log up to there is the arena's state.
-unsafe fn replay_slice(s: &mut ModuleState, syscalls: &super::SyscallTable) -> bool {
+unsafe fn replay_slice(s: &mut ModuleState, syscalls: &super::SyscallTable) -> Result<bool, i32> {
     let sptr = s as *mut ModuleState;
     // The appender is idle for the whole boot, so its frame outlives
     // every step of the replay, as `WalReplay` needs.
     let scratch: &mut [u8] = &mut *((*sptr).appender.idle_buffer() as *mut [u8]);
     if scratch.is_empty() {
         // Not reachable: nothing stages an append during the boot.
-        return false;
+        return Ok(false);
     }
     let file = s.wal_file;
     let mut handed = 0u32;
@@ -613,8 +806,8 @@ unsafe fn replay_slice(s: &mut ModuleState, syscalls: &super::SyscallTable) -> b
                 s.replay_hold = 0;
                 continue;
             };
-            if !replay_apply(&mut *sptr, syscalls, payload) {
-                return false;
+            if !replay_apply(&mut *sptr, syscalls, payload)? {
+                return Ok(false);
             }
             s.replay_hold = 0;
             handed = handed.wrapping_add(1);
@@ -622,74 +815,71 @@ unsafe fn replay_slice(s: &mut ModuleState, syscalls: &super::SyscallTable) -> b
         }
         let mut took = false;
         let mut held = 0usize;
+        let mut refused = None;
         let rc = (*sptr)
             .replay
             .poll(syscalls, file, &mut *scratch, 1, |payload| {
                 took = true;
-                if !replay_apply(&mut *sptr, syscalls, payload) {
-                    held = payload.len();
+                match replay_apply(&mut *sptr, syscalls, payload) {
+                    Ok(true) => {}
+                    Ok(false) => held = payload.len(),
+                    Err(rc) => refused = Some(rc),
                 }
                 true
             });
+        if let Some(rc) = refused {
+            return Err(rc);
+        }
         if held != 0 {
             s.replay_hold = held as u32;
         }
         match rc {
             super::wal::ReplayPoll::Pending => {
                 if !took {
-                    return false;
+                    return Ok(false);
                 }
             }
             super::wal::ReplayPoll::Done(applied) => {
                 s.ops_applied = applied;
+                s.log_records = applied;
                 // A record held on the last poll still has to land.
                 if s.replay_hold != 0 {
                     continue;
                 }
-                return true;
+                return Ok(true);
             }
-            super::wal::ReplayPoll::Failed(_) => {
-                if s.replay_hold != 0 {
-                    continue;
-                }
-                return true;
-            }
+            super::wal::ReplayPoll::Failed(e) => return Err(e.answer()),
         }
         handed = handed.wrapping_add(1);
     }
-    false
+    Ok(false)
 }
 
-/// Apply one replayed record. False when its apply cannot be decided
+/// Apply one replayed record. `Ok(false)` when its apply cannot be decided
 /// yet (a snapshot read is being fetched): nothing changed, and the
-/// caller offers the same record again later.
+/// caller offers the same record again later. `Err` refuses the boot: the
+/// record was acknowledged, and a state without it is not this log's.
 unsafe fn replay_apply(
     s: &mut ModuleState,
     syscalls: &super::SyscallTable,
     payload: &[u8],
-) -> bool {
-    // A deletion reservation belongs to a sweep in THIS process, and
-    // a restart has ended it. Reinstating one the sweep never got to
-    // release would refuse every volume flush from then on.
-    // What a reservation decided about expired flushes is part of
-    // the log's history, though, and replays.
-    let op = super::wire::peek_opcode(payload);
-    if op == Some(super::wire::OP_GC_RESERVE) {
-        if let Ok((_, now)) = super::wire::decode_gc_reserve_req(payload) {
-            let _ = s.leases.end_expired_flushes(now);
-        }
-        return true;
-    }
-    if op == Some(super::wire::OP_GC_RELEASE) {
-        return true;
-    }
+) -> Result<bool, i32> {
+    // Deletion reservations replay like any record: a write one of them
+    // refused was logged before it was refused, and must be refused again
+    // here.
     match apply_op(s, syscalls, payload) {
-        Err(ApplyFault::Pending) => false,
+        Err(ApplyFault::Pending) => Ok(false),
+        Err(ApplyFault::Unreadable) => Err(answer::IO_FAILED),
+        Err(ApplyFault::Misfit) => {
+            const LINE: &[u8] = b"[ns] log is of another partition count";
+            fluxor_rt::dev_log(syscalls, 3, LINE.as_ptr(), LINE.len());
+            Err(answer::INVALID)
+        }
         Err(_) => {
             s.apply_errors = s.apply_errors.wrapping_add(1);
-            true
+            Ok(true)
         }
-        Ok(_) => true,
+        Ok(_) => Ok(true),
     }
 }
 
@@ -736,20 +926,39 @@ unsafe fn init_state(
     s.replicated = 0;
     s.outstanding = 0;
     s.cmt_asm_len = 0;
-    s.last_proof = super::decision::CommitProof {
-        source: [0u8; 16],
-        term: 0,
-        index: 0,
-        quorum: 0,
-        witness: [0u8; 32],
-    };
-    s.has_proof = 0;
-    s.stage_proof = s.last_proof;
+    s.asked_head = 0;
+    s.asked_corr = 0;
+    s.partitions = 1;
+    s.ap_part = 0;
+    s.ap_id = 0;
+    s.snapshot_chan = -1;
+    s.snap_out.reset();
+    s.captures = 0;
+    s.images = 0;
+    s.log_records = 0;
+    // All zero is a partition nothing has happened to, and no snapshot
+    // under way; in place for the same reason as the binding arena.
+    core::ptr::write_bytes(
+        core::ptr::addr_of_mut!(s.parts) as *mut u8,
+        0,
+        core::mem::size_of::<[PartState; NS_PARTITIONS]>(),
+    );
+    core::ptr::write_bytes(
+        core::ptr::addr_of_mut!(s.snap) as *mut u8,
+        0,
+        core::mem::size_of::<image::Snap>(),
+    );
     s.req_asm_len = 0;
     s.req_resyncing = 0;
     for slot in s.ns_open.iter_mut() {
         slot.in_use = 0;
     }
+    for w in s.writes.iter_mut() {
+        w.state = W_FREE;
+    }
+    s.writes_taken = 0;
+    s.write_corr = 0;
+    s.writes_yield = 0;
     s.read_ready = 1; // replicated init clears it (see set_replication_channels)
                       // In-place zeroing, NOT `= State::new()`: at service-class
                       // capacity the by-value construction is a multi-MB stack
@@ -764,8 +973,8 @@ unsafe fn init_state(
     s.apply_errors = 0;
     s.wal_file = -1;
     s.wal_stage = WAL_STAGE_NONE;
-    s.wal_stage_live = 0;
     s.stage_durable = 0;
+    s.stage_writer = 0;
     core::ptr::write_bytes(
         core::ptr::addr_of_mut!(s.appender) as *mut u8,
         0,
@@ -791,6 +1000,7 @@ unsafe fn init_state(
         0,
         core::mem::size_of::<super::wal::WalReplay>(),
     );
+    s.tail = super::wal::WalTail::new();
     core::ptr::write_bytes(
         core::ptr::addr_of_mut!(s.cmp_writer) as *mut u8,
         0,
@@ -808,14 +1018,7 @@ unsafe fn init_state(
     );
     s.cmp_running = 0;
     s.cmp_phase = CMP_IDLE;
-    s.gc_reserved = [0u64; GC_RESERVE_MAX];
-    // All-zero is the empty table; in place for the same reason as
-    // the binding arena.
-    core::ptr::write_bytes(
-        core::ptr::addr_of_mut!(s.leases) as *mut u8,
-        0,
-        core::mem::size_of::<super::state::LeaseTable<{ super::limits::LEASE_SLOTS }>>(),
-    );
+    s.cmp_image = 0;
     s.lease_resp = [0u8; super::wire::LEASE_RESP_LEN];
     s.volume_resp = [0u8; super::wire::VOLUME_RESP_LEN];
     s.snap_file = -1;
@@ -906,12 +1109,27 @@ unsafe fn step_body(state_ptr: *mut u8) -> StepReturn {
 
     // Incremental snapshot compaction: bounded records/step.
     compaction_step(s, syscalls);
+    // A partition being written out, or an image's outcome.
+    image::step(s, syscalls);
+    answer_asked(s, syscalls);
     // A WAL rotation in flight owns the log: nothing may be appended to
     // the live file, which the rename is about to discard, and the lease
     // table the new log is being seeded from must hold still. Every
     // mutating record is logged before it applies, so holding back the
     // ones not yet logged is what keeps both true.
     let rotating = s.rotator.busy();
+
+    // Surface writes take the log ahead of the channel's, except on the
+    // step after one of them had it.
+    expire_writes(s);
+    let yielded = s.writes_yield != 0;
+    s.writes_yield = 0;
+    if !rotating && !yielded {
+        start_writes(s, syscalls);
+        if s.wal_stage != WAL_STAGE_NONE {
+            return StepReturn::Continue;
+        }
+    }
 
     // `requests` is a byte stream. Refill a reassembly buffer, then
     // take whole records off the front of it — up to the step budget,
@@ -960,8 +1178,10 @@ unsafe fn step_body(state_ptr: *mut u8) -> StepReturn {
             Err(_) => {
                 s.apply_errors = s.apply_errors.wrapping_add(1);
                 if s.req_resyncing == 0 {
+                    if !respond_in_turn(s, syscalls, 0xFF) {
+                        break;
+                    }
                     s.req_resyncing = 1;
-                    respond(s, syscalls, 0xFF);
                 }
                 req_off += 1;
                 handled = handled.wrapping_add(1);
@@ -992,8 +1212,11 @@ unsafe fn step_body(state_ptr: *mut u8) -> StepReturn {
                 | super::wire::OP_VOLUME_ROOTS),
             ) => op,
             _ => {
+                if !respond_in_turn(s, syscalls, 0xFF) {
+                    req_off -= rec_len;
+                    break;
+                }
                 s.apply_errors = s.apply_errors.wrapping_add(1);
-                respond(s, syscalls, 0xFF);
                 handled = handled.wrapping_add(1);
                 continue;
             }
@@ -1014,10 +1237,17 @@ unsafe fn step_body(state_ptr: *mut u8) -> StepReturn {
             || op == super::wire::OP_RETAINED
             || op == super::wire::OP_VOLUME_ROOTS
         {
+            if s.outstanding != 0 {
+                // Its answer may be a page, which waits here rather than
+                // in the table of the ones ahead of it. A read behind a
+                // write also sees it.
+                req_off -= rec_len;
+                break;
+            }
             if s.replicated != 0 && s.read_ready == 0 {
                 // Replay hasn't converged: answering now could serve a
                 // stale pointer. Distinct NOT_READY nak → reader retries.
-                respond(s, syscalls, 0xFE);
+                respond(s, syscalls, super::wire::NAK_NOT_READY);
                 handled = handled.wrapping_add(1);
                 continue;
             }
@@ -1039,40 +1269,23 @@ unsafe fn step_body(state_ptr: *mut u8) -> StepReturn {
             continue;
         }
 
+        // Replicated mode: mutating ops are proposed to the metadata
+        // plane instead of being applied here. The apply + ack happen
+        // in drain_committed() when the commit round-trips.
+        if s.replicated != 0 {
+            if !ask(s, syscalls, op, bytes) {
+                req_off -= rec_len;
+                break;
+            }
+            handled = handled.wrapping_add(1);
+            continue;
+        }
+
         // Not logged yet, so it waits for the rotation, at the head of
         // the stream.
         if rotating {
             req_off -= rec_len;
             break;
-        }
-
-        // Replicated mode: mutating ops are proposed to the metadata
-        // plane instead of being applied here. The apply + 1-byte ack
-        // happen in drain_committed() when the commit round-trips.
-        if s.replicated != 0 {
-            match super::decision::encode_propose(
-                &mut s.append_scratch,
-                super::decision::PLANE_NAMESPACE,
-                0,
-                bytes,
-            ) {
-                Ok(n) => {
-                    let wrote =
-                        (syscalls.channel_write)(s.metadata_ops_chan, s.append_scratch.as_ptr(), n);
-                    if wrote != n as i32 {
-                        s.apply_errors = s.apply_errors.wrapping_add(1);
-                        respond(s, syscalls, 0xFF);
-                    } else {
-                        s.outstanding = s.outstanding.wrapping_add(1);
-                    }
-                }
-                Err(_) => {
-                    s.apply_errors = s.apply_errors.wrapping_add(1);
-                    respond(s, syscalls, 0xFF);
-                }
-            }
-            handled = handled.wrapping_add(1);
-            continue;
         }
 
         // A WAL that was configured and is now gone is not the same
@@ -1092,7 +1305,7 @@ unsafe fn step_body(state_ptr: *mut u8) -> StepReturn {
         // but not finished it leaves the record staged and the step
         // returns; the arena and the ack wait for the fence.
         if s.wal_file >= 0 {
-            match s.appender.begin(syscalls, s.wal_file, bytes) {
+            match append(s, syscalls, bytes) {
                 super::wal::AppendState::Durable => {}
                 super::wal::AppendState::Pending => {
                     s.wal_stage = WAL_STAGE_REQUEST;
@@ -1145,6 +1358,10 @@ unsafe fn step_body(state_ptr: *mut u8) -> StepReturn {
         s.req_asm_len = remaining;
     }
 
+    if yielded && !rotating && s.wal_stage == WAL_STAGE_NONE {
+        start_writes(s, syscalls);
+    }
+
     if s.replicated != 0 && !rotating && s.wal_stage == WAL_STAGE_NONE {
         drain_committed(s, syscalls);
     }
@@ -1168,167 +1385,513 @@ pub unsafe fn set_replication_channels(
     s.metadata_ops_chan = metadata_ops_chan;
     s.committed_chan = committed_chan;
     s.replicated = u8::from(metadata_ops_chan >= 0 && committed_chan >= 0);
-    if s.replicated != 0 {
-        // Not readable until the proposer signals replay convergence.
-        s.read_ready = 0;
+    // Replicated, not readable until this start's boot record commits.
+    refresh_ready(s);
+}
+
+/// How many partitions the group hosts, and where a partition's image goes.
+/// Refused: a count this build has no table for, one without a metadata
+/// plane to number the partitions, and more than one without a log. The
+/// partitions share the arena, so only the log and its snapshot keep a full
+/// one from being decided by what another partition holds.
+///
+/// # Safety
+/// `state_ptr` must point at an initialized `ModuleState`, with its
+/// `wal_path` and its replication channels set.
+pub unsafe fn set_partitions(state_ptr: *mut u8, partitions: u16, snapshot_chan: i32) -> i32 {
+    if state_ptr.is_null() {
+        return -1;
+    }
+    let s = &mut *(state_ptr as *mut ModuleState);
+    if partitions == 0
+        || partitions as usize > NS_PARTITIONS
+        || (partitions > 1 && (s.replicated == 0 || s.wal_path_len == 0))
+    {
+        return answer::INVALID;
+    }
+    s.partitions = partitions;
+    s.snapshot_chan = snapshot_chan;
+    0
+}
+
+/// Work out whether reads may be answered.
+pub(crate) fn refresh_ready(s: &mut ModuleState) {
+    let n = (s.partitions as usize).min(NS_PARTITIONS);
+    s.read_ready = u8::from(s.replicated == 0 || s.parts.iter().take(n).all(|p| p.serving()));
+}
+
+/// The partition the provider surface's one flat keyspace is in.
+fn surface_part(s: &ModuleState) -> usize {
+    super::decision::partition_of(&[], s.partitions) as usize
+}
+
+/// Stage `record` at the end of the log.
+unsafe fn append(
+    s: &mut ModuleState,
+    syscalls: &super::SyscallTable,
+    record: &[u8],
+) -> super::wal::AppendState {
+    s.log_records = s.log_records.saturating_add(1);
+    s.appender.begin(syscalls, s.wal_file, record)
+}
+
+// ── Requests on their way through the metadata plane ───────────────
+
+/// The root a mutating record is of; `None` for one that does not decode.
+fn record_root(op: u8, bytes: &[u8]) -> Option<&[u8]> {
+    use super::wire;
+    Some(match op {
+        wire::OP_BIND => wire::decode_bind(bytes).ok()?.namespace_root,
+        wire::OP_RENAME => wire::decode_rename(bytes).ok()?.namespace_root,
+        wire::OP_UNBIND => wire::decode_unbind(bytes).ok()?.namespace_root,
+        wire::OP_RETAIN => wire::decode_retain(bytes).ok()?.namespace_root,
+        wire::OP_LEASE => wire::decode_lease_req(bytes).ok()?.namespace_root,
+        wire::OP_VOLUME => wire::decode_volume_req(bytes).ok()?.namespace_root,
+        _ => return None,
+    })
+}
+
+/// Take the entry behind the newest one; `None` when none is free.
+fn take_asked(s: &mut ModuleState) -> Option<&mut Asked> {
+    if s.outstanding as usize >= INFLIGHT {
+        return None;
+    }
+    let at = (s.asked_head as usize + s.outstanding as usize) % INFLIGHT;
+    s.outstanding += 1;
+    let e = &mut s.asked[at];
+    e.next = 0;
+    e.end = 0;
+    e.owed = 0;
+    e.refused = 0;
+    e.len = 0;
+    Some(e)
+}
+
+/// Answer the request at the head of the stream with `byte`, behind the
+/// answers owed to the ones before it. False when there is no room to.
+unsafe fn respond_in_turn(s: &mut ModuleState, syscalls: &super::SyscallTable, byte: u8) -> bool {
+    if s.outstanding == 0 {
+        respond(s, syscalls, byte);
+        return true;
+    }
+    match take_asked(s) {
+        Some(e) => {
+            e.answer[0] = byte;
+            e.len = 1;
+            true
+        }
+        None => false,
     }
 }
 
-/// Drain Committed records from the metadata plane and apply them.
-/// Record: [0x11][plane][corr u32][quorum u8][epoch u64][len u16][inner].
-/// The inner bytes are the original namespace event — the same shape
-/// `requests` carries — so the apply path is shared. Each applied op
-/// acks 1 byte to `responses` (the requester sees the ack only after
-/// the metadata plane committed: that IS the fence).
-unsafe fn drain_committed(s: &mut ModuleState, syscalls: &super::SyscallTable) {
-    // Refill the reassembly buffer from the byte stream.
-    loop {
-        let space = s.cmt_asm.len() - s.cmt_asm_len;
-        if space == 0 {
-            break;
+/// Propose the mutating request at the head of the stream to the
+/// partition its root is in, or to every one for a deletion reservation: an
+/// object may be bound under any root. False while it must stay at the head:
+/// the plane has not taken all of it, or too many are unanswered.
+unsafe fn ask(s: &mut ModuleState, syscalls: &super::SyscallTable, op: u8, bytes: &[u8]) -> bool {
+    let newest = (s.asked_head as usize + s.outstanding.saturating_sub(1) as usize) % INFLIGHT;
+    let sending = s.outstanding != 0 && s.asked[newest].next < s.asked[newest].end;
+    if !sending {
+        let gc = op == super::wire::OP_GC_RESERVE || op == super::wire::OP_GC_RELEASE;
+        if op == super::wire::OP_GC_RESERVE && s.read_ready == 0 {
+            // This start's boot record would end it as soon as granted.
+            return respond_in_turn(s, syscalls, super::wire::NAK_NOT_READY);
         }
-        let n = (syscalls.channel_read)(
-            s.committed_chan,
-            s.cmt_asm.as_mut_ptr().add(s.cmt_asm_len),
-            space,
-        );
-        if n <= 0 {
-            break;
-        }
-        s.cmt_asm_len += n as usize;
+        let to = if gc {
+            super::wire::decode_gc_reserve_req(bytes)
+                .ok()
+                .map(|_| (0, s.partitions))
+        } else {
+            record_root(op, bytes).map(|root| {
+                let p = super::decision::partition_of(root, s.partitions);
+                (p, p + 1)
+            })
+        };
+        let Some((next, end)) = to.filter(|_| bytes.len() <= super::decision::MAX_INNER) else {
+            if !respond_in_turn(s, syscalls, 0xFF) {
+                return false;
+            }
+            s.apply_errors = s.apply_errors.wrapping_add(1);
+            return true;
+        };
+        let corr = s.asked_corr.wrapping_add(1) & !WRITE_CORR;
+        let hash = super::hash::fnv1a64(bytes);
+        let Some(e) = take_asked(s) else {
+            return false;
+        };
+        e.corr = corr;
+        e.hash = hash;
+        e.next = next;
+        e.end = end;
+        e.owed = end - next;
+        s.asked_corr = corr;
     }
-    // Record boundaries and field offsets come from the decision wire
-    // rather than from constants restated here: this drain is where
-    // the commit proof enters the PIC, and an offset copied into this
-    // file is how a field on that record stops being read.
-    let mut off = 0usize;
-    while off < s.cmt_asm_len {
-        let rec_len = match super::decision::record_len(&s.cmt_asm[off..s.cmt_asm_len]) {
+    let at = (s.asked_head as usize + s.outstanding as usize - 1) % INFLIGHT;
+    while s.asked[at].next < s.asked[at].end {
+        let (corr, partition) = (s.asked[at].corr, s.asked[at].next);
+        if !propose(s, syscalls, partition, corr, bytes) {
+            return false;
+        }
+        s.asked[at].next += 1;
+    }
+    true
+}
+
+/// Hand the metadata plane one record. False when its channel is full:
+/// nothing was taken. Built off the state's scratch, which a rotation in
+/// flight may be seeding a log from.
+unsafe fn propose(
+    s: &ModuleState,
+    syscalls: &super::SyscallTable,
+    partition: u16,
+    corr: u32,
+    record: &[u8],
+) -> bool {
+    let mut out = [0u8; super::decision::PROPOSE_HDR + super::decision::MAX_INNER];
+    let Ok(n) = super::decision::encode_propose(
+        &mut out,
+        super::decision::PLANE_NAMESPACE,
+        partition,
+        corr,
+        record,
+    ) else {
+        // Not reachable: the callers bound what they propose.
+        return false;
+    };
+    (syscalls.channel_write)(s.metadata_ops_chan, out.as_ptr(), n) == n as i32
+}
+
+/// A partition's decision on the request proposed as `corr`: `ans`. One
+/// that went to several is answered once all have decided, by the first
+/// refusal there was.
+fn decide_asked(s: &mut ModuleState, corr: u32, hash: Option<u64>, ans: &[u8]) {
+    for i in 0..s.outstanding as usize {
+        let at = (s.asked_head as usize + i) % INFLIGHT;
+        let e = &mut s.asked[at];
+        if e.owed == 0 || e.corr != corr || hash.is_some_and(|h| h != e.hash) {
+            continue;
+        }
+        e.owed -= 1;
+        if e.refused == 0 {
+            copy_field(&mut e.answer, ans);
+            e.len = ans.len().min(ANSWER_MAX) as u8;
+            e.refused = u8::from(ans.len() == 1 || ans == [super::wire::OP_GC_RESERVE, 0]);
+        }
+        return;
+    }
+}
+
+/// Send the answers that are due, oldest request first.
+unsafe fn answer_asked(s: &mut ModuleState, syscalls: &super::SyscallTable) {
+    while s.outstanding != 0 && !s.reply.owed() {
+        let e = s.asked[s.asked_head as usize % INFLIGHT];
+        if e.owed != 0 || e.next < e.end {
+            return;
+        }
+        s.asked_head = ((s.asked_head as usize + 1) % INFLIGHT) as u32;
+        s.outstanding -= 1;
+        if s.out_chan >= 0 {
+            let ans = &e.answer[..(e.len as usize).min(ANSWER_MAX)];
+            let _ = s.reply.send(syscalls.channel_write, s.out_chan, ans);
+        }
+    }
+}
+
+// ── The committed stream ───────────────────────────────────────────
+
+/// Take what the metadata plane has committed, in order.
+///
+/// This stream is what makes this module's state the group's, so nothing in
+/// it is ever passed over for want of something here: a commit that cannot
+/// be logged, or judged against a snapshot that cannot be read, stays at the
+/// head of `cmt_asm` and is asked again, and everything behind it waits. The
+/// record leaves the buffer only once its effect is in place.
+unsafe fn drain_committed(s: &mut ModuleState, syscalls: &super::SyscallTable) {
+    for _ in 0..COMMITS_PER_STEP {
+        if s.snap.holds_stream() || s.wal_stage != WAL_STAGE_NONE || s.rotator.busy() {
+            break;
+        }
+        // Record boundaries and field offsets come from the decision wire
+        // rather than from constants restated here: this drain is where
+        // the commit proof enters the PIC, and an offset copied into this
+        // file is how a field on that record stops being read.
+        let len = match super::decision::record_len(&s.cmt_asm[..s.cmt_asm_len]) {
             Ok(Some(n)) => n,
-            Ok(None) => break, // partial record: wait for more bytes
+            Ok(None) => {
+                let space = s.cmt_asm.len() - s.cmt_asm_len;
+                if space == 0 {
+                    break;
+                }
+                let n = (syscalls.channel_read)(
+                    s.committed_chan,
+                    s.cmt_asm.as_mut_ptr().add(s.cmt_asm_len),
+                    space,
+                );
+                if n <= 0 {
+                    break;
+                }
+                s.cmt_asm_len += (n as usize).min(space);
+                continue;
+            }
             Err(_) => {
                 // Unknown opcode: skip one byte to resync.
                 s.apply_errors = s.apply_errors.wrapping_add(1);
-                off += 1;
+                consume_committed(s, 1);
                 continue;
             }
         };
-        if s.cmt_asm[off] == super::decision::OP_REPLAY_DRAINED {
-            s.read_ready = 1;
-            off += rec_len;
-            continue;
-        }
-        let (inner_len, proof) =
-            match super::decision::decode_committed(&s.cmt_asm[off..off + rec_len]) {
-                Ok(c) if c.plane == super::decision::PLANE_NAMESPACE => (c.inner.len(), c.proof),
-                _ => {
-                    s.apply_errors = s.apply_errors.wrapping_add(1);
-                    off += rec_len;
-                    continue;
-                }
-            };
-        // Copy the inner out so the arena/WAL calls don't alias cmt_asm.
-        // Sized to the largest record the WAL takes: a commit is logged
-        // before it applies, so no smaller bound is one a request of this
-        // module's can exceed and still be answered.
-        let mut inner_buf = [0u8; STAGED_REC];
-        if inner_len > inner_buf.len() {
-            s.apply_errors = s.apply_errors.wrapping_add(1);
-            off += rec_len;
-            continue;
-        }
-        let hdr = super::decision::COMMITTED_HDR;
-        inner_buf[..inner_len].copy_from_slice(&s.cmt_asm[off + hdr..off + hdr + inner_len]);
-        let inner = &inner_buf[..inner_len];
-        // A restore record is this module's own log entry, never a
-        // proposal. One arriving as a commit could set a fence or a
-        // binding directly, so it is refused; it answers no request of
-        // ours.
-        if inner.first() == Some(&super::wire::OP_LEASE_RESTORE)
-            || inner.first() == Some(&super::wire::OP_BINDING_RESTORE)
-        {
-            s.apply_errors = s.apply_errors.wrapping_add(1);
-            off += rec_len;
-            continue;
-        }
-        let live = s.outstanding > 0;
-        // The local WAL is this PIC's recovery authority (see
-        // `docs/architecture.md`), so a committed record that cannot
-        // be logged locally must not be applied or acked: the plane
-        // upstream is a delivery buffer, not a replayable history.
-        // That holds whether the append fails or the log is gone
-        // altogether — `wal_path_len` is what separates a lost log
-        // from channel-only mode, where there was never one to lose.
-        if s.wal_file < 0 && s.wal_path_len > 0 {
-            s.apply_errors = s.apply_errors.wrapping_add(1);
-            if live {
-                s.outstanding -= 1;
-                respond(s, syscalls, 0xFF);
-            }
-            off += rec_len;
-            continue;
-        }
-        if s.wal_file >= 0 {
-            match s.appender.begin(syscalls, s.wal_file, inner) {
-                super::wal::AppendState::Durable => {}
-                super::wal::AppendState::Pending => {
-                    s.wal_stage = WAL_STAGE_COMMITTED;
-                    s.wal_stage_live = u8::from(live);
-                    s.stage_proof = proof;
-                    off += rec_len;
-                    break;
-                }
-                _ => {
-                    s.apply_errors = s.apply_errors.wrapping_add(1);
-                    if live {
-                        s.outstanding -= 1;
-                        respond(s, syscalls, 0xFF);
-                    }
-                    off += rec_len;
-                    continue;
-                }
-            }
-        }
-        let result = apply_op(s, syscalls, inner);
-        if result == Err(ApplyFault::Pending) {
-            if s.wal_file >= 0 {
-                // Logged, not yet decided: a snapshot read the apply
-                // needs is being fetched. Staged like an append still in
-                // flight, so it owns the following steps until it lands.
-                s.wal_stage = WAL_STAGE_COMMITTED;
-                s.wal_stage_live = u8::from(live);
-                s.stage_durable = 1;
-                s.stage_proof = proof;
-                off += rec_len;
-            }
-            // Without a log, the record stays in the reassembly buffer
-            // and is offered again on the next drain.
+        // The buffer is not written while a record in it is being taken.
+        let rec = &*(&s.cmt_asm[..len] as *const [u8]);
+        if !take_record(s, syscalls, rec) {
             break;
         }
-        match result {
-            Ok(_) => {
-                s.ops_applied = s.ops_applied.wrapping_add(1);
-                s.last_proof = proof;
-                s.has_proof = 1;
-                if live {
-                    s.outstanding -= 1;
-                    respond_applied(s, syscalls, inner, result);
-                }
+        consume_committed(s, len);
+    }
+    answer_asked(s, syscalls);
+}
+
+fn consume_committed(s: &mut ModuleState, n: usize) {
+    let n = n.min(s.cmt_asm_len);
+    s.cmt_asm.copy_within(n..s.cmt_asm_len, 0);
+    s.cmt_asm_len -= n;
+}
+
+/// Take one record off the stream. False while it must stay at its head.
+unsafe fn take_record(s: &mut ModuleState, syscalls: &super::SyscallTable, rec: &[u8]) -> bool {
+    use super::decision;
+    match rec.first() {
+        Some(&decision::OP_COMMITTED) => match decision::decode_committed(rec) {
+            Ok(c) => return take_commit(s, syscalls, &c),
+            Err(_) => s.apply_errors = s.apply_errors.wrapping_add(1),
+        },
+        Some(&decision::OP_ABORTED) => {
+            // The plane declined it, so nothing was written.
+            let corr = decision::decode_aborted(rec).map_or(0, |a| a.correlation_id);
+            match proposed_write(s, corr, None) {
+                Some(i) => finish_write(s, i, answer::RETRY),
+                None if corr & WRITE_CORR == 0 => decide_asked(s, corr, None, &[0xFF]),
+                None => {}
             }
-            Err(_) => {
-                s.apply_errors = s.apply_errors.wrapping_add(1);
-                if live {
-                    s.outstanding -= 1;
-                    respond_applied(s, syscalls, inner, result);
-                }
+            s.apply_errors = s.apply_errors.wrapping_add(1);
+        }
+        Some(&decision::OP_SNAP_CAPTURE) => {
+            if let Ok(h) = decision::decode_snap_capture(rec) {
+                return image::capture(s, &h);
             }
         }
-        off += rec_len;
+        Some(&decision::OP_SNAP_IMAGE) => {
+            if let Ok((h, bytes)) = decision::decode_snap_piece(rec) {
+                return image::image_piece(s, syscalls, &h, bytes);
+            }
+        }
+        _ => s.apply_errors = s.apply_errors.wrapping_add(1),
     }
-    if off > 0 {
-        s.cmt_asm.copy_within(off..s.cmt_asm_len, 0);
-        s.cmt_asm_len -= off;
+    true
+}
+
+/// Tell whoever here proposed `c` that its record did not go through. What
+/// is held at the head of the stream may yet apply, so this answers once and
+/// the answer is that it is not known to have.
+unsafe fn refuse_commit(s: &mut ModuleState, c: &super::decision::DecodedCommitted<'_>) {
+    if !c.head.own() || c.head.plane != super::decision::PLANE_NAMESPACE {
+        return;
     }
+    let corr = c.head.correlation_id;
+    let hash = Some(super::hash::fnv1a64(c.inner));
+    if let Some(i) = proposed_write(s, corr, hash) {
+        finish_write(s, i, answer::IO_FAILED);
+    } else if corr & WRITE_CORR == 0 {
+        decide_asked(s, corr, hash, &[0xFF]);
+    }
+}
+
+/// Whether a commit's record is one a request of some node's can have made,
+/// for a key of the partition it committed in. A restore record is this
+/// module's own log entry: one arriving as a commit could set a fence or a
+/// binding directly.
+fn proposable(s: &ModuleState, partition: u16, inner: &[u8]) -> bool {
+    let Some(op) = super::wire::peek_opcode(inner) else {
+        return false;
+    };
+    if op == super::wire::OP_GC_RESERVE || op == super::wire::OP_GC_RELEASE {
+        return super::wire::decode_gc_reserve_req(inner).is_ok();
+    }
+    record_root(op, inner)
+        .is_some_and(|root| super::decision::partition_of(root, s.partitions) == partition)
+}
+
+/// Apply one commit, this node's own or another's. False while it must
+/// stay at the head of the stream.
+unsafe fn take_commit(
+    s: &mut ModuleState,
+    syscalls: &super::SyscallTable,
+    c: &super::decision::DecodedCommitted<'_>,
+) -> bool {
+    use super::decision;
+    let h = &c.head;
+    let (term, index) = (c.proof.term, c.proof.index);
+    let boot = h.plane == decision::PLANE_BOOT;
+    if h.partition >= s.partitions {
+        s.apply_errors = s.apply_errors.wrapping_add(1);
+        refuse_commit(s, c);
+        return true;
+    }
+    let at = h.partition as usize;
+    if h.logged() {
+        let p = &mut s.parts[at];
+        if p.foreign == 0 && p.index != 0 {
+            // One log's terms never go back, hold one entry at each
+            // index, and put what this node proposed after starting past
+            // everything it had applied before.
+            let other_log = if index > p.index {
+                term < p.term
+            } else {
+                (index == p.index && term != p.term) || (boot && h.own())
+            };
+            if other_log {
+                p.foreign = 1;
+                const LINE: &[u8] = b"[ns] state is not of this log: waiting for an image";
+                fluxor_rt::dev_log(syscalls, 3, LINE.as_ptr(), LINE.len());
+                refresh_ready(s);
+            } else if index <= p.index {
+                // Applied already.
+                refuse_commit(s, c);
+                return true;
+            }
+        }
+        let p = &mut s.parts[at];
+        if p.partial != 0 && p.behind == 0 {
+            // Its image was given up half way. Say so, or the log goes on
+            // past a state that is not there.
+            p.behind = 1;
+            image::refuse(s, h.partition);
+            return false;
+        }
+        if p.foreign != 0 || p.behind != 0 {
+            if boot && h.own() {
+                p.booted = 1;
+            }
+            refuse_commit(s, c);
+            return true;
+        }
+    }
+    if !boot && (h.plane != decision::PLANE_NAMESPACE || !proposable(s, h.partition, c.inner)) {
+        // Another plane's, whose place in the log is all there is to note,
+        // or one no node makes.
+        if h.plane == decision::PLANE_NAMESPACE {
+            s.apply_errors = s.apply_errors.wrapping_add(1);
+        }
+        if h.logged() {
+            s.parts[at].term = term;
+            s.parts[at].index = index;
+        }
+        refuse_commit(s, c);
+        return true;
+    }
+    // A full arena refuses a record, and whether this one is full is this
+    // replica's own business. With a snapshot to evict against it is never
+    // full for long, so wait for the compaction rather than answer
+    // differently from the others. A record takes two slots at most.
+    if super::limits::SNAPSHOT_TIER && s.wal_path_len > 0 && !s.bindings.room_for(2) {
+        return false;
+    }
+    let logged_at = image::CommitAt {
+        plane: h.plane,
+        partition: h.partition,
+        partitions: s.partitions,
+        term,
+        index: if h.logged() { index } else { 0 },
+        id: h.id,
+        inner: c.inner,
+    };
+    let mut buf = [0u8; image::COMMIT_AT_MAX];
+    let Some(n) = image::encode_commit_at(&logged_at, &mut buf) else {
+        // Not reachable: the wire bounds `inner` at what this holds.
+        s.apply_errors = s.apply_errors.wrapping_add(1);
+        return true;
+    };
+    let record = &buf[..n];
+    // The local WAL is this PIC's recovery authority (see
+    // `docs/architecture.md`), so a commit is in it before it applies.
+    // `wal_path_len` is what separates a lost log from channel-only mode,
+    // where there was never one to lose.
+    if s.wal_path_len > 0 {
+        let state = if s.wal_file >= 0 {
+            Some(append(s, syscalls, record))
+        } else {
+            None
+        };
+        match state {
+            Some(super::wal::AppendState::Durable) => {}
+            Some(super::wal::AppendState::Pending) => {
+                s.wal_stage = WAL_STAGE_COMMITTED;
+                return false;
+            }
+            _ => {
+                commit_unlogged(s, c);
+                return false;
+            }
+        }
+    }
+    finish_commit(s, syscalls, c, record)
+}
+
+/// The commit at the head of the stream could not be logged. A log that
+/// refused one append refuses every later one, so ask for a fresh one, which
+/// the state here is whole enough to seed.
+unsafe fn commit_unlogged(s: &mut ModuleState, c: &super::decision::DecodedCommitted<'_>) {
+    s.apply_errors = s.apply_errors.wrapping_add(1);
+    s.log_records = u32::MAX;
+    refuse_commit(s, c);
+}
+
+/// Apply the commit at the head of the stream, which the log holds if there
+/// is one. False while that cannot be decided.
+unsafe fn finish_commit(
+    s: &mut ModuleState,
+    syscalls: &super::SyscallTable,
+    c: &super::decision::DecodedCommitted<'_>,
+    record: &[u8],
+) -> bool {
+    let result = apply_op(s, syscalls, record);
+    if matches!(result, Err(ApplyFault::Pending | ApplyFault::Unreadable)) {
+        if result == Err(ApplyFault::Unreadable) {
+            refuse_commit(s, c);
+        }
+        if s.wal_path_len > 0 {
+            s.wal_stage = WAL_STAGE_COMMITTED;
+            s.stage_durable = 1;
+        }
+        return false;
+    }
+    let at = c.head.partition as usize;
+    if result.is_ok() {
+        s.ops_applied = s.ops_applied.wrapping_add(1);
+        // The fence reported is as strong as the last commit applied in
+        // the partition, whichever step that apply landed on.
+        s.parts[at].last_proof = c.proof;
+        s.parts[at].has_proof = 1;
+    } else {
+        s.apply_errors = s.apply_errors.wrapping_add(1);
+    }
+    if !c.head.own() {
+        return true;
+    }
+    if c.head.plane == super::decision::PLANE_BOOT {
+        s.parts[at].ready = 1;
+        refresh_ready(s);
+        return true;
+    }
+    let corr = c.head.correlation_id;
+    let hash = Some(super::hash::fnv1a64(c.inner));
+    if let Some(i) = proposed_write(s, corr, hash) {
+        settle_write(s, syscalls, i, result);
+    } else if corr & WRITE_CORR == 0 {
+        let mut ans = [0u8; ANSWER_MAX];
+        let n = encode_answer(s, c.inner, result, &mut ans);
+        decide_asked(s, corr, hash, &ans[..n]);
+    }
+    true
 }
 
 /// Staged-record buffer. Sized by what the appender can hold, NOT by
@@ -1339,9 +1902,10 @@ unsafe fn drain_committed(s: &mut ModuleState, syscalls: &super::SyscallTable) {
 const STAGED_REC: usize = super::wal::MAX_WAL_REC;
 
 /// Resolve the record a staged append took off its stream. `durable`
-/// licenses the arena mutation and the success ack; without it the
-/// record is refused, because a refusal the requester can see is the
-/// only honest answer to a durability failure.
+/// licenses the arena mutation and the success ack; without it a request
+/// is refused, because a refusal the requester can see is the only honest
+/// answer to a durability failure, and a commit goes back to the head of its
+/// stream.
 ///
 /// Returns false, leaving the record staged with `stage_durable` set,
 /// when it is durable but its apply cannot be decided yet: a snapshot
@@ -1352,58 +1916,63 @@ unsafe fn resolve_staged(
     syscalls: &super::SyscallTable,
     durable: bool,
 ) -> bool {
-    let stage = s.wal_stage;
-    let live = s.wal_stage_live != 0;
-    let owes_ack = stage == WAL_STAGE_REQUEST || live;
     let mut payload = [0u8; STAGED_REC];
-    let n = s.appender.payload().len();
-    if !durable || n == 0 || n > payload.len() {
+    let n = s.appender.payload().len().min(payload.len());
+    copy_field(&mut payload, s.appender.payload());
+    let record = payload.get(..n).unwrap_or(&[]);
+    let durable = durable && n != 0;
+
+    if s.wal_stage == WAL_STAGE_COMMITTED {
         s.wal_stage = WAL_STAGE_NONE;
-        s.wal_stage_live = 0;
         s.stage_durable = 0;
+        // The commit is still at the head of its stream.
+        let len = match super::decision::record_len(&s.cmt_asm[..s.cmt_asm_len]) {
+            Ok(Some(len)) => len,
+            _ => return true,
+        };
+        let rec = &*(&s.cmt_asm[..len] as *const [u8]);
+        let Ok(c) = super::decision::decode_committed(rec) else {
+            return true;
+        };
+        if !durable {
+            commit_unlogged(s, &c);
+            return true;
+        }
+        if !finish_commit(s, syscalls, &c, record) {
+            return false;
+        }
+        consume_committed(s, len);
+        return true;
+    }
+
+    let writer = (s.stage_writer as usize).checked_sub(1);
+    if !durable {
+        s.wal_stage = WAL_STAGE_NONE;
+        s.stage_durable = 0;
+        s.stage_writer = 0;
         s.apply_errors = s.apply_errors.wrapping_add(1);
-        if stage == WAL_STAGE_COMMITTED && live {
-            s.outstanding = s.outstanding.saturating_sub(1);
-        }
-        if owes_ack {
-            respond(s, syscalls, 0xFF);
+        match writer {
+            Some(i) => finish_write(s, i, answer::IO_FAILED),
+            None => respond(s, syscalls, 0xFF),
         }
         return true;
     }
-    for (d, b) in payload.iter_mut().zip(s.appender.payload().iter()) {
-        *d = *b;
-    }
-    let Some(record) = payload.get(..n) else {
-        // Not reachable: `n` was bounded above.
-        s.wal_stage = WAL_STAGE_NONE;
-        s.wal_stage_live = 0;
-        s.stage_durable = 0;
-        return true;
-    };
     let result = apply_op(s, syscalls, record);
     if result == Err(ApplyFault::Pending) {
         s.stage_durable = 1;
         return false;
     }
     s.wal_stage = WAL_STAGE_NONE;
-    s.wal_stage_live = 0;
     s.stage_durable = 0;
-    if stage == WAL_STAGE_COMMITTED && live {
-        s.outstanding = s.outstanding.saturating_sub(1);
-    }
+    s.stage_writer = 0;
     if result.is_ok() {
         s.ops_applied = s.ops_applied.wrapping_add(1);
-        // The fence this PIC reports is as strong as the last commit it
-        // applied, whichever step that apply landed on.
-        if stage == WAL_STAGE_COMMITTED {
-            s.last_proof = s.stage_proof;
-            s.has_proof = 1;
-        }
     } else {
         s.apply_errors = s.apply_errors.wrapping_add(1);
     }
-    if owes_ack {
-        respond_applied(s, syscalls, record, result);
+    match writer {
+        Some(i) => settle_write(s, syscalls, i, result),
+        None => respond_applied(s, syscalls, record, result),
     }
     true
 }
@@ -1763,8 +2332,8 @@ unsafe fn handle_referenced(
     // An open volume flush is writing bodies that no binding names yet
     // and that its commit is about to make reachable. Nothing can be
     // proven unreferenced until it ends, on any page of the proof.
-    let mut referenced =
-        s.leases.any_flushing() || (cursor == 0 && s.bindings.object_id_referenced(oid));
+    let mut referenced = s.parts.iter().any(|p| p.leases.any_flushing())
+        || (cursor == 0 && s.bindings.object_id_referenced(oid));
     let mut next_cursor = 0u32;
     if !referenced && s.snap_active != 0 {
         let snap = super::snapshot::OpenSnapshot {
@@ -1886,40 +2455,49 @@ unsafe fn handle_retained(
     true
 }
 
-/// Answer one applied record. A reserve carries whether the id is now
-/// held — the sweep needs the grant, not just an ack — and a bind
-/// refused by a standing reservation gets its own nak so the client
-/// can tell "retry this" from "this was wrong".
+/// Answer one applied record (`encode_answer`).
 unsafe fn respond_applied(
     s: &mut ModuleState,
     syscalls: &super::SyscallTable,
     payload: &[u8],
     result: Result<u8, ApplyFault>,
 ) {
-    match result {
+    if s.out_chan < 0 {
+        return;
+    }
+    let mut ans = [0u8; ANSWER_MAX];
+    let n = encode_answer(s, payload, result, &mut ans);
+    let _ = s.reply.send(syscalls.channel_write, s.out_chan, &ans[..n]);
+}
+
+/// The answer to the record just applied. A reserve carries whether the id
+/// is now held — the sweep needs the grant, not just an ack — and a bind
+/// refused by a standing reservation gets its own nak so the client
+/// can tell "retry this" from "this was wrong".
+unsafe fn encode_answer(
+    s: &ModuleState,
+    payload: &[u8],
+    result: Result<u8, ApplyFault>,
+    out: &mut [u8; ANSWER_MAX],
+) -> usize {
+    const _: () = assert!(super::wire::ACK_FENCE_MAX == super::abi::fence::WIRE_MAX_LEN);
+    let part = s.ap_part as usize;
+    let nak = match result {
         Ok(op) if op == super::wire::OP_GC_RESERVE => {
-            let held = match super::wire::decode_gc_reserve_req(payload) {
-                Ok((id, _)) => s.gc_reserved.contains(&super::state::fnv1a64(id)),
-                Err(_) => false,
-            };
-            let mut buf = [0u8; 2];
-            if let Ok(n) = super::wire::encode_gc_reserve_resp(&mut buf, held) {
-                if s.out_chan >= 0 {
-                    let _ = s.reply.send(syscalls.channel_write, s.out_chan, &buf[..n]);
-                }
+            let held = super::wire::decode_gc_reserve_req(payload)
+                .is_ok_and(|(id, _)| s.parts[part].holds(s.ap_id, id));
+            match super::wire::encode_gc_reserve_resp(out, held) {
+                Ok(n) => return n,
+                Err(_) => 0xFF,
             }
         }
         Ok(op) if op == super::wire::OP_LEASE => {
-            if s.out_chan >= 0 {
-                let resp = s.lease_resp;
-                let _ = s.reply.send(syscalls.channel_write, s.out_chan, &resp);
-            }
+            copy_field(out, &s.lease_resp);
+            return s.lease_resp.len();
         }
         Ok(op) if op == super::wire::OP_VOLUME => {
-            if s.out_chan >= 0 {
-                let resp = s.volume_resp;
-                let _ = s.reply.send(syscalls.channel_write, s.out_chan, &resp);
-            }
+            copy_field(out, &s.volume_resp);
+            return s.volume_resp.len();
         }
         Ok(op)
             if op == super::wire::OP_BIND
@@ -1927,18 +2505,30 @@ unsafe fn respond_applied(
                 || op == super::wire::OP_UNBIND
                 || op == super::wire::OP_RETAIN =>
         {
-            respond_write(s, syscalls, op)
+            let mut fence = [0u8; super::wire::ACK_FENCE_MAX];
+            let fl = achieved_fence(s, part).encode(&mut fence).unwrap_or(0);
+            match super::wire::encode_write_ack(out, op, &fence[..fl]) {
+                Ok(n) => return n,
+                Err(_) => 0xFF,
+            }
         }
-        Ok(op) => respond(s, syscalls, op),
-        Err(ApplyFault::Reserved) => respond(s, syscalls, NAK_RESERVED),
-        Err(ApplyFault::Fenced) => respond(s, syscalls, super::wire::NAK_FENCED),
-        Err(ApplyFault::Condition) => respond(s, syscalls, super::wire::NAK_CONDITION),
-        Err(ApplyFault::Stale) => respond(s, syscalls, super::wire::NAK_STALE),
-        Err(ApplyFault::Retained) => respond(s, syscalls, super::wire::NAK_RETAINED),
+        Ok(op) => op,
+        Err(ApplyFault::Reserved) => NAK_RESERVED,
+        Err(ApplyFault::Fenced) => super::wire::NAK_FENCED,
+        Err(ApplyFault::Condition) => super::wire::NAK_CONDITION,
+        Err(ApplyFault::Stale) => super::wire::NAK_STALE,
+        Err(ApplyFault::Retained) => super::wire::NAK_RETAINED,
         // `Pending` is intercepted by every caller before an answer is
         // owed; were one to reach here it is not a success either.
-        Err(ApplyFault::Rejected) | Err(ApplyFault::Pending) => respond(s, syscalls, 0xFF),
-    }
+        Err(
+            ApplyFault::Rejected
+            | ApplyFault::Pending
+            | ApplyFault::Unreadable
+            | ApplyFault::Misfit,
+        ) => 0xFF,
+    };
+    out[0] = nak;
+    1
 }
 
 /// Why an apply produced no state change. `Reserved` is a deliberate,
@@ -1966,22 +2556,98 @@ enum ApplyFault {
     /// fetched. Nothing changed. Never an answer — every caller of
     /// `apply_op` holds the record and applies it again on a later step.
     Pending,
+    /// Not decided, and not going to be until the snapshot can be read.
+    /// Nothing changed. A commit is held like a `Pending` one: the other
+    /// replicas decided it.
+    Unreadable,
+    /// The log is of another number of partitions, so its records are not
+    /// about what this module's partitions are.
+    Misfit,
 }
 
-/// Apply one op with snapshot semantics wrapped around the pure
-/// arena apply:
-///
-/// - UNBIND TOMBSTONES the key at the record's revision, which masks
-///   any on-disk record and is what a later bind must exceed.
-/// - a full arena evicts one snapshot-covered slot and retries
-///   (never while the compactor is mid-merge — eviction before
-///   the new generation is durable would serve stale reads).
+/// Apply one record of this module's log: a client's, a commit with its
+/// place in the group's log, or one a rotated log opens with.
 unsafe fn apply_op(
     s: &mut ModuleState,
     syscalls: &super::SyscallTable,
     payload: &[u8],
 ) -> Result<u8, ApplyFault> {
     let op = super::wire::peek_opcode(payload).ok_or(ApplyFault::Rejected)?;
+    s.ap_id = 0;
+    s.ap_part = 0;
+    match op {
+        super::wire::OP_COMMIT_AT => return apply_commit_at(s, syscalls, payload),
+        super::wire::OP_PART_STATE => {
+            let (partition, partitions) =
+                image::part_state_of(payload).ok_or(ApplyFault::Rejected)?;
+            if partitions != s.partitions || partition >= partitions {
+                return Err(ApplyFault::Misfit);
+            }
+            let part = &mut s.parts[partition as usize];
+            return if image::decode_part_state(payload, part) {
+                Ok(op)
+            } else {
+                Err(ApplyFault::Rejected)
+            };
+        }
+        super::wire::OP_LEASE_RESTORE => {
+            let r = super::wire::decode_lease_restore(payload).map_err(|_| ApplyFault::Rejected)?;
+            s.ap_part = super::decision::partition_of(r.namespace_root, s.partitions);
+        }
+        super::wire::OP_BINDING_RESTORE => {}
+        // A client's own record is a log with nobody else in it.
+        _ if s.partitions != 1 => return Err(ApplyFault::Misfit),
+        _ => {}
+    }
+    apply_record(s, syscalls, payload)
+}
+
+/// Apply a commit the log holds with its position, unless the state is
+/// already past it. The position moves with the state, whatever the record
+/// came to: a refusal is a decision too.
+unsafe fn apply_commit_at(
+    s: &mut ModuleState,
+    syscalls: &super::SyscallTable,
+    payload: &[u8],
+) -> Result<u8, ApplyFault> {
+    let c = image::decode_commit_at(payload).ok_or(ApplyFault::Rejected)?;
+    if c.partitions != s.partitions || c.partition >= c.partitions {
+        return Err(ApplyFault::Misfit);
+    }
+    let at = c.partition as usize;
+    s.ap_part = c.partition;
+    s.ap_id = c.id;
+    if c.index != 0 && c.index <= s.parts[at].index {
+        return Ok(super::wire::OP_COMMIT_AT);
+    }
+    let result = if c.plane == super::decision::PLANE_BOOT {
+        s.parts[at].node_started((c.id >> 24) as u8);
+        Ok(super::wire::OP_COMMIT_AT)
+    } else {
+        apply_record(s, syscalls, c.inner)
+    };
+    if c.index != 0 && !matches!(result, Err(ApplyFault::Pending | ApplyFault::Unreadable)) {
+        s.parts[at].term = c.term;
+        s.parts[at].index = c.index;
+    }
+    result
+}
+
+/// Apply one op, in partition `ap_part`, with snapshot semantics wrapped
+/// around the pure arena apply:
+///
+/// - UNBIND TOMBSTONES the key at the record's revision, which masks
+///   any on-disk record and is what a later bind must exceed.
+/// - a full arena evicts one snapshot-covered slot and retries
+///   (never while the compactor is mid-merge — eviction before
+///   the new generation is durable would serve stale reads).
+unsafe fn apply_record(
+    s: &mut ModuleState,
+    syscalls: &super::SyscallTable,
+    payload: &[u8],
+) -> Result<u8, ApplyFault> {
+    let op = super::wire::peek_opcode(payload).ok_or(ApplyFault::Rejected)?;
+    let part = s.ap_part as usize;
     // Deletion reservations are applied HERE, in log order, rather
     // than when the request arrives. That is what makes them safe
     // against a replicated bind: every replica applies the same
@@ -1993,23 +2659,13 @@ unsafe fn apply_op(
     if op == super::wire::OP_GC_RESERVE || op == super::wire::OP_GC_RELEASE {
         let (object_id, now) =
             super::wire::decode_gc_reserve_req(payload).map_err(|_| ApplyFault::Rejected)?;
+        let id = s.ap_id;
+        let p = &mut s.parts[part];
         if op == super::wire::OP_GC_RESERVE {
-            let _ = s.leases.end_expired_flushes(now);
-        }
-        let oid_h = super::state::fnv1a64(object_id);
-        if op == super::wire::OP_GC_RELEASE {
-            for slot in s.gc_reserved.iter_mut() {
-                if *slot == oid_h {
-                    *slot = 0;
-                }
-            }
-        } else if !s.gc_reserved.contains(&oid_h) {
-            // A full table leaves the id unreserved. The sweep reads
-            // that back and leaves the descriptor for a later pass,
-            // which is the conservative direction.
-            if let Some(slot) = s.gc_reserved.iter_mut().find(|slot| **slot == 0) {
-                *slot = oid_h;
-            }
+            let _ = p.leases.end_expired_flushes(now);
+            p.reserve(id, object_id, now);
+        } else {
+            p.release(id, object_id);
         }
         return Ok(op);
     }
@@ -2018,7 +2674,7 @@ unsafe fn apply_op(
     // fault — it answers with a status and replays to the same one.
     if op == super::wire::OP_LEASE {
         let req = super::wire::decode_lease_req(payload).map_err(|_| ApplyFault::Rejected)?;
-        let out = s.leases.apply(
+        let out = s.parts[part].leases.apply(
             req.mode,
             req.namespace_root,
             req.path,
@@ -2040,23 +2696,8 @@ unsafe fn apply_op(
     }
     if op == super::wire::OP_LEASE_RESTORE {
         let r = super::wire::decode_lease_restore(payload).map_err(|_| ApplyFault::Rejected)?;
-        if !s.leases.restore(
-            r.namespace_root,
-            r.path,
-            &r.holder,
-            r.fence,
-            r.expires_at_ms,
-            r.stamp_ms,
-            r.live,
-            r.fence_floor,
-            r.stamp_floor,
-        ) {
+        if !image::restore_lease(&mut s.parts[part].leases, &r, payload) {
             return Err(ApplyFault::Rejected);
-        }
-        if super::wire::lease_restore_flushing(payload) {
-            let _ = s
-                .leases
-                .set_flushing(r.namespace_root, r.path, &r.holder, true);
         }
         return Ok(op);
     }
@@ -2077,9 +2718,7 @@ unsafe fn apply_op(
     }
     if op == super::wire::OP_BIND {
         let dec = super::wire::decode_bind(payload).map_err(|_| ApplyFault::Rejected)?;
-        if s.gc_reserved
-            .contains(&super::state::fnv1a64(dec.object_id))
-        {
+        if s.parts[part].reserved(dec.object_id, dec.meta.stamp_ms) {
             return Err(ApplyFault::Reserved);
         }
         // A volume binding is made and moved only by a VOLUME record,
@@ -2108,7 +2747,7 @@ unsafe fn apply_op(
                     rec.kind == dec.kind && rec.oid() == dec.object_id,
                     snap_retained_at(&rec, dec.meta.stamp_ms),
                 ),
-                Some(Current::Unreadable) => return Err(ApplyFault::Rejected),
+                Some(Current::Unreadable) => return Err(ApplyFault::Unreadable),
                 Some(Current::Pending) => return Err(ApplyFault::Pending),
                 None => (0, false, false, false),
             };
@@ -2165,6 +2804,23 @@ unsafe fn apply_op(
         {
             return Err(ApplyFault::Fenced);
         }
+        // Its revision decides first, as for every record: one at or below
+        // the old name's was decided before that name's present binding.
+        match current(s, syscalls, dec.namespace_root, dec.from) {
+            Some(Current::Arena(slot)) if slot.kind != super::state::KIND_TOMBSTONE => {
+                if dec.new_revision <= slot.revision {
+                    return Err(ApplyFault::Stale);
+                }
+            }
+            Some(Current::Snapshot(rec)) if rec.kind != super::state::KIND_TOMBSTONE => {
+                if dec.new_revision <= rec.revision {
+                    return Err(ApplyFault::Stale);
+                }
+            }
+            Some(Current::Pending) => return Err(ApplyFault::Pending),
+            Some(Current::Unreadable) => return Err(ApplyFault::Unreadable),
+            _ => return Err(ApplyFault::Rejected),
+        }
         // A move is a delete of the old name and, over a tombstone, a
         // create of the new one, so a binding retained at either end
         // refuses it, wherever that binding lives. A snapshot's live record
@@ -2178,6 +2834,13 @@ unsafe fn apply_op(
         if to_live {
             return Err(ApplyFault::Rejected);
         }
+        // The arena moves only what it holds, so an end that only the
+        // snapshot holds is brought in first: whether a key was evicted
+        // is this replica's own history, and must not decide the record.
+        // The new name first, since making room may evict the old one,
+        // and an entry just brought in is never evicted.
+        make_resident(s, syscalls, dec.namespace_root, dec.to)?;
+        make_resident(s, syscalls, dec.namespace_root, dec.from)?;
     }
     if op == super::wire::OP_UNBIND {
         let dec = super::wire::decode_unbind(payload).map_err(|_| ApplyFault::Rejected)?;
@@ -2195,7 +2858,7 @@ unsafe fn apply_op(
                 rec.kind != super::state::KIND_TOMBSTONE,
                 snap_retained_at(&rec, dec.stamp_ms),
             ),
-            Some(Current::Unreadable) => return Err(ApplyFault::Rejected),
+            Some(Current::Unreadable) => return Err(ApplyFault::Unreadable),
             Some(Current::Pending) => return Err(ApplyFault::Pending),
             None => (0, false, false),
         };
@@ -2275,10 +2938,31 @@ unsafe fn key_retained(
             snap_retained_at(&rec, now),
             rec.kind != super::state::KIND_TOMBSTONE,
         )),
-        Some(Current::Unreadable) => Err(ApplyFault::Rejected),
+        Some(Current::Unreadable) => Err(ApplyFault::Unreadable),
         Some(Current::Pending) => Err(ApplyFault::Pending),
         None => Ok((false, false)),
     }
+}
+
+/// Bring a key only the snapshot holds into the arena as it stands there,
+/// a tombstone included. Its state is the same before and after.
+unsafe fn make_resident(
+    s: &mut ModuleState,
+    syscalls: &super::SyscallTable,
+    root: &[u8],
+    path: &[u8],
+) -> Result<(), ApplyFault> {
+    let rec = match current(s, syscalls, root, path) {
+        Some(Current::Snapshot(rec)) => rec,
+        Some(Current::Unreadable) => return Err(ApplyFault::Unreadable),
+        Some(Current::Pending) => return Err(ApplyFault::Pending),
+        Some(Current::Arena(_)) | None => return Ok(()),
+    };
+    if rec.kind == super::state::KIND_TOMBSTONE {
+        return remove_binding(s, root, path, rec.revision);
+    }
+    let meta = state_meta(&snap_meta(&rec));
+    commit_binding(s, root, path, rec.oid(), rec.kind, rec.revision, &meta)
 }
 
 /// `commit_bind`, behind one eviction when the arena is full.
@@ -2329,7 +3013,7 @@ unsafe fn apply_retain(
     r: &super::wire::DecodedRetain<'_>,
 ) -> Result<(), ApplyFault> {
     let cur = match current(s, syscalls, r.namespace_root, r.path) {
-        Some(Current::Unreadable) => return Err(ApplyFault::Rejected),
+        Some(Current::Unreadable) => return Err(ApplyFault::Unreadable),
         Some(Current::Pending) => return Err(ApplyFault::Pending),
         Some(c) => c,
         // Never bound: what the record read has gone.
@@ -2400,6 +3084,13 @@ unsafe fn apply_retain(
     if new_until == until && new_hold == hold {
         return Ok(());
     }
+    // A reservation stands while something proves the object free to
+    // destroy: the sweep that nothing binds it, the raw body plane that
+    // nothing retained does. Retention granted now would fall behind the
+    // raw plane's proof, so it waits as a bind does.
+    if s.parts[s.ap_part as usize].reserved(&oid[..oid_len], r.stamp_ms) {
+        return Err(ApplyFault::Reserved);
+    }
     let meta = super::state::Meta {
         stamp_ms,
         size,
@@ -2430,7 +3121,7 @@ unsafe fn restore_binding(
     let cur_rev = match current(s, syscalls, r.namespace_root, r.path) {
         Some(Current::Arena(slot)) => slot.revision,
         Some(Current::Snapshot(rec)) => rec.revision,
-        Some(Current::Unreadable) => return Err(ApplyFault::Rejected),
+        Some(Current::Unreadable) => return Err(ApplyFault::Unreadable),
         Some(Current::Pending) => return Err(ApplyFault::Pending),
         None => 0,
     };
@@ -2536,7 +3227,7 @@ unsafe fn volume_gate(
     match is_volume_binding(s, syscalls, namespace_root, path) {
         super::snapshot::SnapRead::Ready(v) => Ok(v),
         super::snapshot::SnapRead::Pending => Err(ApplyFault::Pending),
-        super::snapshot::SnapRead::Failed => Err(ApplyFault::Rejected),
+        super::snapshot::SnapRead::Failed => Err(ApplyFault::Unreadable),
     }
 }
 
@@ -2632,7 +3323,7 @@ unsafe fn judge_volume(
     let current = match volume_binding(s, syscalls, root, path, req.object_id) {
         super::snapshot::SnapRead::Ready(c) => c,
         super::snapshot::SnapRead::Pending => return Err(ApplyFault::Pending),
-        super::snapshot::SnapRead::Failed => return Err(ApplyFault::Rejected),
+        super::snapshot::SnapRead::Failed => return Err(ApplyFault::Unreadable),
     };
     let (retained, _) = key_retained(s, syscalls, root, path, req.now_ms)?;
     Ok(judge_volume_at(s, req, current, retained))
@@ -2651,19 +3342,23 @@ unsafe fn judge_volume_at(
     if req.now_ms == 0 || path.is_empty() {
         return (super::wire::VOLUME_BAD_REQ, cur_rev);
     }
-    match s.leases.touch(root, path, req.now_ms) {
+    match s.parts[s.ap_part as usize]
+        .leases
+        .touch(root, path, req.now_ms)
+    {
         Some(true) => {}
         Some(false) | None => return (super::wire::VOLUME_LEASE_LOST, cur_rev),
     }
     // Same lease generation: a holder id alone could be a writer that
     // has since re-acquired under a new fence and opened another flush.
-    let same_generation = match s.leases.lease(root, path) {
+    let same_generation = match s.parts[s.ap_part as usize].leases.lease(root, path) {
         Some(e) => e.holder == req.holder && e.fence == req.fence,
         None => false,
     };
-    let holds = s
-        .leases
-        .holds(root, path, &req.holder, req.fence, req.now_ms);
+    let holds =
+        s.parts[s.ap_part as usize]
+            .leases
+            .holds(root, path, &req.holder, req.fence, req.now_ms);
     match req.mode {
         super::wire::VOLUME_BEGIN => {
             if !holds {
@@ -2674,17 +3369,21 @@ unsafe fn judge_volume_at(
             // that began now could re-put those bytes (content
             // addressing deduplicates the put into a no-op) and then
             // commit a root that names them.
-            if s.gc_reserved.iter().any(|r| *r != 0) {
+            if s.parts[s.ap_part as usize].any_reserved(req.now_ms) {
                 return (super::wire::VOLUME_RESERVED, cur_rev);
             }
-            let _ = s.leases.set_flushing(root, path, &req.holder, true);
+            let _ = s.parts[s.ap_part as usize]
+                .leases
+                .set_flushing(root, path, &req.holder, true);
             (super::wire::VOLUME_OK, cur_rev)
         }
         super::wire::VOLUME_ABORT => {
             if !same_generation {
                 return (super::wire::VOLUME_LEASE_LOST, cur_rev);
             }
-            let _ = s.leases.set_flushing(root, path, &req.holder, false);
+            let _ = s.parts[s.ap_part as usize]
+                .leases
+                .set_flushing(root, path, &req.holder, false);
             (super::wire::VOLUME_OK, cur_rev)
         }
         super::wire::VOLUME_COMMIT => {
@@ -2704,23 +3403,36 @@ unsafe fn judge_volume_at(
             }
             if !holds {
                 if same_generation {
-                    let _ = s.leases.set_flushing(root, path, &req.holder, false);
+                    let _ = s.parts[s.ap_part as usize].leases.set_flushing(
+                        root,
+                        path,
+                        &req.holder,
+                        false,
+                    );
                 }
                 return (super::wire::VOLUME_LEASE_LOST, cur_rev);
             }
             // The revision decides before the flush does, so a writer
             // that lost the race hears that it lost.
             if cur_rev != req.expected {
-                let _ = s.leases.set_flushing(root, path, &req.holder, false);
+                let _ =
+                    s.parts[s.ap_part as usize]
+                        .leases
+                        .set_flushing(root, path, &req.holder, false);
                 return (super::wire::VOLUME_CONFLICT, cur_rev);
             }
             // Only a flush that has been open since before its bodies
             // were written may commit: the open flush is what kept the
             // orphan GC from collecting them.
-            if !s.leases.is_flushing(root, path, &req.holder) {
+            if !s.parts[s.ap_part as usize]
+                .leases
+                .is_flushing(root, path, &req.holder)
+            {
                 return (super::wire::VOLUME_BAD_REQ, cur_rev);
             }
-            let _ = s.leases.set_flushing(root, path, &req.holder, false);
+            let _ = s.parts[s.ap_part as usize]
+                .leases
+                .set_flushing(root, path, &req.holder, false);
             // A commit replaces whatever the key holds, and a volume root
             // laid over a retained object is an overwrite of it.
             if retained {
@@ -2765,7 +3477,9 @@ unsafe fn judge_volume_at(
             if !holds {
                 return (super::wire::VOLUME_LEASE_LOST, cur_rev);
             }
-            let _ = s.leases.set_flushing(root, path, &req.holder, false);
+            let _ = s.parts[s.ap_part as usize]
+                .leases
+                .set_flushing(root, path, &req.holder, false);
             match current {
                 Some((rev, true, _)) if rev == req.expected => {}
                 Some((_, false, _)) => return (super::wire::VOLUME_BAD_REQ, cur_rev),
@@ -2932,6 +3646,10 @@ unsafe fn compaction_abort(s: &mut ModuleState, syscalls: &super::SyscallTable) 
     s.cmp_reopen.abandon(syscalls);
     s.cmp_phase = CMP_IDLE;
     s.cmp_running = 0;
+    if s.cmp_image != 0 {
+        s.cmp_image = 0;
+        image::fail(s);
+    }
 }
 
 /// One bounded slice of the merge compaction. Trigger, merge, and
@@ -3017,6 +3735,16 @@ unsafe fn compaction_step(s: &mut ModuleState, syscalls: &super::SyscallTable) {
                 let tag = (s.cmp_writer.generation % 251 + 1) as u8;
                 s.bindings.finalize_emitted(tag);
                 s.snapshots_written = s.snapshots_written.wrapping_add(1);
+                if s.cmp_image != 0 {
+                    // The generation holds the image in place of the
+                    // partition's old records, so what the arena has of
+                    // them is superseded.
+                    let (partition, partitions) = (s.snap.partition(), s.partitions);
+                    s.bindings.drop_roots(|r| {
+                        super::decision::partition_of_hash(r, partitions) == partition
+                    });
+                    image::install_part(s);
+                }
                 if s.wal_file < 0 {
                     s.cmp_phase = CMP_IDLE;
                     s.cmp_running = 0;
@@ -3025,31 +3753,39 @@ unsafe fn compaction_step(s: &mut ModuleState, syscalls: &super::SyscallTable) {
                 s.cmp_phase = CMP_ROTATE;
             }
             CMP_ROTATE => {
-                // The snapshot holds bindings only. The lease table
-                // lives in the log, so the new log opens with it. So do
-                // the arena entries this generation does not cover: a key
-                // written since the merge passed it has its record in the
-                // log being replaced, and an acknowledged write outlives
-                // the rotation. The seed is read record by record across
-                // the rotation's steps; both hold still meanwhile because
-                // nothing is applied while `rotator.busy()` holds back
-                // intake.
+                // The snapshot holds bindings only. Where each partition
+                // stands, its reservations and its leases live in the log,
+                // so the new log opens with them. So do the arena entries
+                // this generation does not cover: a key written since the
+                // merge passed it has its record in the log being
+                // replaced, and an acknowledged write outlives the
+                // rotation. The seed is read record by record across the
+                // rotation's steps; all of it holds still meanwhile
+                // because nothing is applied while `rotator.busy()` holds
+                // back intake.
                 let wal_len = (s.wal_path_len as usize).min(WAL_PATH_BUF);
                 let wal_path = s.wal_path.get(..wal_len).unwrap_or(&[]);
-                let leases = &s.leases;
                 let bindings = &s.bindings;
-                let lease_seeds = leases.capacity();
+                let parts = &s.parts;
+                let partitions = s.partitions;
+                // A record for each partition, then one for each lease.
+                let each = 1 + super::limits::LEASE_SLOTS;
+                let part_seeds = partitions as usize * each;
                 let outcome = s.rotator.rotate_seeded(
                     syscalls,
                     s.wal_file,
                     wal_path,
-                    lease_seeds + bindings.capacity(),
+                    part_seeds + bindings.capacity(),
                     &mut s.append_scratch,
                     |i, buf| {
-                        if i < lease_seeds {
-                            seed_lease(leases, i, buf)
-                        } else {
-                            seed_binding(bindings, i - lease_seeds, buf)
+                        if i >= part_seeds {
+                            return seed_binding(bindings, i - part_seeds, buf);
+                        }
+                        let (at, k) = (i / each, i % each);
+                        let p = parts.get(at)?;
+                        match k.checked_sub(1) {
+                            None => image::encode_part_state(p, at as u16, partitions, buf),
+                            Some(l) => seed_lease(&p.leases, l, buf),
                         }
                     },
                 );
@@ -3058,11 +3794,28 @@ unsafe fn compaction_step(s: &mut ModuleState, syscalls: &super::SyscallTable) {
                     super::wal::RotateOutcome::Rotated(new_file) => {
                         s.wal_file = new_file;
                         s.appender.reset();
+                        s.log_records = 0;
+                        for p in s.parts.iter_mut() {
+                            p.unlogged = 0;
+                        }
+                        refresh_ready(s);
+                        let _ = image::rotated(s, true, false);
                     }
                     // The log was left intact: boot replays the
                     // snapshot plus a longer tail, which costs time
                     // and nothing else.
-                    super::wal::RotateOutcome::Skipped => {}
+                    super::wal::RotateOutcome::Skipped => {
+                        if s.cmp_image != 0 && image::rotated(s, false, true) {
+                            return;
+                        }
+                        // A state the log does not hold is worth asking
+                        // for again at once; a long one can wait.
+                        s.log_records = if s.parts.iter().any(|p| p.unlogged != 0) {
+                            u32::MAX
+                        } else {
+                            0
+                        };
+                    }
                     // Replaced but not reopenable. `wal_path_len`
                     // still says a log was configured, which is
                     // what lets the write path refuse rather than
@@ -3070,6 +3823,9 @@ unsafe fn compaction_step(s: &mut ModuleState, syscalls: &super::SyscallTable) {
                     super::wal::RotateOutcome::Lost => {
                         s.wal_file = -1;
                         s.appender.reset();
+                        if s.cmp_image != 0 {
+                            let _ = image::rotated(s, false, false);
+                        }
                     }
                 }
                 s.cmp_phase = CMP_IDLE;
@@ -3087,12 +3843,23 @@ unsafe fn compaction_step(s: &mut ModuleState, syscalls: &super::SyscallTable) {
 /// Decide whether a compaction should start, and arm its writer. True
 /// when one was armed.
 fn compaction_start(s: &mut ModuleState) -> bool {
-    if s.wal_path_len == 0 {
+    // A capture reads the generation and the arena as they are, and an
+    // image is put in place by a compaction of its own.
+    if s.wal_path_len == 0
+        || s.snap.mode == image::SNAP_CAPTURE
+        || s.snap.mode == image::SNAP_RECEIVE
+        || s.parts.iter().any(|p| p.partial != 0)
+    {
         return false;
     }
     let occupied = s.bindings.occupied_count();
     let cap = s.bindings.capacity();
-    if occupied * CMP_TRIGGER_DEN < cap * CMP_TRIGGER_NUM {
+    if s.log_records >= (cap as u32).saturating_mul(LOG_ROTATE_ARENAS) {
+        // What the log opens with covers everything no snapshot does, so
+        // it can be replaced without writing one.
+        return rotation_arm(s);
+    }
+    if !super::limits::SNAPSHOT_TIER || occupied * CMP_TRIGGER_DEN < cap * CMP_TRIGGER_NUM {
         return false;
     }
     // HYSTERESIS: under pressure, only re-compact when enough
@@ -3107,6 +3874,18 @@ fn compaction_start(s: &mut ModuleState) -> bool {
     if s.snap_active != 0 && !meaningful_dirt && !wedged {
         return false;
     }
+    compaction_arm(s)
+}
+
+/// Arm a rotation of the log with no new snapshot generation before it.
+pub(crate) fn rotation_arm(s: &mut ModuleState) -> bool {
+    s.cmp_running = 1;
+    s.cmp_phase = CMP_ROTATE;
+    true
+}
+
+/// Arm the writer of the next snapshot generation.
+pub(crate) fn compaction_arm(s: &mut ModuleState) -> bool {
     let target = if s.snap_active != 0 {
         s.snap_slot ^ 1
     } else {
@@ -3125,6 +3904,7 @@ fn compaction_start(s: &mut ModuleState) -> bool {
     }
     s.cmp_running = 1;
     s.cmp_phase = CMP_OPEN;
+    s.cmp_image = 0;
     s.cmp_target_slot = target;
     s.cmp_snap_idx = 0;
     s.cmp_last_key_valid = 0;
@@ -3146,6 +3926,9 @@ unsafe fn merge_slice(s: &mut ModuleState, syscalls: &super::SyscallTable) -> bo
         generation: s.snap_gen,
     };
     let tag = (s.cmp_writer.generation % 251 + 1) as u8;
+    // The partition an image is replacing: its records here are passed over
+    // and the image's merged in.
+    let putting = (s.cmp_image != 0).then(|| s.snap.partition());
     for _ in 0..CMP_RECORDS_PER_STEP {
         // The record staged last is owed before another is decided.
         match s.cmp_writer.flush(syscalls) {
@@ -3165,9 +3948,23 @@ unsafe fn merge_slice(s: &mut ModuleState, syscalls: &super::SyscallTable) -> bo
             } else {
                 None
             };
-            s.bindings.min_key_above(last)
+            s.bindings.min_key_above(last, |h| {
+                putting.is_none_or(|p| super::decision::partition_of_hash(h, s.partitions) != p)
+            })
         };
-        let old_next = if s.snap_active != 0 && s.cmp_snap_idx < s.snap_count {
+        let old_next = if let Some(p) = putting {
+            match image::partition_next(s, syscalls, p, s.cmp_snap_idx, false) {
+                super::snapshot::SnapRead::Ready((idx, rec)) => {
+                    s.cmp_snap_idx = idx;
+                    rec
+                }
+                super::snapshot::SnapRead::Pending => return false,
+                super::snapshot::SnapRead::Failed => {
+                    compaction_abort(s, syscalls);
+                    return false;
+                }
+            }
+        } else if s.snap_active != 0 && s.cmp_snap_idx < s.snap_count {
             match super::snapshot::snap_read_at(syscalls, &old_snap, s.cmp_snap_idx) {
                 super::snapshot::SnapRead::Ready(r) => Some(r),
                 // Being fetched: nothing decided, nothing staged.
@@ -3180,6 +3977,36 @@ unsafe fn merge_slice(s: &mut ModuleState, syscalls: &super::SyscallTable) -> bo
         } else {
             None
         };
+        if putting.is_some() {
+            match image::image_next(s) {
+                Ok(rec) => {
+                    let before_arena =
+                        arena_next
+                            .and_then(|i| s.bindings.slot_ref(i))
+                            .is_none_or(|slot| {
+                                rec.cmp_key(slot.root(), slot.path()) == core::cmp::Ordering::Less
+                            });
+                    let before_old = old_next.as_ref().is_none_or(|old| {
+                        rec.cmp_key(old.root(), old.path()) == core::cmp::Ordering::Less
+                    });
+                    if before_arena && before_old {
+                        if !s.cmp_writer.stage_record(&rec) {
+                            compaction_abort(s, syscalls);
+                            return false;
+                        }
+                        image::image_took(s, &rec);
+                        continue;
+                    }
+                }
+                Err(image::ImageStop::End) => {}
+                // Its next key decides what comes next.
+                Err(image::ImageStop::More) => return false,
+                Err(image::ImageStop::Bad) => {
+                    compaction_abort(s, syscalls);
+                    return false;
+                }
+            }
+        }
         match (arena_next, old_next) {
             (None, None) => {
                 // Merge complete: make the new generation durable,
@@ -3280,7 +4107,7 @@ pub(super) fn apply_to_arena(
 // page walks names exactly as `LIST` does. The subscription ring runs
 // once per call or step that moved the change stream: one arena scan,
 // then the subscription table per changed key — the same order every
-// other op here already pays (`live_slot` scans linearly for LOOKUP,
+// other op here already pays (`current` scans linearly for LOOKUP,
 // STAT and DELETE).
 //
 // What is implemented is exactly what `CAPS` reports, and that is now
@@ -3324,33 +4151,11 @@ const SUB_HANDLE_BASE: i32 = 0x4000;
 /// `TIMER::UNIX_MILLIS`: wall-clock milliseconds, 0 when the platform has
 /// none.
 const TIMER_UNIX_MILLIS: u32 = super::abi::registry::timer::UNIX_MILLIS;
+/// `TIMER::MILLIS`: monotonic milliseconds.
+const TIMER_MILLIS: u32 = super::abi::registry::timer::MILLIS;
 
-/// Whether `path`, in the provider surface's root, is retained now. This
-/// surface applies to the arena inside the call, with no record to carry a
-/// stamp, so it reads the clock the router stamps from. `Err` carries the
-/// answer when the snapshot cannot say yet or at all.
-unsafe fn surface_retained(s: &ModuleState, path: &[u8]) -> Result<bool, i32> {
-    let Some(sys) = s.syscalls.as_ref() else {
-        return Ok(false);
-    };
-    let mut clock = [0u8; 8];
-    let rc = (sys.provider_call)(
-        -1,
-        TIMER_UNIX_MILLIS,
-        clock.as_mut_ptr(),
-        clock.len(),
-        core::ptr::null_mut(),
-        0,
-    );
-    let now = if rc < 0 { 0 } else { u64::from_le_bytes(clock) };
-    match key_retained(s, sys, &[], path, now) {
-        Ok((retained, _)) => Ok(retained),
-        Err(ApplyFault::Pending) => Err(answer::RETRY),
-        Err(_) => Err(answer::IO_FAILED),
-    }
-}
-
-/// The strongest fence this provider can honestly claim right now.
+/// The strongest fence this provider can honestly claim right now for what
+/// partition `part` holds.
 ///
 /// Claimed from the PROOF in hand, never from the mode configured.
 /// Being wired for replication says where records come from; it says
@@ -3372,9 +4177,10 @@ unsafe fn surface_retained(s: &ModuleState, path: &[u8]) -> Result<bool, i32> {
 ///   its first commit round-trips.
 /// - Otherwise `Volatile`. No WAL is no durability, and the whole
 ///   point of the fence axis is that a consumer can tell these apart.
-unsafe fn achieved_fence(s: &ModuleState) -> super::abi::fence::Fence {
-    if s.has_proof != 0 && s.last_proof.is_replicated() {
-        let p = &s.last_proof;
+unsafe fn achieved_fence(s: &ModuleState, part: usize) -> super::abi::fence::Fence {
+    let held = &s.parts[part];
+    if held.has_proof != 0 && held.last_proof.is_replicated() {
+        let p = &held.last_proof;
         return super::abi::fence::Fence::ReplicatedDurable {
             source: p.source,
             commit_index: p.index,
@@ -3424,7 +4230,7 @@ fn view_source(root: &[u8]) -> [u8; 16] {
 /// Write a VIEW fence — what revision this read observed — into the
 /// fence trailer of `arg`.
 ///
-/// Distinct from `write_fence_out`, which reports DURABILITY. A read
+/// Distinct from `achieved_fence`, which reports DURABILITY. A read
 /// has not committed anything, so a durability fence answers a
 /// question nobody asked; what a `CHANGES` caller needs is the
 /// revision its window covered, because that is its next `since`.
@@ -3439,12 +4245,6 @@ fn write_view_fence_out(root: &[u8], revision: u64, arg: &mut [u8]) {
     let _ = super::abi::fence::trailer::put(arg, &f);
 }
 
-/// Write the achieved fence into the fence trailer of `arg`, which the
-/// op's codec has already found room for.
-unsafe fn write_fence_out(s: &ModuleState, arg: &mut [u8]) {
-    let _ = super::abi::fence::trailer::put(arg, &achieved_fence(s));
-}
-
 /// Write a response, if anyone is listening.
 ///
 /// `responses` is optional wiring: a graph that only drives the
@@ -3454,22 +4254,6 @@ unsafe fn write_fence_out(s: &ModuleState, arg: &mut [u8]) {
 /// Take ownership of the one-byte answer this record owes. A channel
 /// that refuses it leaves it owed and the step re-offers it, rather
 /// than dropping an answer for a record already applied.
-/// Answer an applied write with its opcode and the fence it achieved.
-unsafe fn respond_write(s: &mut ModuleState, syscalls: &super::SyscallTable, op: u8) {
-    const _: () = assert!(super::wire::ACK_FENCE_MAX == super::abi::fence::WIRE_MAX_LEN);
-    if s.out_chan < 0 {
-        return;
-    }
-    let mut fence = [0u8; super::wire::ACK_FENCE_MAX];
-    let Some(fl) = achieved_fence(s).encode(&mut fence) else {
-        return;
-    };
-    let mut ack = [0u8; super::wire::WRITE_ACK_MAX];
-    if let Ok(n) = super::wire::encode_write_ack(&mut ack, op, &fence[..fl]) {
-        let _ = s.reply.send(syscalls.channel_write, s.out_chan, &ack[..n]);
-    }
-}
-
 unsafe fn respond(s: &mut ModuleState, syscalls: &super::SyscallTable, byte: u8) {
     if s.out_chan < 0 {
         return;
@@ -3483,21 +4267,24 @@ unsafe fn respond(s: &mut ModuleState, syscalls: &super::SyscallTable, byte: u8)
 const CALLER_MODULE: u32 = super::abi::registry::kernel::QUERY_CALLER_MODULE;
 const MODULE_LIVE: u32 = super::abi::registry::kernel::QUERY_MODULE_LIVE;
 
-/// An 8-byte record from `provider_query(handle, key)`, or `None` when
-/// the kernel answers none. All zero is a record too: module 0 at
-/// generation 0.
-unsafe fn query8(s: &ModuleState, handle: i32, key: u32) -> Option<[u8; 8]> {
+/// The record `CALLER_MODULE` writes: the occupancy `MODULE_LIVE` takes,
+/// then the module's type hash.
+const CALLER_MODULE_LEN: usize = 12;
+
+/// The module occupancy calling in: `(module idx, slot generation)`, or
+/// `None` when the kernel names none. All zero is a record too: module 0
+/// at generation 0.
+unsafe fn caller_module(s: &ModuleState) -> Option<[u8; 8]> {
     if s.syscalls.is_null() {
         return None;
     }
-    let mut b = [0u8; 8];
-    let rc = ((*s.syscalls).provider_query)(handle, key, b.as_mut_ptr(), b.len());
-    (rc >= 8).then_some(b)
-}
-
-/// The module occupancy calling in: `(module idx, slot generation)`.
-unsafe fn caller_module(s: &ModuleState) -> Option<[u8; 8]> {
-    query8(s, -1, CALLER_MODULE)
+    let mut b = [0u8; CALLER_MODULE_LEN];
+    let rc = ((*s.syscalls).provider_query)(-1, CALLER_MODULE, b.as_mut_ptr(), b.len());
+    let mut module = [0u8; 8];
+    for (d, b) in module.iter_mut().zip(b.iter()) {
+        *d = *b;
+    }
+    (rc >= CALLER_MODULE_LEN as i32).then_some(module)
 }
 
 /// Whether a module occupancy still stands: its slot holds that
@@ -3696,6 +4483,16 @@ fn owner_released(s: &mut ModuleState, owner: [u8; 8]) {
             h.in_use = 0;
         }
     }
+    // A write already taken is still decided; nobody collects its answer.
+    for w in s.writes.iter_mut() {
+        if w.state != W_FREE && w.owner == owner {
+            if w.state == W_DECIDED {
+                w.state = W_FREE;
+            } else {
+                w.orphan = 1;
+            }
+        }
+    }
 }
 
 /// The live subscriptions `owner` holds, after dropping those whose
@@ -3771,49 +4568,40 @@ unsafe fn free_sub(s: &mut ModuleState) -> Option<usize> {
     pop_free(s)
 }
 
-/// Find the live binding for `path`, or `None`.
+/// The live binding for `path` and its revision, wherever it lives, or the
+/// answer when there is none to give: `NOT_FOUND`, or why the snapshot
+/// cannot say.
 ///
-/// A deleted binding stays in the arena as a tombstone so the deletion
-/// itself replicates and survives replay. Every provider op has to
-/// look past one: a tombstone is the record of an absence, not a
-/// binding, and answering with it would resurrect a deleted name.
-unsafe fn live_slot(s: &ModuleState, path: &[u8]) -> Option<(u32, u64)> {
-    let (ns_h, p_h) = super::state::key_hash(&[], path);
-    for i in 0..s.bindings.capacity() {
-        if let Some(slot) = s.bindings.slot_ref(i) {
-            if slot.occupied
-                && slot.matches(ns_h, p_h, &[], path)
-                && slot.kind != super::state::KIND_TOMBSTONE
-            {
-                return Some((i as u32, slot.revision));
-            }
-        }
+/// A deleted binding stays as a tombstone so the deletion itself
+/// replicates and survives replay. Every provider op has to look past
+/// one: a tombstone is the record of an absence, not a binding, and
+/// answering with it would resurrect a deleted name.
+unsafe fn live_at(s: &ModuleState, path: &[u8]) -> Result<(u64, super::snapshot::SnapRecord), i32> {
+    let Some(syscalls) = s.syscalls.as_ref() else {
+        return Err(answer::INVALID);
+    };
+    let rec = match current(s, syscalls, &[], path) {
+        Some(Current::Arena(slot)) => snap_record_from_slot(&slot),
+        Some(Current::Snapshot(rec)) => rec,
+        Some(Current::Pending) => return Err(answer::RETRY),
+        Some(Current::Unreadable) => return Err(answer::IO_FAILED),
+        None => return Err(answer::NOT_FOUND),
+    };
+    if rec.kind == super::state::KIND_TOMBSTONE {
+        return Err(answer::NOT_FOUND);
     }
-    None
+    Ok((rec.revision, rec))
 }
 
-/// Is `path` (in the provider surface's root) bound as a volume? `Err`
-/// carries the answer a provider call gives when the snapshot cannot
-/// say yet (`RETRY`: ask again) or cannot say at all (`IO_FAILED`).
-unsafe fn live_volume(s: &ModuleState, path: &[u8]) -> Result<bool, i32> {
-    match s.syscalls.as_ref() {
-        Some(sys) => match is_volume_binding(s, sys, &[], path) {
-            super::snapshot::SnapRead::Ready(v) => Ok(v),
-            super::snapshot::SnapRead::Pending => Err(answer::RETRY),
-            super::snapshot::SnapRead::Failed => Err(answer::IO_FAILED),
-        },
-        None => Ok(false),
-    }
-}
-
-unsafe fn alloc_handle(s: &mut ModuleState, slot: u32, revision: u64) -> i32 {
+unsafe fn alloc_handle(s: &mut ModuleState, path: &[u8], revision: u64) -> i32 {
     let Some(owner) = caller_owner(s) else {
         return answer::INVALID;
     };
     for (i, h) in s.ns_open.iter_mut().enumerate() {
         if h.in_use == 0 {
             h.in_use = 1;
-            h.slot = slot;
+            copy_field(&mut h.path, path);
+            h.path_len = path.len() as u16;
             h.revision = revision;
             h.owner = owner;
             return i as i32;
@@ -3849,6 +4637,459 @@ unsafe fn sub_by_caller(s: &ModuleState, idx: usize) -> bool {
         return false;
     };
     caller_owner(s).is_some_and(|o| o == owner)
+}
+
+// ── Writes off the provider surface ────────────────────────────────
+//
+// `BIND`, `DELETE` and `RENAME` carry no revision, so one is given where
+// the record is built (`build_write`) and judged where it applies, in log
+// order. Another write may land between the two in replicated mode; the
+// write it overtook is then built again over what it left
+// (`settle_write`), since its caller asked for an effect and not for a
+// revision.
+
+/// One monotonic clock reading (`TIMER_MILLIS`) or wall-clock one
+/// (`TIMER_UNIX_MILLIS`), in milliseconds; 0 when the platform has none.
+unsafe fn clock_ms(s: &ModuleState, timer: u32) -> u64 {
+    let Some(sys) = s.syscalls.as_ref() else {
+        return 0;
+    };
+    let mut b = [0u8; 8];
+    let rc = (sys.provider_call)(-1, timer, b.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+    if rc < 0 {
+        0
+    } else {
+        u64::from_le_bytes(b)
+    }
+}
+
+/// What a surface write is judged against: a key's present state.
+struct KeyNow {
+    /// Its revision, live or tombstoned; 0 when it was never bound.
+    rev: u64,
+    live: bool,
+    volume: bool,
+    retained: bool,
+    locked: bool,
+}
+
+/// `path`'s state in the surface's root at `now`. `Err` is the answer
+/// when the snapshot cannot say yet (`RETRY`) or at all (`IO_FAILED`).
+unsafe fn key_now(
+    s: &ModuleState,
+    syscalls: &super::SyscallTable,
+    path: &[u8],
+    now: u64,
+) -> Result<KeyNow, i32> {
+    Ok(match current(s, syscalls, &[], path) {
+        Some(Current::Arena(slot)) => KeyNow {
+            rev: slot.revision,
+            live: slot.kind != super::state::KIND_TOMBSTONE,
+            volume: slot.kind == super::wire::KIND_VOLUME,
+            retained: slot.retained_at(now),
+            locked: slot.locked != 0,
+        },
+        Some(Current::Snapshot(rec)) => KeyNow {
+            rev: rec.revision,
+            live: rec.kind != super::state::KIND_TOMBSTONE,
+            volume: rec.kind == super::wire::KIND_VOLUME,
+            retained: snap_retained_at(&rec, now),
+            // A locked binding is never evicted.
+            locked: false,
+        },
+        Some(Current::Pending) => return Err(answer::RETRY),
+        Some(Current::Unreadable) => return Err(answer::IO_FAILED),
+        None => KeyNow {
+            rev: 0,
+            live: false,
+            volume: false,
+            retained: false,
+            locked: false,
+        },
+    })
+}
+
+/// Build the record a surface write stands for, over the keys as they are
+/// now, or the answer that refuses it. `RETRY` is a refusal for the
+/// moment: a snapshot read being fetched, or a target a sweep has
+/// reserved.
+unsafe fn build_write(
+    s: &ModuleState,
+    syscalls: &super::SyscallTable,
+    op: u32,
+    arg: &[u8],
+    rec: &mut [u8],
+) -> Result<usize, i32> {
+    use super::abi::contracts::storage::namespace as ns;
+    // The stamp retention is judged at, on every replica and replay.
+    let now = clock_ms(s, TIMER_UNIX_MILLIS);
+    let built = match op {
+        NS_OP_BIND => {
+            let req = ns::bind::parse_request(arg).ok_or(answer::INVALID)?;
+            if req.kind == super::state::KIND_TOMBSTONE {
+                return Err(answer::INVALID);
+            }
+            // A volume is bound and replaced only by a VOLUME record,
+            // under its lease; this surface has neither.
+            if req.kind == super::wire::KIND_VOLUME {
+                return Err(answer::DENIED);
+            }
+            let key = key_now(s, syscalls, req.path, now)?;
+            if key.volume {
+                return Err(answer::DENIED);
+            }
+            if key.retained {
+                return Err(answer::RETAINED);
+            }
+            let replace = req.flags & ns::bind::FLAG_REPLACE != 0;
+            if key.locked || (key.live && !replace) {
+                return Err(answer::EXISTS);
+            }
+            if s.parts[surface_part(s)].reserved(req.target, now) {
+                return Err(answer::RETRY);
+            }
+            let meta = super::wire::BindMeta {
+                stamp_ms: now,
+                ..super::wire::BindMeta::NONE
+            };
+            let cond = if replace {
+                super::wire::COND_ANY
+            } else {
+                super::wire::COND_ABSENT
+            };
+            let rev = key.rev.wrapping_add(1);
+            super::wire::encode_bind(
+                rec,
+                &[],
+                req.path,
+                req.target,
+                req.kind,
+                rev,
+                &meta,
+                cond,
+                0,
+            )
+        }
+        NS_OP_DELETE => {
+            let req = ns::delete::parse_request(arg).ok_or(answer::INVALID)?;
+            let key = key_now(s, syscalls, req.path, now)?;
+            if key.volume {
+                return Err(answer::DENIED);
+            }
+            if key.retained {
+                return Err(answer::RETAINED);
+            }
+            if !key.live || key.locked {
+                return Err(answer::NOT_FOUND);
+            }
+            let rev = key.rev.wrapping_add(1);
+            super::wire::encode_unbind(rec, &[], req.path, rev, now, super::wire::COND_ANY, 0)
+        }
+        _ => {
+            let req = ns::rename::parse_request(arg).ok_or(answer::INVALID)?;
+            let from = key_now(s, syscalls, req.src, now)?;
+            if !from.live {
+                return Err(answer::NOT_FOUND);
+            }
+            if from.volume {
+                return Err(answer::DENIED);
+            }
+            let to = key_now(s, syscalls, req.dst, now)?;
+            if from.retained || to.retained {
+                return Err(answer::RETAINED);
+            }
+            if to.live {
+                return Err(answer::EXISTS);
+            }
+            if from.locked {
+                // A move is a delete as far as the old name is
+                // concerned, so a lock stops it.
+                return Err(answer::NOT_FOUND);
+            }
+            // Past the binding at the old name and any tombstone at the
+            // new one.
+            let rev = from.rev.max(to.rev).wrapping_add(1);
+            super::wire::encode_rename(rec, &[], req.src, req.dst, rev, now)
+        }
+    };
+    // Every field but the keys is this function's own, so what does not
+    // encode is a key past its ceiling.
+    built.map_err(|_| answer::INVALID)
+}
+
+/// Answer `BIND`, `DELETE` or `RENAME`: collect the decision on a write
+/// taken earlier, or take this one. With neither a log nor a metadata
+/// plane there is nothing to wait for, and it is decided here.
+unsafe fn surface_write(s: &mut ModuleState, op: u32, a: &mut [u8]) -> i32 {
+    use super::abi::fence::trailer;
+    let Some(syscalls) = s.syscalls.as_ref() else {
+        return answer::INVALID;
+    };
+    let (Some(module), Some(owner)) = (caller_module(s), caller_owner(s)) else {
+        return answer::INVALID;
+    };
+    let Some(record) = trailer::record(a) else {
+        return answer::INVALID;
+    };
+    for i in 0..NS_WRITE_SLOTS {
+        let w = &s.writes[i];
+        if w.state != W_FREE
+            && w.orphan == 0
+            && w.op == op
+            && w.module == module
+            && w.arg_len as usize == a.len()
+            && w.arg.get(..record.len()) == Some(record)
+        {
+            return collect_write(s, i, a);
+        }
+    }
+    // Refused before it is taken where it can be.
+    let mut rec = [0u8; WRITE_ARG_BUF];
+    if let Err(rc) = build_write(s, syscalls, op, a, &mut rec) {
+        return rc;
+    }
+    if a.len() > WRITE_ARG_BUF {
+        return answer::INVALID;
+    }
+    let Some(i) = (0..NS_WRITE_SLOTS).find(|&i| s.writes[i].state == W_FREE) else {
+        return answer::RETRY;
+    };
+    s.writes_taken = s.writes_taken.wrapping_add(1);
+    let (taken, since_ms) = (s.writes_taken, clock_ms(s, TIMER_MILLIS));
+    let w = &mut s.writes[i];
+    w.state = W_QUEUED;
+    w.orphan = 0;
+    w.fence_len = 0;
+    w.op = op;
+    w.rc = 0;
+    w.taken = taken;
+    w.since_ms = since_ms;
+    w.owner = owner;
+    w.module = module;
+    w.arg_len = a.len() as u16;
+    w.arg = [0u8; WRITE_ARG_BUF];
+    copy_field(&mut w.arg, record);
+    if s.replicated == 0 && s.wal_path_len == 0 && s.wal_file < 0 {
+        let _ = start_write(s, syscalls, i);
+    }
+    collect_write(s, i, a)
+}
+
+/// The answer write `i` has for its caller, and its fence. A decision is
+/// handed over once.
+fn collect_write(s: &mut ModuleState, i: usize, a: &mut [u8]) -> i32 {
+    let w = &mut s.writes[i];
+    if w.state != W_DECIDED {
+        return answer::IN_PROGRESS;
+    }
+    w.state = W_FREE;
+    if w.rc == 0 {
+        if let Some((f, _)) = w
+            .fence
+            .get(..w.fence_len as usize)
+            .and_then(super::abi::fence::Fence::decode)
+        {
+            let _ = super::abi::fence::trailer::put(a, &f);
+        }
+    }
+    w.rc
+}
+
+/// Decide write `i`: `rc`, under the fence achieved so far when it is 0.
+unsafe fn finish_write(s: &mut ModuleState, i: usize, rc: i32) {
+    let mut fence = [0u8; super::abi::fence::WIRE_MAX_LEN];
+    let n = achieved_fence(s, surface_part(s))
+        .encode(&mut fence)
+        .unwrap_or(0);
+    let now = clock_ms(s, TIMER_MILLIS);
+    let Some(w) = s.writes.get_mut(i) else {
+        return;
+    };
+    if w.orphan != 0 {
+        w.state = W_FREE;
+        return;
+    }
+    w.state = W_DECIDED;
+    w.rc = rc;
+    w.fence = fence;
+    w.fence_len = n as u8;
+    w.since_ms = now;
+}
+
+/// Decide write `i` by what its record's apply came to, or put it back
+/// to be built again when another write overtook it.
+unsafe fn settle_write(
+    s: &mut ModuleState,
+    syscalls: &super::SyscallTable,
+    i: usize,
+    result: Result<u8, ApplyFault>,
+) {
+    let fault = match result {
+        Ok(_) => return finish_write(s, i, 0),
+        Err(f) => f,
+    };
+    let rc = match fault {
+        ApplyFault::Fenced => answer::DENIED,
+        ApplyFault::Retained => answer::RETAINED,
+        ApplyFault::Reserved => answer::RETRY,
+        // What stands now says why, or that nothing does.
+        _ => {
+            let Some(w) = s.writes.get(i) else {
+                return;
+            };
+            let arg = w.arg.get(..w.arg_len as usize).unwrap_or(&[]);
+            let mut rec = [0u8; WRITE_ARG_BUF];
+            match build_write(s, syscalls, w.op, arg, &mut rec) {
+                Err(rc) if rc != answer::RETRY => rc,
+                // Nothing refuses it but the arena, which is full with
+                // nothing it may evict.
+                Ok(_) if fault == ApplyFault::Rejected => answer::NO_MEMORY,
+                _ => {
+                    s.writes[i].state = W_QUEUED;
+                    return;
+                }
+            }
+        }
+    };
+    finish_write(s, i, rc);
+}
+
+/// Log, or propose, up to a step's share of the writes taken, oldest
+/// first. Stops at one that must wait: those behind it wait too.
+unsafe fn start_writes(s: &mut ModuleState, syscalls: &super::SyscallTable) {
+    for _ in 0..super::limits::OPS_PER_STEP {
+        let mut next: Option<usize> = None;
+        for i in 0..NS_WRITE_SLOTS {
+            if s.writes[i].state == W_QUEUED
+                && next.is_none_or(|n| s.writes[i].taken < s.writes[n].taken)
+            {
+                next = Some(i);
+            }
+        }
+        match next {
+            Some(i) if start_write(s, syscalls, i) => {}
+            _ => return,
+        }
+    }
+}
+
+/// Take queued write `i` to the log or the metadata plane, and apply it
+/// where the log took it at once. True when the next one may follow.
+unsafe fn start_write(s: &mut ModuleState, syscalls: &super::SyscallTable, i: usize) -> bool {
+    let mut rec = [0u8; WRITE_ARG_BUF];
+    let w = &s.writes[i];
+    let arg = w.arg.get(..w.arg_len as usize).unwrap_or(&[]);
+    let n = match build_write(s, syscalls, w.op, arg, &mut rec) {
+        Ok(n) => n,
+        Err(rc) if rc == answer::RETRY => return false,
+        Err(rc) => {
+            finish_write(s, i, rc);
+            return true;
+        }
+    };
+    let record = rec.get(..n).unwrap_or(&[]);
+
+    if s.replicated != 0 {
+        s.write_corr = s.write_corr.wrapping_add(1) & !WRITE_CORR;
+        let corr = s.write_corr | WRITE_CORR;
+        if n > super::decision::MAX_INNER {
+            finish_write(s, i, answer::INVALID);
+            return true;
+        }
+        if !propose(s, syscalls, surface_part(s) as u16, corr, record) {
+            return false;
+        }
+        let w = &mut s.writes[i];
+        w.state = W_PROPOSED;
+        w.corr = corr;
+        w.rec_hash = super::hash::fnv1a64(record);
+        return true;
+    }
+
+    // A log that was configured and is gone cannot back the write.
+    if s.wal_file < 0 && s.wal_path_len > 0 {
+        s.apply_errors = s.apply_errors.wrapping_add(1);
+        finish_write(s, i, answer::IO_FAILED);
+        return true;
+    }
+    if s.wal_file >= 0 {
+        match append(s, syscalls, record) {
+            super::wal::AppendState::Durable => {}
+            super::wal::AppendState::Pending => {
+                s.wal_stage = WAL_STAGE_REQUEST;
+                stage_for(s, Some(i));
+                return false;
+            }
+            _ => {
+                s.apply_errors = s.apply_errors.wrapping_add(1);
+                finish_write(s, i, answer::IO_FAILED);
+                return true;
+            }
+        }
+    }
+    let result = apply_op(s, syscalls, record);
+    if result == Err(ApplyFault::Pending) {
+        // Logged but not decided: staged, as a request's record is. With
+        // no log it stays queued and is built again.
+        if s.wal_file >= 0 {
+            s.wal_stage = WAL_STAGE_REQUEST;
+            s.stage_durable = 1;
+            stage_for(s, Some(i));
+        }
+        return false;
+    }
+    if result.is_ok() {
+        s.ops_applied = s.ops_applied.wrapping_add(1);
+    } else {
+        s.apply_errors = s.apply_errors.wrapping_add(1);
+    }
+    settle_write(s, syscalls, i, result);
+    true
+}
+
+/// Name the write the record just staged belongs to, if it is one's.
+fn stage_for(s: &mut ModuleState, writer: Option<usize>) {
+    s.stage_writer = 0;
+    if let Some(w) = writer.and_then(|i| s.writes.get_mut(i)) {
+        w.state = W_STAGED;
+        s.stage_writer = writer.map_or(0, |i| i as u8 + 1);
+        s.writes_yield = 1;
+    }
+}
+
+/// The write whose proposal carries `corr`, and the record hashing to
+/// `rec` where the plane handed one back.
+fn proposed_write(s: &ModuleState, corr: u32, rec: Option<u64>) -> Option<usize> {
+    if corr & WRITE_CORR == 0 {
+        return None;
+    }
+    (0..NS_WRITE_SLOTS).find(|&i| {
+        let w = &s.writes[i];
+        w.state == W_PROPOSED && w.corr == corr && rec.is_none_or(|h| h == w.rec_hash)
+    })
+}
+
+/// Drop the answers nobody collected, and answer the writes nothing
+/// decided: `RETRY` for one never logged or proposed, and `IO_FAILED` for
+/// a proposal whose fate this router was not told. One in the log is the
+/// device's to decide.
+unsafe fn expire_writes(s: &mut ModuleState) {
+    if s.writes.iter().all(|w| w.state == W_FREE) {
+        return;
+    }
+    let now = clock_ms(s, TIMER_MILLIS);
+    for i in 0..NS_WRITE_SLOTS {
+        let w = &mut s.writes[i];
+        if now.saturating_sub(w.since_ms) <= WRITE_HOLD_MS {
+            continue;
+        }
+        match w.state {
+            W_DECIDED => w.state = W_FREE,
+            W_QUEUED => finish_write(s, i, answer::RETRY),
+            W_PROPOSED => finish_write(s, i, answer::IO_FAILED),
+            _ => {}
+        }
+    }
 }
 
 /// Answer one `storage.namespace` call.
@@ -3918,15 +5159,31 @@ unsafe fn dispatch_op(
     a: &mut [u8],
     d: &mut [u8],
 ) -> i32 {
-    use super::abi::contracts::storage::namespace as ns;
     if opcode == super::abi::fence::QUERY_OP {
         if a.len() < super::abi::fence::WIRE_MAX_LEN {
             return answer::INVALID;
         }
-        return match achieved_fence(s).encode(a) {
+        return match achieved_fence(s, surface_part(s)).encode(a) {
             Some(n) => n as i32,
             None => answer::INVALID,
         };
+    }
+
+    // Until the state has caught up with the group's, what it holds may
+    // have been replaced long since.
+    if s.read_ready == 0
+        && matches!(
+            opcode,
+            NS_OP_LOOKUP
+                | NS_OP_STAT
+                | NS_OP_LIST
+                | NS_OP_CHANGES
+                | NS_OP_BIND
+                | NS_OP_DELETE
+                | NS_OP_RENAME
+        )
+    {
+        return answer::RETRY;
     }
 
     match opcode {
@@ -3937,10 +5194,9 @@ unsafe fn dispatch_op(
             if a.is_empty() {
                 return answer::INVALID;
             }
-            let path: &[u8] = a;
-            match live_slot(s, path) {
-                Some((idx, rev)) => alloc_handle(s, idx, rev),
-                None => answer::NOT_FOUND,
+            match live_at(s, a) {
+                Ok((rev, _)) => alloc_handle(s, a, rev),
+                Err(rc) => rc,
             }
         }
 
@@ -3950,25 +5206,29 @@ unsafe fn dispatch_op(
             if handle < 0 || !ns_open_by_caller(s, idx) {
                 return answer::INVALID;
             }
-            let (slot_idx, pinned_rev) = (s.ns_open[idx].slot, s.ns_open[idx].revision);
-            let entry = match s.bindings.slot_ref(slot_idx as usize) {
-                Some(e) if e.occupied && e.revision == pinned_rev => e,
+            let open = s.ns_open[idx];
+            let path = &open.path[..(open.path_len as usize).min(open.path.len())];
+            let rec = match live_at(s, path) {
+                Ok((rev, rec)) if rev == open.revision => rec,
                 // The view the handle pinned is gone. Re-LOOKUP is the
                 // documented recovery; answering against a newer entry
                 // would silently break the snapshot promise.
-                _ => return answer::NOT_FOUND,
+                Ok(_) => return answer::NOT_FOUND,
+                Err(rc) => return rc,
             };
-            let target = entry.object_id();
-            let need = 1 + 8 + 2 + target.len();
-            if a.len() < need {
-                return answer::INVALID;
+            // The size is the one the binding was written with: a BIND here
+            // carries none, and reports 0. The tag is the binding's
+            // revision and stamp, which no other binding of the name has.
+            let mut etag = [0u8; 16];
+            etag[..8].copy_from_slice(&rec.revision.to_le_bytes());
+            etag[8..].copy_from_slice(&rec.stamp_ms.to_le_bytes());
+            let mtime = rec.stamp_ms / 1000;
+            match super::abi::contracts::storage::namespace::stat::encode(
+                a, rec.size, mtime, rec.kind, &etag,
+            ) {
+                Some(n) => n as i32,
+                None => answer::INVALID,
             }
-            let out = a;
-            out[0] = entry.kind;
-            out[1..9].copy_from_slice(&entry.revision.to_le_bytes());
-            out[9..11].copy_from_slice(&(target.len() as u16).to_le_bytes());
-            out[11..11 + target.len()].copy_from_slice(target);
-            need as i32
         }
 
         // One opcode closes both handle kinds; the base tells them
@@ -3989,178 +5249,10 @@ unsafe fn dispatch_op(
             0
         }
 
-        // `namespace::bind`: the record, then the fence trailer.
-        NS_OP_BIND => {
-            let Some(req) = ns::bind::parse_request(a) else {
-                return answer::INVALID;
-            };
-            let (path, kind, flags, target) = (req.path, req.kind, req.flags, req.target);
-
-            // The arena gates a rebind on a strictly higher revision.
-            // Without a caller-supplied revision, a replace request
-            // advances past the current one and a plain bind does not,
-            // which is what makes `flags` mean what the contract says.
-            // A volume is bound and replaced only by a VOLUME record,
-            // under its lease; this surface has neither.
-            if kind == super::wire::KIND_VOLUME {
-                return answer::DENIED;
-            }
-            match live_volume(s, path) {
-                Ok(true) => return answer::DENIED,
-                Ok(false) => {}
-                Err(rc) => return rc,
-            }
-            match surface_retained(s, path) {
-                Ok(true) => return answer::RETAINED,
-                Ok(false) => {}
-                Err(rc) => return rc,
-            }
-            let existing = live_slot(s, path).map(|(_, rev)| rev);
-            let revision = match existing {
-                Some(rev) => {
-                    if flags & 1 == 0 {
-                        return answer::EXISTS;
-                    }
-                    rev.wrapping_add(1)
-                }
-                // A deleted (or renamed-away) name binds past its
-                // tombstone, whose revision a bind must exceed.
-                None => tombstone_rev(s, path).map_or(1, |r| r.wrapping_add(1)),
-            };
-
-            match s
-                .bindings
-                .bind(&[], path, target, kind, revision, &super::state::Meta::NONE)
-            {
-                Ok(_) => {
-                    write_fence_out(s, a);
-                    0
-                }
-                Err(super::state::ApplyError::KeyTooLong) => answer::INVALID,
-                // A full arena with nothing it may evict — the whole set
-                // on a profile without the snapshot tier — is out of
-                // room, not a conflict.
-                Err(super::state::ApplyError::OutOfCapacity) => answer::NO_MEMORY,
-                Err(_) => answer::EXISTS,
-            }
-        }
-
-        // `namespace::delete`: the record, then the fence trailer.
-        NS_OP_DELETE => {
-            let Some(req) = ns::delete::parse_request(a) else {
-                return answer::INVALID;
-            };
-            let path = req.path;
-            match live_volume(s, path) {
-                Ok(true) => return answer::DENIED,
-                Ok(false) => {}
-                Err(rc) => return rc,
-            }
-            match surface_retained(s, path) {
-                Ok(true) => return answer::RETAINED,
-                Ok(false) => {}
-                Err(rc) => return rc,
-            }
-            let rev = match live_slot(s, path) {
-                Some((_, rev)) => rev,
-                None => return answer::NOT_FOUND,
-            };
-            match s.bindings.tombstone(&[], path, rev.wrapping_add(1)) {
-                Ok(_) => {
-                    write_fence_out(s, a);
-                    0
-                }
-                Err(super::state::ApplyError::KeyTooLong) => answer::INVALID,
-                Err(_) => answer::NOT_FOUND,
-            }
-        }
-
-        // `namespace::rename`: the record, then the fence trailer.
-        NS_OP_RENAME => {
-            let Some(req) = ns::rename::parse_request(a) else {
-                return answer::INVALID;
-            };
-            let (from, to) = (req.src, req.dst);
-
-            // Rename is a move, and a reader of the change stream has to
-            // see both halves: the new name bound, and the old one gone.
-            // So it is applied as exactly that — a bind of the new name
-            // and a tombstone at the old — rather than by re-keying the
-            // slot, which would leave no record that the old name ever
-            // went away: `CHANGES` would never report it Deleted, and
-            // every consumer would keep a stale entry under it.
-            let Some((idx, rev)) = live_slot(s, from) else {
-                return answer::NOT_FOUND;
-            };
-            match live_volume(s, from) {
-                Ok(true) => return answer::DENIED,
-                Ok(false) => {}
-                Err(rc) => return rc,
-            }
-            match (surface_retained(s, from), surface_retained(s, to)) {
-                (Ok(true), _) | (_, Ok(true)) => return answer::RETAINED,
-                (Err(rc), _) | (_, Err(rc)) => return rc,
-                _ => {}
-            }
-            if live_slot(s, to).is_some() {
-                return answer::EXISTS;
-            }
-            let Some(src) = s.bindings.slot_ref(idx as usize).copied() else {
-                return answer::NOT_FOUND;
-            };
-            if src.locked != 0 {
-                // A move is a delete as far as the old name is
-                // concerned, so a lock stops it.
-                return answer::NOT_FOUND;
-            }
-            let new_rev = rev.wrapping_add(1);
-            let to_rev = match tombstone_rev(s, to) {
-                Some(t) if t >= new_rev => t.wrapping_add(1),
-                _ => new_rev,
-            };
-            // The old name first, in place: its slot is held, and a
-            // tombstone is never evicted, so the bind below cannot take
-            // it away.
-            if remove_binding(s, &[], from, new_rev).is_err() {
-                return answer::NOT_FOUND;
-            }
-            let mut res = s
-                .bindings
-                .bind(&[], to, src.object_id(), src.kind, to_rev, &src.meta());
-            if res == Err(super::state::ApplyError::OutOfCapacity)
-                && s.bindings.evict_one_snapshotted()
-            {
-                s.evictions = s.evictions.wrapping_add(1);
-                res = s
-                    .bindings
-                    .bind(&[], to, src.object_id(), src.kind, to_rev, &src.meta());
-            }
-            if let Err(e) = res {
-                // Not moved: the old name is put back as it was, over
-                // its own tombstone.
-                let _ = s.bindings.commit_bind(
-                    &[],
-                    from,
-                    src.object_id(),
-                    src.kind,
-                    src.revision,
-                    &src.meta(),
-                );
-                if src.expires_at != 0 {
-                    let _ = s.bindings.set_expiry(&[], from, src.expires_at);
-                }
-                return match e {
-                    super::state::ApplyError::KeyTooLong => answer::INVALID,
-                    super::state::ApplyError::OutOfCapacity => answer::NO_MEMORY,
-                    _ => answer::EXISTS,
-                };
-            }
-            if src.expires_at != 0 {
-                let _ = s.bindings.set_expiry(&[], to, src.expires_at);
-            }
-            write_fence_out(s, a);
-            0
-        }
+        // `namespace::{bind, delete, rename}`: the record, then the fence
+        // trailer. Logged or proposed like a channel write, so answered
+        // `IN_PROGRESS` until that is done.
+        NS_OP_BIND | NS_OP_DELETE | NS_OP_RENAME => surface_write(s, opcode, a),
 
         // `namespace::subscribe`. Answers the subscription's index; the
         // kernel then hands its doorbell (`BIND_DOORBELL`).
@@ -4175,7 +5267,7 @@ unsafe fn dispatch_op(
         // List the keys under a prefix, one page per call.
         //
         // The contract's surface is ONE FLAT KEYSPACE: `LOOKUP` above
-        // resolves through `live_slot`, which hashes with an empty
+        // resolves through `live_at`, which looks in the empty
         // root, so that is the root listed here too. Naming a root is
         // the channel wire's job, and a caller that wants one uses
         // it. The prefix filters the PATH, which is the only thing
@@ -4243,15 +5335,6 @@ unsafe fn dispatch_op(
         }
 
         _ => answer::UNKNOWN_OP,
-    }
-}
-
-/// The revision of the tombstone the arena holds for `path` in the
-/// surface's root, if it holds one.
-fn tombstone_rev(s: &ModuleState, path: &[u8]) -> Option<u64> {
-    match s.bindings.lookup(&[], path) {
-        Some(slot) if slot.kind == super::state::KIND_TOMBSTONE => Some(slot.revision),
-        _ => None,
     }
 }
 

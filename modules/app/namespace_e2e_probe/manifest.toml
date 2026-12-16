@@ -1,0 +1,19 @@
+version = "0.1.0"
+hardware_targets = ["bcm2712", "linux"]
+
+# Runtime e2e probe for `storage.namespace`: binds, renames and deletes
+# through the provider surface, reads each result back, then waits until it
+# can read what every other node's probe wrote. Success = "[ns_e2e] PASS" in
+# the log.
+
+[[resources]]
+requires_contract = "storage.namespace"
+access = "write"
+
+[[ports]]
+name = "status"
+direction = "output"
+content_type = "OctetStream"
+
+[observability]
+exempt = "self-contained e2e fixture; success is its PASS log"

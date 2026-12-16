@@ -685,6 +685,32 @@ pub unsafe fn snap_search(
     SnapRead::Ready(None)
 }
 
+/// Index of the first record past every key of `root`.
+///
+/// # Safety
+/// Valid syscalls table; `snap.file` open.
+pub unsafe fn snap_seek_past_root(
+    syscalls: &super::SyscallTable,
+    snap: &OpenSnapshot,
+    root: &[u8],
+) -> SnapRead<u32> {
+    let (mut lo, mut hi) = (0u32, snap.count);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let rec = match snap_read_at(syscalls, snap, mid) {
+            SnapRead::Ready(r) => r,
+            SnapRead::Pending => return SnapRead::Pending,
+            SnapRead::Failed => return SnapRead::Failed,
+        };
+        if super::hash::bytes_cmp(rec.root(), root) == core::cmp::Ordering::Greater {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    SnapRead::Ready(lo)
+}
+
 /// Index of the first record whose key sorts strictly after
 /// `(root, after)`: where a name-ordered listing resumes.
 ///

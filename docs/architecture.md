@@ -29,6 +29,7 @@ loam/
 │   │   ├── loam_load_gen/        # offers Propose records at a controlled rate
 │   │   ├── loam_throughput_counter/  # counts resolved records per window
 │   │   ├── metadata_e2e_probe/   # single-shot metadata round trip
+│   │   ├── namespace_e2e_probe/  # the namespace contract, across nodes
 │   │   ├── body_e2e_probe/       # single-shot body round trip
 │   │   └── telemetry_agg/        # reserved name, stub body
 │   └── common/               # shared no_std source, split by storage tier
@@ -98,13 +99,14 @@ claim rather than being padded into the shape of one.
 — the whole file lifecycle (`BIND`, `PUT_FILE`, `GET_FILE`,
 `DELETE_FILE`, `LIST_FILES`, `STAT_FILE`, `RETAIN`, with revision-gated
 overwrite), the streaming form for anything past the 60 KiB
-single-shot cap (`PUT_FILE_OPEN` / `_CHUNK` / `_COMMIT` and
+single-shot cap (`PUT_FILE_OPEN` / `_CHUNK` / `_COMMIT` / `_ABORT` and
 `READ_FILE_RANGE`), `LOOKUP` (a path's object id, revision and kind
 without its body), the raw body ops (`PUT_BODY`, `GET_BODY`,
 `PUT_BODY_KEYED`, `DELETE_BODY`), and the volume ops (`LEASE`,
 `VOLUME`). `admin_gate` admits each request under the capabilities
 its session presented before the router sees it
-([Sessions and authority](#sessions-and-authority)).
+([Sessions and authority](#sessions-and-authority)), and aborts the
+streamed writes of a session that ends.
 The router demuxes each to the right downstream PIC, runs a 3-stage state machine for the composed
 `PUT_FILE`, and hosts the lifecycle sweep that reclaims orphaned body
 blobs and unbound object descriptors. A write's ack — `BIND`,
@@ -269,6 +271,43 @@ fixed-size binary records bounded under 4 KiB each.
 
 Bodies live in `body_store`; metadata references them only by
 `content_hash`, so no body byte ever enters a Raft log.
+
+### One log, every node
+
+Every node of a replicated namespace takes writes, and every node holds
+the whole state. A `namespace_router` proposes what it is asked; the
+record goes through `raft_metadata_client` and `clustor_bridge` into the
+group, from a follower by way of the leader; and what comes back is the
+group's committed stream, not only this node's part of it. Each router
+applies all of it in log order. A commit carries a mark when it answers a
+proposal of this node's, which is how the request that made it is found
+and answered; the mark changes nothing about how it is applied.
+
+A start first puts a boot record of its own through each partition. Once
+that has come back, everything the group had committed before this start
+is applied here, and only then does the router answer reads.
+
+The group may host several partitions, each with a log of its own. A
+namespace root is in one of them, by the hash of its name
+(`partition_of`), and every record about that root goes there. One router,
+proposer and bridge serve all of them: each keeps a position and, in the
+router, leases and reservations per partition, over one shared arena. A
+deletion reservation is proposed to every partition, since a bind in any
+of them could name the object.
+
+**Images.** The bindings a log led to are the state a snapshot of it
+holds. When `durability` cuts a segment it asks the bridge for an image;
+the router writes out one partition's bindings, leases, reservations and
+position as a sequence of records, a bounded number per step and between
+the same two commits from first to last; and the log behind a durable
+image is retired. A node whose missing entries its peers no longer have is
+sent the image instead: it replaces that partition's bindings whole, and
+the commits after it apply as usual. A router that keeps a log of its own
+resumes from that and needs an image only past a gap; one that keeps none
+starts from the group's last image every time. The records are
+[`namespace_image.rs`](../modules/common/mechanics/namespace_image.rs)'s,
+carried as the `Snap*` records of
+[`loam_decision_wire.rs`](../modules/common/mechanics/loam_decision_wire.rs).
 
 Above `body_store` sit two interchangeable routers, both stateless
 because placement and addressing are pure functions of (digest,

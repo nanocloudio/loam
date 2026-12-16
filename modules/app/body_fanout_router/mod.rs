@@ -16,6 +16,7 @@ use abi::SyscallTable;
 use fluxor_abi as abi;
 
 use fluxor_rt::*;
+use fluxor_sdk::crypto::sha256;
 
 #[path = "../../common/mechanics/loam_limits.rs"]
 pub mod limits;
