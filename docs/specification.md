@@ -43,7 +43,7 @@ where it is stated.
   only the `Propose` records of
   [`loam_decision_wire.rs`](../modules/common/mechanics/loam_decision_wire.rs)
   — small, identity-bearing metadata (path bindings, object
-  descriptors with `content_hash`, block volume metadata, placement
+  descriptors with `content_hash`, block volume roots, placement
   claims), capped at `MAX_INNER` = 2038 bytes per record. Body durability
   is proved independently: by content hash
   (`Fence::ContentHashed`), by local fsync (`Fence::LocalDurable`),
@@ -98,15 +98,13 @@ of them.
 | `file.data` | — | file bytes reach the body plane through `admin_router`'s composed PutFile |
 
 A surface name binds to the module that can serve it. Descriptors
-are not object bytes and volume accounting is not a block device, so
-`object_index` and `block_allocator` declare no surface: a graph
-reaches them by their ports.
+are not object bytes, so `object_index` declares no surface: a graph
+reaches it by its ports.
 
 Everything else is internal and advertises nothing on the mesh —
 `body_store`, `body_fanout_router`, `ec_body_router`,
 `placement_router`, `raft_metadata_client`, `clustor_bridge`,
-`admin_router`, `block_log`, `object_index`, `block_allocator` and
-`telemetry_agg`. Fluxor's surface vocabulary deliberately gives
+`admin_router` and `object_index`. Fluxor's surface vocabulary deliberately gives
 append-log behaviour and page-backing no surface names of their
 own, so loam does not invent any. Nor does it carry modules that
 exist only to reserve a name: page-backing and I/O admission have

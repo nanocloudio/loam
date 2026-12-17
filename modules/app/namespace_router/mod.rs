@@ -21,6 +21,9 @@ pub mod change_wire;
 #[path = "../../common/mechanics/loam_hash.rs"]
 pub mod hash;
 
+#[path = "../../common/mechanics/slot_order.rs"]
+pub mod order;
+
 #[path = "../../common/mechanics/loam_limits.rs"]
 pub mod limits;
 

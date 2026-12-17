@@ -25,7 +25,9 @@
 // answers no request until it is done. A boot that is refused (the WAL
 // cannot be opened, or its name cannot be fenced) fails every step.
 //
-// Order on the apply path is log-then-arena. A WAL append that fsyncs
+// Order on the apply path is log-then-arena. The records a step takes
+// share one fence, and are applied and answered in order once it is down.
+// A WAL append that fsyncs
 // before the in-memory state mutates means a successful arena state
 // always has a durable backing, and a producer retry after a WAL
 // failure is safe (no in-memory state was committed).
@@ -35,7 +37,7 @@
 // live binding budget per PIC instance, not just a hot cache size.
 // Bump per-instance for larger working sets; multi-PIC deployments
 // shard further by partition (`loam_placement.rs`).
-// ModuleState is dominated by the arena: `BindingSlot` is 600 B on
+// ModuleState is dominated by the arena: `BindingSlot` is 592 B on
 // the embedded profile, so 256 slots is ~150 KiB of the whole struct
 // there, the rest being the reassembly buffers and the append scratch. The kernel heap-allocates it, so the cap
 // and the module's memory budget move together — see
@@ -108,7 +110,7 @@ const WRITE_CORR: u32 = 0x8000_0000;
 const W_FREE: u8 = 0;
 /// Taken, and not yet logged or proposed.
 const W_QUEUED: u8 = 1;
-/// The staged append is its record (`stage_writer` names it).
+/// Its record is in the log's hands (`stage_writers` names it).
 const W_STAGED: u8 = 2;
 /// Proposed; its commit decides it.
 const W_PROPOSED: u8 = 3;
@@ -318,21 +320,26 @@ pub struct ModuleState {
     /// answers `answer::RETRY` costs a later step rather than an operation
     /// refusal.
     pub appender: super::wal::WalAppender,
-    /// Which stream the staged append belongs to: `WAL_STAGE_NONE`,
-    /// `WAL_STAGE_REQUEST`, or `WAL_STAGE_COMMITTED`. While it is not
-    /// `NONE` the step consumes no new work — the record it describes
-    /// has been taken off its stream and is not applied, acked, or
-    /// discarded until the append resolves.
+    /// Which stream the records in the log's hands left: `WAL_STAGE_NONE`,
+    /// `WAL_STAGE_REQUEST` (the surface writes' too), or
+    /// `WAL_STAGE_COMMITTED`. While it is not `NONE` the step consumes no
+    /// new work: none of them is applied, acked or discarded until their
+    /// fence decides, and none behind them overtakes.
     pub wal_stage: u8,
-    /// The staged record is durable but its apply could not be decided
-    /// yet: a snapshot read it needs is being fetched. The appender is
-    /// idle and still holds the payload; the step re-applies it, and
-    /// takes no other work, until it decides.
-    pub stage_durable: u8,
-    /// The `writes` entry the staged record belongs to, as its index + 1;
-    /// 0 for a record off a channel. Its answer goes there, never to
-    /// `responses`.
-    pub stage_writer: u8,
+    /// Where those records stand (`wal::STAGE_*`). Durable ones are
+    /// applied in order, and one whose apply cannot be decided yet — a
+    /// snapshot read it needs is being fetched — holds the rest and the
+    /// step until it is.
+    pub stage_fence: u8,
+    /// The `writes` entry each record staged with requests belongs to, as
+    /// its index + 1; 0 for one off `requests`. Its answer goes there,
+    /// never to `responses`.
+    pub stage_writers: [u8; super::wal::GROUP_RECORDS],
+    /// Which of them is next to resolve.
+    pub stage_next: u8,
+    /// Records off `requests` staged and not yet sent: what else that
+    /// stream holds is answered after them.
+    pub stage_requests: u8,
     /// The verdict `apply_op` reached on the lease record it just
     /// applied, encoded for `respond_applied`. A verdict cannot be
     /// re-derived from the table afterwards the way a reservation can:
@@ -670,8 +677,8 @@ unsafe fn boot_step(s: &mut ModuleState, syscalls: &super::SyscallTable) -> Resu
                         // previous file.
                         s.appender.reset();
                         s.wal_stage = WAL_STAGE_NONE;
-                        s.stage_durable = 0;
-                        s.stage_writer = 0;
+                        s.stage_fence = super::wal::STAGE_NONE;
+                        s.stage_requests = 0;
                         s.replay.reset();
                         s.replay_hold = 0;
                         // `minimal` carries no snapshot tier: the arena
@@ -973,8 +980,10 @@ unsafe fn init_state(
     s.apply_errors = 0;
     s.wal_file = -1;
     s.wal_stage = WAL_STAGE_NONE;
-    s.stage_durable = 0;
-    s.stage_writer = 0;
+    s.stage_fence = super::wal::STAGE_NONE;
+    s.stage_writers = [0; super::wal::GROUP_RECORDS];
+    s.stage_next = 0;
+    s.stage_requests = 0;
     core::ptr::write_bytes(
         core::ptr::addr_of_mut!(s.appender) as *mut u8,
         0,
@@ -1086,23 +1095,19 @@ unsafe fn step_body(state_ptr: *mut u8) -> StepReturn {
         return StepReturn::Continue;
     }
 
-    // A staged append owns the step until it resolves: the record it
-    // describes has left its stream and no other work may overtake
-    // it, reuse the frame buffer, or acknowledge ahead of it. That
-    // includes a durable record whose apply is waiting on a snapshot
-    // read (`stage_durable`): the appender is idle then, and only the
-    // apply is re-asked.
+    // Records in the log's hands own the step until they resolve: they
+    // have left their stream and no other work may overtake them, reuse
+    // the frame buffer, or acknowledge ahead of them. That includes a
+    // durable record whose apply is waiting on a snapshot read, and one
+    // whose answer the channel will not take yet.
     if s.wal_stage != WAL_STAGE_NONE {
-        let durable = if s.stage_durable != 0 {
-            true
-        } else {
-            match s.appender.poll(syscalls, s.wal_file) {
-                super::wal::AppendState::Pending => return StepReturn::Continue,
-                super::wal::AppendState::Durable => true,
-                _ => false,
+        if s.stage_fence == super::wal::STAGE_SENT {
+            s.stage_fence = s.appender.poll(syscalls, s.wal_file).stage();
+            if s.stage_fence == super::wal::STAGE_SENT {
+                return StepReturn::Continue;
             }
-        };
-        if !resolve_staged(s, syscalls, durable) {
+        }
+        if !resolve_staged(s, syscalls) {
             return StepReturn::Continue;
         }
     }
@@ -1119,16 +1124,13 @@ unsafe fn step_body(state_ptr: *mut u8) -> StepReturn {
     // ones not yet logged is what keeps both true.
     let rotating = s.rotator.busy();
 
-    // Surface writes take the log ahead of the channel's, except on the
-    // step after one of them had it.
+    // Surface writes are staged ahead of the channel's, except on the
+    // step after one of them was.
     expire_writes(s);
     let yielded = s.writes_yield != 0;
     s.writes_yield = 0;
     if !rotating && !yielded {
         start_writes(s, syscalls);
-        if s.wal_stage != WAL_STAGE_NONE {
-            return StepReturn::Continue;
-        }
     }
 
     // `requests` is a byte stream. Refill a reassembly buffer, then
@@ -1176,6 +1178,9 @@ unsafe fn step_body(state_ptr: *mut u8) -> StepReturn {
             // silence would leave the producer waiting on a request
             // this PIC will never act on.
             Err(_) => {
+                if s.stage_requests != 0 {
+                    break;
+                }
                 s.apply_errors = s.apply_errors.wrapping_add(1);
                 if s.req_resyncing == 0 {
                     if !respond_in_turn(s, syscalls, 0xFF) {
@@ -1212,7 +1217,7 @@ unsafe fn step_body(state_ptr: *mut u8) -> StepReturn {
                 | super::wire::OP_VOLUME_ROOTS),
             ) => op,
             _ => {
-                if !respond_in_turn(s, syscalls, 0xFF) {
+                if s.stage_requests != 0 || !respond_in_turn(s, syscalls, 0xFF) {
                     req_off -= rec_len;
                     break;
                 }
@@ -1237,7 +1242,7 @@ unsafe fn step_body(state_ptr: *mut u8) -> StepReturn {
             || op == super::wire::OP_RETAINED
             || op == super::wire::OP_VOLUME_ROOTS
         {
-            if s.outstanding != 0 {
+            if s.outstanding != 0 || s.stage_requests != 0 {
                 // Its answer may be a page, which waits here rather than
                 // in the table of the ones ahead of it. A read behind a
                 // write also sees it.
@@ -1300,18 +1305,19 @@ unsafe fn step_body(state_ptr: *mut u8) -> StepReturn {
         }
 
         // Durability first: a successful arena mutation must have a
-        // durable backing by the time we ack. The append is staged,
-        // not completed here — a device that has accepted the frame
-        // but not finished it leaves the record staged and the step
-        // returns; the arena and the ack wait for the fence.
+        // durable backing by the time we ack. The record joins the group
+        // this step sends, and the arena and the ack wait for the fence.
+        // An arena rejection (e.g. AlreadyBound) replays the same way, so
+        // net state stays consistent whichever side of a restart it lands
+        // on.
         if s.wal_file >= 0 {
-            match append(s, syscalls, bytes) {
-                super::wal::AppendState::Durable => {}
-                super::wal::AppendState::Pending => {
-                    s.wal_stage = WAL_STAGE_REQUEST;
+            match stage_record(s, bytes, None) {
+                Ok(()) => continue,
+                Err(_) if s.appender.staged() != 0 => {
+                    req_off -= rec_len;
                     break;
                 }
-                _ => {
+                Err(_) => {
                     s.apply_errors = s.apply_errors.wrapping_add(1);
                     respond(s, syscalls, 0xFF);
                     handled = handled.wrapping_add(1);
@@ -1320,22 +1326,11 @@ unsafe fn step_body(state_ptr: *mut u8) -> StepReturn {
             }
         }
 
-        // The WAL already has the record. An arena rejection (e.g.
-        // AlreadyBound) replays the same way, so net state stays
-        // consistent whichever side of a restart it lands on.
         let result = apply_op(s, syscalls, bytes);
         if result == Err(ApplyFault::Pending) {
-            if s.wal_file >= 0 {
-                // Durable, but a snapshot read the decision needs is
-                // being fetched. The appender still holds the record; it
-                // stays staged and is applied on a later step.
-                s.wal_stage = WAL_STAGE_REQUEST;
-                s.stage_durable = 1;
-            } else {
-                // Nothing was logged: the request goes back to the head
-                // of the stream and is asked again.
-                req_off -= rec_len;
-            }
+            // Nothing was logged: the request goes back to the head of
+            // the stream and is asked again.
+            req_off -= rec_len;
             break;
         }
         if result.is_ok() {
@@ -1358,8 +1353,11 @@ unsafe fn step_body(state_ptr: *mut u8) -> StepReturn {
         s.req_asm_len = remaining;
     }
 
-    if yielded && !rotating && s.wal_stage == WAL_STAGE_NONE {
+    if yielded && !rotating {
         start_writes(s, syscalls);
+    }
+    if s.appender.staged() != 0 {
+        send_staged(s, syscalls, WAL_STAGE_REQUEST);
     }
 
     if s.replicated != 0 && !rotating && s.wal_stage == WAL_STAGE_NONE {
@@ -1425,14 +1423,35 @@ fn surface_part(s: &ModuleState) -> usize {
     super::decision::partition_of(&[], s.partitions) as usize
 }
 
-/// Stage `record` at the end of the log.
-unsafe fn append(
+/// Stage `record` behind those this step logs, for the surface write
+/// `writer` or for the head of `requests`.
+fn stage_record(
     s: &mut ModuleState,
-    syscalls: &super::SyscallTable,
     record: &[u8],
-) -> super::wal::AppendState {
+    writer: Option<usize>,
+) -> Result<(), super::wal::WalAppendError> {
+    let at = s.appender.staged();
+    s.appender.stage(record)?;
     s.log_records = s.log_records.saturating_add(1);
-    s.appender.begin(syscalls, s.wal_file, record)
+    if let Some(w) = s.stage_writers.get_mut(at) {
+        *w = writer.map_or(0, |i| i as u8 + 1);
+    }
+    if writer.is_none() {
+        s.stage_requests += 1;
+    }
+    Ok(())
+}
+
+/// Send the records staged, which are `stage`'s, and resolve them if the
+/// device decides at once.
+unsafe fn send_staged(s: &mut ModuleState, syscalls: &super::SyscallTable, stage: u8) {
+    s.wal_stage = stage;
+    s.stage_next = 0;
+    s.stage_requests = 0;
+    s.stage_fence = s.appender.start(syscalls, s.wal_file).stage();
+    if s.stage_fence != super::wal::STAGE_SENT {
+        resolve_staged(s, syscalls);
+    }
 }
 
 // ── Requests on their way through the metadata plane ───────────────
@@ -1606,7 +1625,11 @@ unsafe fn answer_asked(s: &mut ModuleState, syscalls: &super::SyscallTable) {
 /// be logged, or judged against a snapshot that cannot be read, stays at the
 /// head of `cmt_asm` and is asked again, and everything behind it waits. The
 /// record leaves the buffer only once its effect is in place.
+///
+/// Commits that follow one another are logged together, up to a group a
+/// step.
 unsafe fn drain_committed(s: &mut ModuleState, syscalls: &super::SyscallTable) {
+    fill_committed(s, syscalls);
     for _ in 0..COMMITS_PER_STEP {
         if s.snap.holds_stream() || s.wal_stage != WAL_STAGE_NONE || s.rotator.busy() {
             break;
@@ -1618,19 +1641,9 @@ unsafe fn drain_committed(s: &mut ModuleState, syscalls: &super::SyscallTable) {
         let len = match super::decision::record_len(&s.cmt_asm[..s.cmt_asm_len]) {
             Ok(Some(n)) => n,
             Ok(None) => {
-                let space = s.cmt_asm.len() - s.cmt_asm_len;
-                if space == 0 {
+                if !fill_committed(s, syscalls) {
                     break;
                 }
-                let n = (syscalls.channel_read)(
-                    s.committed_chan,
-                    s.cmt_asm.as_mut_ptr().add(s.cmt_asm_len),
-                    space,
-                );
-                if n <= 0 {
-                    break;
-                }
-                s.cmt_asm_len += (n as usize).min(space);
                 continue;
             }
             Err(_) => {
@@ -1648,6 +1661,24 @@ unsafe fn drain_committed(s: &mut ModuleState, syscalls: &super::SyscallTable) {
         consume_committed(s, len);
     }
     answer_asked(s, syscalls);
+}
+
+/// Read on behind what is buffered. False when nothing came.
+unsafe fn fill_committed(s: &mut ModuleState, syscalls: &super::SyscallTable) -> bool {
+    let space = s.cmt_asm.len() - s.cmt_asm_len;
+    if space == 0 {
+        return false;
+    }
+    let n = (syscalls.channel_read)(
+        s.committed_chan,
+        s.cmt_asm.as_mut_ptr().add(s.cmt_asm_len),
+        space,
+    );
+    if n <= 0 {
+        return false;
+    }
+    s.cmt_asm_len += (n as usize).min(space);
+    true
 }
 
 fn consume_committed(s: &mut ModuleState, n: usize) {
@@ -1795,17 +1826,8 @@ unsafe fn take_commit(
     if super::limits::SNAPSHOT_TIER && s.wal_path_len > 0 && !s.bindings.room_for(2) {
         return false;
     }
-    let logged_at = image::CommitAt {
-        plane: h.plane,
-        partition: h.partition,
-        partitions: s.partitions,
-        term,
-        index: if h.logged() { index } else { 0 },
-        id: h.id,
-        inner: c.inner,
-    };
     let mut buf = [0u8; image::COMMIT_AT_MAX];
-    let Some(n) = image::encode_commit_at(&logged_at, &mut buf) else {
+    let Some(n) = log_entry(s, c, &mut buf) else {
         // Not reachable: the wire bounds `inner` at what this holds.
         s.apply_errors = s.apply_errors.wrapping_add(1);
         return true;
@@ -1816,24 +1838,95 @@ unsafe fn take_commit(
     // `wal_path_len` is what separates a lost log from channel-only mode,
     // where there was never one to lose.
     if s.wal_path_len > 0 {
-        let state = if s.wal_file >= 0 {
-            Some(append(s, syscalls, record))
-        } else {
-            None
-        };
-        match state {
-            Some(super::wal::AppendState::Durable) => {}
-            Some(super::wal::AppendState::Pending) => {
-                s.wal_stage = WAL_STAGE_COMMITTED;
-                return false;
-            }
-            _ => {
-                commit_unlogged(s, c);
-                return false;
-            }
+        if s.wal_file < 0 || stage_record(s, record, None).is_err() {
+            commit_unlogged(s, c);
+            return false;
         }
+        stage_following(s, c);
+        // They leave the stream as they are applied.
+        send_staged(s, syscalls, WAL_STAGE_COMMITTED);
+        return false;
     }
     finish_commit(s, syscalls, c, record)
+}
+
+/// Commit `c` as this module's log holds it.
+fn log_entry(
+    s: &ModuleState,
+    c: &super::decision::DecodedCommitted<'_>,
+    out: &mut [u8; image::COMMIT_AT_MAX],
+) -> Option<usize> {
+    let h = &c.head;
+    image::encode_commit_at(
+        &image::CommitAt {
+            plane: h.plane,
+            partition: h.partition,
+            partitions: s.partitions,
+            term: c.proof.term,
+            index: if h.logged() { c.proof.index } else { 0 },
+            id: h.id,
+            inner: c.inner,
+        },
+        out,
+    )
+}
+
+/// Stage the commits buffered behind `head`, the one at the head of the
+/// stream, for as long as each is a plain next entry of its partition's
+/// log with nothing to decide before it applies. The first that is not
+/// waits to be the head.
+unsafe fn stage_following(s: &mut ModuleState, head: &super::decision::DecodedCommitted<'_>) {
+    use super::decision;
+    let mut at = [(0u64, 0u64); NS_PARTITIONS];
+    for (a, p) in at.iter_mut().zip(s.parts.iter()) {
+        *a = (p.term, p.index);
+    }
+    if head.head.logged() {
+        at[head.head.partition as usize] = (head.proof.term, head.proof.index);
+    }
+    let Ok(Some(mut off)) = decision::record_len(&s.cmt_asm[..s.cmt_asm_len]) else {
+        return;
+    };
+    while let Ok(Some(len)) = decision::record_len(&s.cmt_asm[off..s.cmt_asm_len]) {
+        // The buffer is not written while its records are staged.
+        let rec = &*(&s.cmt_asm[off..off + len] as *const [u8]);
+        if rec.first() != Some(&decision::OP_COMMITTED) {
+            return;
+        }
+        let Ok(c) = decision::decode_committed(rec) else {
+            return;
+        };
+        let h = &c.head;
+        if h.partition >= s.partitions
+            || h.plane != decision::PLANE_NAMESPACE
+            || !proposable(s, h.partition, c.inner)
+        {
+            return;
+        }
+        let part = h.partition as usize;
+        let p = &s.parts[part];
+        if p.foreign != 0 || p.partial != 0 || p.behind != 0 {
+            return;
+        }
+        if h.logged() {
+            let (term, index) = at[part];
+            if c.proof.index <= index || c.proof.term < term {
+                return;
+            }
+            at[part] = (c.proof.term, c.proof.index);
+        }
+        if super::limits::SNAPSHOT_TIER && !s.bindings.room_for(2 * (s.appender.staged() + 1)) {
+            return;
+        }
+        let mut buf = [0u8; image::COMMIT_AT_MAX];
+        let Some(n) = log_entry(s, &c, &mut buf) else {
+            return;
+        };
+        if stage_record(s, &buf[..n], None).is_err() {
+            return;
+        }
+        off += len;
+    }
 }
 
 /// The commit at the head of the stream could not be logged. A log that
@@ -1857,10 +1950,6 @@ unsafe fn finish_commit(
     if matches!(result, Err(ApplyFault::Pending | ApplyFault::Unreadable)) {
         if result == Err(ApplyFault::Unreadable) {
             refuse_commit(s, c);
-        }
-        if s.wal_path_len > 0 {
-            s.wal_stage = WAL_STAGE_COMMITTED;
-            s.stage_durable = 1;
         }
         return false;
     }
@@ -1894,86 +1983,73 @@ unsafe fn finish_commit(
     true
 }
 
-/// Staged-record buffer. Sized by what the appender can hold, NOT by
-/// `READ_BUF` — that is the channel-read chunk size, and a record
-/// reassembled across chunks is legitimately larger. Undersizing here
-/// refuses a record the WAL already made durable, so the requester is
-/// told it failed and replay applies it anyway.
-const STAGED_REC: usize = super::wal::MAX_WAL_REC;
-
-/// Resolve the record a staged append took off its stream. `durable`
-/// licenses the arena mutation and the success ack; without it a request
-/// is refused, because a refusal the requester can see is the only honest
-/// answer to a durability failure, and a commit goes back to the head of its
+/// Resolve the records a fence has decided, in order. Durability licenses
+/// the arena mutation and the success ack; without it a request is
+/// refused, because a refusal the requester can see is the only honest
+/// answer to a durability failure, and a commit stays at the head of its
 /// stream.
 ///
-/// Returns false, leaving the record staged with `stage_durable` set,
-/// when it is durable but its apply cannot be decided yet: a snapshot
-/// read it needs is being fetched. Nothing has changed then, and the
-/// step asks again later.
-unsafe fn resolve_staged(
-    s: &mut ModuleState,
-    syscalls: &super::SyscallTable,
-    durable: bool,
-) -> bool {
-    let mut payload = [0u8; STAGED_REC];
-    let n = s.appender.payload().len().min(payload.len());
-    copy_field(&mut payload, s.appender.payload());
-    let record = payload.get(..n).unwrap_or(&[]);
-    let durable = durable && n != 0;
-
-    if s.wal_stage == WAL_STAGE_COMMITTED {
-        s.wal_stage = WAL_STAGE_NONE;
-        s.stage_durable = 0;
-        // The commit is still at the head of its stream.
-        let len = match super::decision::record_len(&s.cmt_asm[..s.cmt_asm_len]) {
-            Ok(Some(len)) => len,
-            _ => return true,
-        };
-        let rec = &*(&s.cmt_asm[..len] as *const [u8]);
-        let Ok(c) = super::decision::decode_committed(rec) else {
-            return true;
-        };
-        if !durable {
-            commit_unlogged(s, &c);
-            return true;
+/// Returns false, to go on from the same record on a later step, when its
+/// apply cannot be decided yet (a snapshot read it needs is being fetched,
+/// and nothing has changed) or the one before it is still owed its answer.
+unsafe fn resolve_staged(s: &mut ModuleState, syscalls: &super::SyscallTable) -> bool {
+    let durable = s.stage_fence == super::wal::STAGE_DURABLE;
+    while let Some(record) = s.appender.next_record() {
+        // The frame buffer is not written until every record in it is
+        // resolved.
+        let record = &*(record as *const [u8]);
+        if s.wal_stage == WAL_STAGE_COMMITTED {
+            let len = match super::decision::record_len(&s.cmt_asm[..s.cmt_asm_len]) {
+                Ok(Some(len)) => len,
+                _ => break,
+            };
+            let rec = &*(&s.cmt_asm[..len] as *const [u8]);
+            let Ok(c) = super::decision::decode_committed(rec) else {
+                break;
+            };
+            if !durable {
+                commit_unlogged(s, &c);
+                break;
+            }
+            if !finish_commit(s, syscalls, &c, record) {
+                return false;
+            }
+            consume_committed(s, len);
+        } else {
+            let writer = s
+                .stage_writers
+                .get(s.stage_next as usize)
+                .and_then(|&w| (w as usize).checked_sub(1));
+            if writer.is_none() && s.reply.owed() {
+                return false;
+            }
+            if durable {
+                let result = apply_op(s, syscalls, record);
+                if result == Err(ApplyFault::Pending) {
+                    return false;
+                }
+                if result.is_ok() {
+                    s.ops_applied = s.ops_applied.wrapping_add(1);
+                } else {
+                    s.apply_errors = s.apply_errors.wrapping_add(1);
+                }
+                match writer {
+                    Some(i) => settle_write(s, syscalls, i, result),
+                    None => respond_applied(s, syscalls, record, result),
+                }
+            } else {
+                s.apply_errors = s.apply_errors.wrapping_add(1);
+                match writer {
+                    Some(i) => finish_write(s, i, answer::IO_FAILED),
+                    None => respond(s, syscalls, 0xFF),
+                }
+            }
+            s.stage_next = s.stage_next.wrapping_add(1);
         }
-        if !finish_commit(s, syscalls, &c, record) {
-            return false;
-        }
-        consume_committed(s, len);
-        return true;
-    }
-
-    let writer = (s.stage_writer as usize).checked_sub(1);
-    if !durable {
-        s.wal_stage = WAL_STAGE_NONE;
-        s.stage_durable = 0;
-        s.stage_writer = 0;
-        s.apply_errors = s.apply_errors.wrapping_add(1);
-        match writer {
-            Some(i) => finish_write(s, i, answer::IO_FAILED),
-            None => respond(s, syscalls, 0xFF),
-        }
-        return true;
-    }
-    let result = apply_op(s, syscalls, record);
-    if result == Err(ApplyFault::Pending) {
-        s.stage_durable = 1;
-        return false;
+        s.appender.advance();
     }
     s.wal_stage = WAL_STAGE_NONE;
-    s.stage_durable = 0;
-    s.stage_writer = 0;
-    if result.is_ok() {
-        s.ops_applied = s.ops_applied.wrapping_add(1);
-    } else {
-        s.apply_errors = s.apply_errors.wrapping_add(1);
-    }
-    match writer {
-        Some(i) => settle_write(s, syscalls, i, result),
-        None => respond_applied(s, syscalls, record, result),
-    }
+    s.stage_fence = super::wal::STAGE_NONE;
     true
 }
 
@@ -2105,8 +2181,7 @@ unsafe fn current(
     root: &[u8],
     path: &[u8],
 ) -> Option<Current> {
-    let (ns_h, p_h) = super::state::key_hash(root, path);
-    if let Some(slot) = s.bindings.lookup_hashed(ns_h, p_h, root, path) {
+    if let Some(slot) = s.bindings.lookup(root, path) {
         return Some(Current::Arena(*slot));
     }
     if s.snap_active == 0 {
@@ -2892,7 +2967,7 @@ unsafe fn apply_record(
                 .ok()
                 .map(|d| (d.namespace_root, d.from));
             if s.snap_active != 0
-                && s.bindings.occupied_count() == s.bindings.capacity()
+                && s.bindings.len() == s.bindings.capacity()
                 && s.bindings.evict_one_snapshotted_sparing(spare)
             {
                 s.evictions = s.evictions.wrapping_add(1);
@@ -3263,8 +3338,7 @@ unsafe fn volume_binding(
     object_id: &[u8],
 ) -> super::snapshot::SnapRead<Option<(u64, bool, bool)>> {
     use super::snapshot::SnapRead;
-    let (ns_h, p_h) = super::state::key_hash(namespace_root, path);
-    if let Some(slot) = s.bindings.lookup_hashed(ns_h, p_h, namespace_root, path) {
+    if let Some(slot) = s.bindings.lookup(namespace_root, path) {
         if slot.kind == super::state::KIND_TOMBSTONE {
             return SnapRead::Ready(None);
         }
@@ -3852,7 +3926,7 @@ fn compaction_start(s: &mut ModuleState) -> bool {
     {
         return false;
     }
-    let occupied = s.bindings.occupied_count();
+    let occupied = s.bindings.len();
     let cap = s.bindings.capacity();
     if s.log_records >= (cap as u32).saturating_mul(LOG_ROTATE_ARENAS) {
         // What the log opens with covers everything no snapshot does, so
@@ -4409,8 +4483,9 @@ unsafe fn ring_sub(s: &mut ModuleState, i: usize) -> bool {
 /// read answers LOST and it relists.
 ///
 /// The provider surface is the empty root's flat keyspace, so only its
-/// keys ring. O(arena + changed keys × subscriptions), paid only when
-/// the stream has moved.
+/// keys ring. O(changed keys × subscriptions), or a pass over the arena
+/// per subscription once more has changed than the arena remembers the
+/// slots of; paid only when the stream has moved.
 unsafe fn ring_changes(s: &mut ModuleState) {
     let head = s.bindings.change_seq();
     let from = s.rung_seq;
@@ -4424,6 +4499,12 @@ unsafe fn ring_changes(s: &mut ModuleState) {
         }
         return;
     }
+    let few = head - from < super::state::RECENT_CHANGES as u64;
+    let passes = if few {
+        (head - from) as usize
+    } else {
+        s.bindings.capacity()
+    };
     // Each subscription rings once for the pass, however many of the
     // keys it watches moved.
     for i in 0..sub_cap(s) {
@@ -4431,8 +4512,13 @@ unsafe fn ring_changes(s: &mut ModuleState) {
             continue;
         };
         let mut watching = false;
-        for k in 0..s.bindings.capacity() {
-            let Some(slot) = s.bindings.slot_ref(k) else {
+        for k in 0..passes {
+            let slot = if few {
+                s.bindings.changed_at(from + 1 + k as u64)
+            } else {
+                s.bindings.slot_ref(k)
+            };
+            let Some(slot) = slot else {
                 continue;
             };
             if slot.occupied
@@ -5013,29 +5099,23 @@ unsafe fn start_write(s: &mut ModuleState, syscalls: &super::SyscallTable, i: us
         return true;
     }
     if s.wal_file >= 0 {
-        match append(s, syscalls, record) {
-            super::wal::AppendState::Durable => {}
-            super::wal::AppendState::Pending => {
-                s.wal_stage = WAL_STAGE_REQUEST;
-                stage_for(s, Some(i));
-                return false;
+        return match stage_record(s, record, Some(i)) {
+            Ok(()) => {
+                s.writes[i].state = W_STAGED;
+                s.writes_yield = 1;
+                true
             }
-            _ => {
+            Err(_) if s.appender.staged() != 0 => false,
+            Err(_) => {
                 s.apply_errors = s.apply_errors.wrapping_add(1);
                 finish_write(s, i, answer::IO_FAILED);
-                return true;
+                true
             }
-        }
+        };
     }
     let result = apply_op(s, syscalls, record);
     if result == Err(ApplyFault::Pending) {
-        // Logged but not decided: staged, as a request's record is. With
-        // no log it stays queued and is built again.
-        if s.wal_file >= 0 {
-            s.wal_stage = WAL_STAGE_REQUEST;
-            s.stage_durable = 1;
-            stage_for(s, Some(i));
-        }
+        // Nothing decided: it stays queued and is built again.
         return false;
     }
     if result.is_ok() {
@@ -5045,16 +5125,6 @@ unsafe fn start_write(s: &mut ModuleState, syscalls: &super::SyscallTable, i: us
     }
     settle_write(s, syscalls, i, result);
     true
-}
-
-/// Name the write the record just staged belongs to, if it is one's.
-fn stage_for(s: &mut ModuleState, writer: Option<usize>) {
-    s.stage_writer = 0;
-    if let Some(w) = writer.and_then(|i| s.writes.get_mut(i)) {
-        w.state = W_STAGED;
-        s.stage_writer = writer.map_or(0, |i| i as u8 + 1);
-        s.writes_yield = 1;
-    }
 }
 
 /// The write whose proposal carries `corr`, and the record hashing to

@@ -37,6 +37,11 @@
 // Retention and hold describe the source's name: the record states them,
 // and whoever restores or exports chooses whether a new name takes them.
 //
+// The header's root is the SNAPSHOT's, the one its entries are bound under
+// and which pins their bodies, not the root it was taken from: that one
+// moves on. A restore binds an entry only while this root still holds it,
+// and an export reads its files by these names.
+//
 // Little-endian throughout, like every other loam wire.
 //
 // Same include discipline as the other mechanics sources: no_std,
@@ -321,7 +326,7 @@ pub fn read_record(src: &[u8]) -> Result<Option<(Entry<'_>, usize)>, ManifestErr
     )))
 }
 
-/// The root a manifest was taken under, and how many entries it
+/// The snapshot root a manifest names, and how many entries it
 /// declares — without walking the records.
 ///
 /// Cheap enough to call before deciding whether to read the rest,

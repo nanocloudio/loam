@@ -14,14 +14,12 @@ loam/
 │   │   ├── namespace_router/     # storage.namespace (BIND / RENAME / UNBIND / LOOKUP)
 │   │   ├── object_provider/      # storage.object: objects as files, per-caller capabilities
 │   │   ├── object_index/         # object descriptors (PUT / UPDATE / REMOVE / GET)
-│   │   ├── block_allocator/      # block volume metadata
 │   │   ├── loam_volume/          # storage.block: one volume as a block device
 │   │   ├── raft_metadata_client/ # proposes through a replica group
 │   │   ├── clustor_bridge/       # decision records across the group's envelope
 │   │   ├── body_store/           # content-addressed body blobs
 │   │   ├── admin_gate/           # the admin plane's sessions and authority
 │   │   ├── admin_router/         # the admin op surface
-│   │   ├── block_log/            # channel-fronted append-only log
 │   │   ├── placement_router/     # fleet table + FleetEpoch broadcast
 │   │   ├── body_fanout_router/   # replicated bodies: fan-out, fallback, read repair
 │   │   ├── ec_body_router/       # erasure-coded bodies: k+m shards, reconstructing GET
@@ -30,8 +28,7 @@ loam/
 │   │   ├── loam_throughput_counter/  # counts resolved records per window
 │   │   ├── metadata_e2e_probe/   # single-shot metadata round trip
 │   │   ├── namespace_e2e_probe/  # the namespace contract, across nodes
-│   │   ├── body_e2e_probe/       # single-shot body round trip
-│   │   └── telemetry_agg/        # reserved name, stub body
+│   │   └── body_e2e_probe/       # single-shot body round trip
 │   └── common/               # shared no_std source, split by storage tier
 │       ├── mechanics/        #   single-node fence classes; fluxor-only
 │       └── replicated/       #   quorum fence classes; may reach clustor
@@ -61,14 +58,15 @@ Fence + storage-handle types come from `fluxor-contracts`.
 
 ## PIC durability
 
-Each public-surface PIC (`namespace_router`, `object_index`,
-`block_allocator`) and `raft_metadata_client` writes every applied
-event to a WAL via the fluxor `fs` contract before mutating its
+`namespace_router`, `object_index` and `raft_metadata_client` each
+write every applied event to a WAL via the fluxor `fs` contract before mutating its
 in-arena state, then replays the WAL on open. That WAL is the
 module's recovery authority; the metadata plane above it is
 authoritative for acceptance, not for replay. An append is a state
 machine rather than a call, so a device that has accepted work but
 not finished it costs a later step instead of an operation refusal.
+The records one step takes share one fence, and are applied and
+answered in order once it is down.
 `body_store` writes each content-addressed blob to
 `<root_dir>/<hex_digest>` and persists slot metadata in arena, and
 publishes it with the strongest recipe the storage provider offers —
@@ -153,6 +151,12 @@ flush whose writer's lease has expired by then — that writer's commit
 is refused anyway — so a crashed writer holds the GC off only until
 its lease lapses.
 
+<p align="center">
+  <img src="diagrams/storage-node.svg"
+       alt="Three doors into a node: object_exchange for requests from your graph, object_provider for S3, and TLS for the applet and volumes. All of them pass admin_gate, which admits or refuses each request before admin_router drives the namespace, the object index and the body store."
+       width="920">
+</p>
+
 Loam's public surfaces are graphs around that core. The loam-s3
 service puts wave's `http` and `s3_serve` in front of
 `object_provider`, which answers fluxor's `storage.object` contract
@@ -228,39 +232,26 @@ request under a correlation id it assigns and maps the reply back to
 the session's own; a reply that arrives after its session closed is
 discarded, never delivered to another.
 
-## block_log: channel-fronted durability
-
-The `block_log` PIC ([`modules/app/block_log/`](../modules/app/block_log/),
-body in
-[`modules/common/mechanics/block_log_body.rs`](../modules/common/mechanics/block_log_body.rs))
-exposes an append-only log via two channels: `log_requests` takes
-`AppendReq` / `ReplayReq` frames, `log_responses` emits
-`AppendResp` / `ReplayRecord` / `ReplayEnd` frames. Wire format in
-[`modules/common/mechanics/loam_log_wire.rs`](../modules/common/mechanics/loam_log_wire.rs).
-
-It gives a consumer PIC durability as a channel rather than as a
-syscall, so swapping the backing storage (fs syscalls for direct
-block-device channels on bare metal) is one body file swap that
-leaves the consumer unchanged. The WAL-using PICs take the syscall
-route instead, including `wal_io.rs` directly: fluxor's `fs`
-provider dispatches the whole write path and offers write and fsync
-in the shape a bounded step needs, so the indirection buys nothing
-they need.
-
 ## Two-plane model
 
 Loam has two independent planes with independent fault domains:
+
+<p align="center">
+  <img src="diagrams/two-planes.svg"
+       alt="The metadata plane, namespace_router and object_index, names each body by its digest. The namespace is replicated through a clustor group. The body plane, a body router over body_store members on this and other nodes, stays outside every Raft log."
+       width="920">
+</p>
 
 **Metadata plane** (Raft-guarded, small, replicated by clustor in
 production):
 
 - Namespace bindings: `(namespace_root, path) → ObjectId`
 - Object descriptors: `ObjectId → { content_hash, size, placement }`
-- Block volume metadata
+- Block volume roots, as `VOLUME` bindings
 - Placement claims
 
 The PIC wire formats (`loam_wire.rs`, `loam_object_wire.rs`,
-`loam_block_wire.rs`, `loam_decision_wire.rs`) carry these as
+`loam_decision_wire.rs`) carry these as
 fixed-size binary records bounded under 4 KiB each.
 
 **Body plane** (out of Raft, addressed by content hash):
@@ -282,6 +273,12 @@ group's committed stream, not only this node's part of it. Each router
 applies all of it in log order. A commit carries a mark when it answers a
 proposal of this node's, which is how the request that made it is found
 and answered; the mark changes nothing about how it is applied.
+
+<p align="center">
+  <img src="diagrams/replicated-commit.svg"
+       alt="A record goes from namespace_router through raft_metadata_client and clustor_bridge to consensus, is committed once a quorum has it on disk, and comes back the same way to be applied and answered. Every other node applies the same log. Namespace images pass between durability and the bridge."
+       width="920">
+</p>
 
 A start first puts a boot record of its own through each partition. Once
 that has come back, everything the group had committed before this start
@@ -346,9 +343,8 @@ per-instance capacity is a ceiling. The namespace passes it: bindings
 live in a sorted, binary-searchable snapshot file with alternating
 generations, an incremental compactor merges old-snapshot × arena
 into the next generation and rotates the WAL, and the arena becomes a
-hot cache with eviction and tombstones. `object_index` and
-`block_allocator` hold whole-set arenas, so their capacity is the
-arena. Details, including the compaction hysteresis and the
+hot cache with eviction and tombstones. `object_index`
+holds a whole-set arena, so its capacity is the arena. Details, including the compaction hysteresis and the
 cursor-paged `OP_REFERENCED` the orphan GC asks, are in
 [`modules/README.md`](../modules/README.md).
 

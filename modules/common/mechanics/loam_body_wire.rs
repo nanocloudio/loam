@@ -16,7 +16,7 @@
 //   HeadReq         [op:u8=0x32][digest:32]
 //   HeadResp(ok)    [op:u8=0x32][size:u64]
 //
-//   DeleteReq       [op:u8=0x33][digest:32]
+//   DeleteReq       [op:u8=0x33][digest:32][mode:u8]   // DELETE_*
 //   DeleteResp(ok)  [op:u8=0x33][existed:u8]   // 1 if removed, 0 if absent
 //
 //   ScanReq         [op:u8=0x34][cursor:u32][max:u8]
@@ -111,6 +111,19 @@ pub const ERR_TOO_LARGE: u8 = 2;
 pub const ERR_IO: u8 = 3;
 pub const ERR_BAD_REQ: u8 = 4;
 pub const ERR_NO_ROOT: u8 = 5;
+/// A `DELETE_SETTLED` of a body written too recently to go.
+pub const ERR_UNSETTLED: u8 = 6;
+
+/// Delete whatever the digest names: its owner asked.
+pub const DELETE_NOW: u8 = 0;
+/// A sweep found nothing that names the body. Its node admits every write
+/// to this plane, and has none under way that relies on it.
+pub const DELETE_ORPHAN: u8 = 1;
+/// As `DELETE_ORPHAN`, on stores that other nodes write to. One of them may
+/// have been told the body is stored and not have bound it yet, so a store
+/// keeps what it acknowledged a write of in the last `BODY_SETTLE_MS`. A
+/// router in front of shared stores makes each `DELETE_ORPHAN` this.
+pub const DELETE_SETTLED: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireError {
@@ -296,8 +309,23 @@ pub fn decode_head_resp(src: &[u8]) -> Result<u64, WireError> {
 
 // ── DeleteReq / DeleteResp ─────────────────────────────────────────
 
-pub fn encode_delete_req(dst: &mut [u8], digest: &[u8; DIGEST_LEN]) -> Result<usize, WireError> {
-    let needed = 1 + DIGEST_LEN;
+/// What a `DELETE` of `mode` is to a store that other nodes write to.
+pub const fn delete_shared(mode: u8) -> u8 {
+    if mode == DELETE_ORPHAN {
+        DELETE_SETTLED
+    } else {
+        mode
+    }
+}
+
+pub const DELETE_REQ_LEN: usize = 1 + DIGEST_LEN + 1;
+
+pub fn encode_delete_req(
+    dst: &mut [u8],
+    digest: &[u8; DIGEST_LEN],
+    mode: u8,
+) -> Result<usize, WireError> {
+    let needed = DELETE_REQ_LEN;
     if dst.len() < needed {
         return Err(WireError::BufferTooSmall {
             needed,
@@ -306,17 +334,19 @@ pub fn encode_delete_req(dst: &mut [u8], digest: &[u8; DIGEST_LEN]) -> Result<us
     }
     dst[0] = OP_DELETE;
     dst[1..1 + DIGEST_LEN].copy_from_slice(digest);
+    dst[1 + DIGEST_LEN] = mode;
     Ok(needed)
 }
 
-pub fn decode_delete_req(src: &[u8]) -> Result<&[u8], WireError> {
-    if src.len() < 1 + DIGEST_LEN {
+/// `(digest, mode)`.
+pub fn decode_delete_req(src: &[u8]) -> Result<(&[u8], u8), WireError> {
+    if src.len() < DELETE_REQ_LEN {
         return Err(WireError::Truncated);
     }
     if src[0] != OP_DELETE {
         return Err(WireError::BadOpcode { observed: src[0] });
     }
-    Ok(&src[1..1 + DIGEST_LEN])
+    Ok((&src[1..1 + DIGEST_LEN], src[1 + DIGEST_LEN]))
 }
 
 pub fn encode_delete_resp(dst: &mut [u8], existed: bool) -> Result<usize, WireError> {

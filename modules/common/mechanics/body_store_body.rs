@@ -108,6 +108,8 @@ pub enum PublishTier {
     Unavailable,
 }
 
+const TIMER_MILLIS: u32 = crate::abi::registry::timer::MILLIS;
+
 /// `Job::tier` codes. A tier is held as a byte rather than a
 /// [`PublishTier`] because the job lives in zeroed module state, where
 /// every byte pattern must already be a valid value.
@@ -243,10 +245,11 @@ pub struct Job {
     /// A file this job opened and must close: the GET / RANGE source,
     /// or a streamed commit's copy target.
     pub file: i32,
-    pub dir_file: i32,
-    /// GET: the read cap. RANGE: the byte count to serve. SCAN: `max`.
+    /// GET: the read cap. RANGE: the byte count to serve. SCAN: the
+    /// most the page lists.
     pub size: u32,
-    /// Bytes read into `scratch`, or written of a WAPPEND chunk.
+    /// Bytes read into `scratch`, or written of a WAPPEND chunk. SCAN:
+    /// digests on the page so far.
     pub filled: u32,
     /// RANGE: the offset. SCAN: the cursor.
     pub off: u64,
@@ -266,11 +269,9 @@ pub struct Job {
     pub stat: [u8; crate::abi::contracts::storage::fs::stat::LEN],
     pub wf: WriteFence,
     pub probe: Probe,
-    pub dir_n: u16,
-    pub dir_pos: u16,
-    pub dir_count: u16,
-    pub dir_seen: u16,
-    pub dir: [u8; DIR_BUF],
+    /// The SCAN page being built.
+    pub page: [[u8; super::wire::DIGEST_LEN]; super::wire::MAX_SCAN_DIGESTS],
+    pub page_keyed: [u8; super::wire::MAX_SCAN_DIGESTS],
 }
 
 #[repr(C)]
@@ -295,7 +296,16 @@ pub struct ModuleState {
     /// would overwrite `scratch`.
     pub out: super::body_frame::Sender,
     pub slots: [DiskSlot; BODY_SLOTS],
+    /// The slots in use, in digest order.
+    pub order: super::order::SlotOrder<BODY_SLOTS>,
+    /// When a write of a digest in each place was last acknowledged, by
+    /// `clock_ms`; 0 for none since the module started.
+    pub written_at: [u32; super::limits::SETTLE_SLOTS],
+    /// When the module started. It remembers no write from before.
+    pub started_at: u32,
     pub wsessions: [WriteSession; WRITE_SESSIONS],
+    /// Enumerations of the root directory under way.
+    pub walks: [Walk; super::limits::SCAN_WALKS],
     /// The held request's fs sequence. While one is parked, `scratch`
     /// may hold its read bytes (GET, RANGE, a streamed copy) — safe,
     /// because no answer is staged until the sequence decides.
@@ -372,6 +382,11 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     }
     let s = &mut *(state_ptr as *mut ModuleState);
     s.ticks = s.ticks.wrapping_add(1);
+    if s.ticks == 1 {
+        if let Some(sys) = s.syscalls.as_ref() {
+            s.started_at = clock_ms(sys);
+        }
+    }
 
     let syscalls = match s.syscalls.as_ref() {
         Some(t) => t,
@@ -734,6 +749,7 @@ unsafe fn handle_put(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[u8
 
         // If a slot already holds this digest, idempotent ack.
         if find_slot(s, &digest).is_some() {
+            note_written(s, sys, &digest);
             respond_put(s, &digest);
             s.puts = s.puts.wrapping_add(1);
             return true;
@@ -749,6 +765,7 @@ unsafe fn handle_put(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[u8
         Poll::Pending => false,
         Poll::Done => {
             let digest = s.job.digest;
+            note_written(s, sys, &digest);
             respond_put(s, &digest);
             s.puts = s.puts.wrapping_add(1);
             true
@@ -1054,25 +1071,12 @@ fn record_slot(
     len: usize,
     keyed: u8,
 ) -> bool {
-    if let Some(slot) = s
-        .slots
-        .iter_mut()
-        .find(|sl| sl.in_use != 0 && sl.digest == *digest)
-    {
+    if let Some(slot) = find_slot(s, digest) {
         slot.size = len as u32;
         slot.keyed = keyed;
         return true;
     }
-    match find_empty_slot(s) {
-        Some(slot) => {
-            slot.digest = *digest;
-            slot.size = len as u32;
-            slot.in_use = 1;
-            slot.keyed = keyed;
-            true
-        }
-        None => false,
-    }
+    add_slot(s, digest, len as u32, keyed)
 }
 
 // ── PUT_KEYED ─────────────────────────────────────────────────────
@@ -1117,6 +1121,7 @@ unsafe fn handle_put_keyed(s: &mut ModuleState, sys: &super::SyscallTable, bytes
         }
     }
     let key = s.job.digest;
+    note_written(s, sys, &key);
     let n = match super::wire::encode_put_keyed_resp(&mut s.scratch, &key) {
         Ok(n) => n,
         Err(_) => {
@@ -1134,6 +1139,7 @@ unsafe fn handle_put_keyed(s: &mut ModuleState, sys: &super::SyscallTable, bytes
 const GET_OPEN: u8 = 1;
 const GET_SEEK: u8 = 2;
 const GET_READ: u8 = 3;
+const GET_STAT: u8 = 4;
 /// `Job::flags` bit for GET: the slot table supplied the exact size.
 const GET_SIZED: u8 = 1;
 
@@ -1210,6 +1216,43 @@ unsafe fn handle_get(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[u8
                     return true;
                 }
                 s.job.file = file;
+                s.job.phase = if s.job.flags & GET_SIZED != 0 {
+                    GET_SEEK
+                } else {
+                    GET_STAT
+                };
+            }
+            GET_STAT => {
+                // Held but larger than one answer is not absent: the
+                // caller reads it by range.
+                let rc = (sys.provider_call)(
+                    s.job.file,
+                    FS_STAT,
+                    s.job.stat.as_mut_ptr(),
+                    s.job.stat.len(),
+                    core::ptr::null_mut(),
+                    0,
+                );
+                if pending(rc) {
+                    return false;
+                }
+                let size = if rc < 0 {
+                    None
+                } else {
+                    crate::abi::contracts::storage::fs::Stat::decode(&s.job.stat).map(|st| st.size)
+                };
+                if size.is_none_or(|n| n > super::wire::MAX_BODY as u64) {
+                    close_file(sys, s.job.file);
+                    nak(
+                        s,
+                        if size.is_some() {
+                            super::wire::ERR_TOO_LARGE
+                        } else {
+                            super::wire::ERR_IO
+                        },
+                    );
+                    return true;
+                }
                 s.job.phase = GET_SEEK;
             }
             GET_SEEK => {
@@ -1289,12 +1332,8 @@ unsafe fn handle_get(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[u8
             nak(s, super::wire::ERR_NOT_FOUND);
             return true;
         }
-        if let Some(slot) = find_empty_slot(s) {
-            slot.digest = digest;
-            slot.size = filled as u32;
-            slot.in_use = 1;
-            slot.keyed = is_keyed;
-        } // full table: fine — next GET re-reads from disk
+        // A full table is fine: the next GET re-reads from disk.
+        add_slot(s, &digest, filled as u32, is_keyed);
         filled
     };
 
@@ -1354,17 +1393,8 @@ unsafe fn handle_head(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[u
         }
         ProbePoll::Found { size, keyed } => (size, keyed),
     };
-    if size as usize > super::wire::MAX_BODY {
-        nak(s, super::wire::ERR_TOO_LARGE);
-        return true;
-    }
     let digest = s.job.digest;
-    if let Some(slot) = find_empty_slot(s) {
-        slot.digest = digest;
-        slot.size = size;
-        slot.in_use = 1;
-        slot.keyed = keyed;
-    }
+    add_slot(s, &digest, size, keyed);
     respond_head(s, size as u64);
     true
 }
@@ -1398,13 +1428,17 @@ unsafe fn handle_delete(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &
     // happen — the file survives, the next disk sweep rehydrates it,
     // and the caller has already been told it was retired.
     if s.job.phase == 0 {
-        let digest = match super::wire::decode_delete_req(bytes) {
-            Ok(d) => digest_from(d),
+        let (digest, mode) = match super::wire::decode_delete_req(bytes) {
+            Ok((d, mode)) => (digest_from(d), mode),
             Err(_) => {
                 nak(s, super::wire::ERR_BAD_REQ);
                 return true;
             }
         };
+        if mode == super::wire::DELETE_SETTLED && !settled(s, sys, &digest) {
+            nak(s, super::wire::ERR_UNSETTLED);
+            return true;
+        }
         s.job.digest = digest;
         s.job.flags = if find_slot(s, &digest).is_some() {
             DEL_SLOT_PRESENT
@@ -1489,11 +1523,7 @@ unsafe fn finish_delete(s: &mut ModuleState, retired: bool) -> bool {
         return true;
     }
     let digest = s.job.digest;
-    if let Some(slot) = find_slot(s, &digest) {
-        slot.in_use = 0;
-        slot.size = 0;
-        slot.digest = [0u8; super::wire::DIGEST_LEN];
-    }
+    drop_slot(s, &digest);
     let existed = s.job.flags & (DEL_SLOT_PRESENT | DEL_FILE_EXISTED) != 0;
     let n = match super::wire::encode_delete_resp(&mut s.scratch, existed) {
         Ok(n) => n,
@@ -1514,25 +1544,42 @@ const SCAN_READDIR: u8 = 2;
 const SCAN_ENTRY: u8 = 3;
 const SCAN_UNLINK: u8 = 4;
 const SCAN_PROBE: u8 = 5;
-const SCAN_PAGE: u8 = 6;
 
-/// Page through the store's digest inventory. The cursor is a slot
-/// index; next_cursor 0 signals the enumeration wrapped.
+/// One enumeration of the root directory, held open between the SCANs
+/// that page through it.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Walk {
+    pub open: u8,
+    pub dir_file: i32,
+    /// Directory entries consumed: the cursor a page that stopped here
+    /// answered.
+    pub at: u32,
+    /// When a SCAN last used it, so the stalest gives way.
+    pub used: u32,
+    /// The READDIR answer being worked through, and the place in it.
+    pub dir_n: u16,
+    pub dir_pos: u16,
+    pub dir_count: u16,
+    pub dir_seen: u16,
+    pub dir: [u8; DIR_BUF],
+}
+
+/// Page through the store's inventory, which is the root directory: every
+/// 64-hex name in it, whatever its size and however many there are. The
+/// slot table only spares an indexed body its probe; a body past a full
+/// table is listed like any other.
 ///
-/// A cursor-0 request (the start of an enumeration round) first
-/// rehydrates the slot table from the DISK inventory: the table is
-/// in-arena and empty after a restart, but the content-addressed
-/// files survive, so the root dir is swept via FS_OPENDIR +
-/// FS_READDIR and every 64-hex filename missing from the table gets
-/// a slot (size via FS_OPEN + FS_STAT — no body read). This makes
-/// scan authoritative for what's on disk, which is what scrub needs
-/// after a whole-fleet restart. The sweep is bounded by BODY_SLOTS.
+/// The cursor counts directory entries consumed, and 0 says the
+/// enumeration ended. The directory stays open between pages, so the next
+/// page goes on from where the last stopped; an enumeration whose place
+/// was given to another is found again by reading past `cursor` entries.
+/// Entries that come and go meanwhile may be missed by that round, and the
+/// next one lists them.
 ///
-/// The sweep keeps a resumable cursor in the job — the open directory,
-/// the READDIR answer being worked through and the position in it — so
-/// a pending answer anywhere in it parks the SCAN and the next step
-/// carries on from the same entry. A READDIR that answers `RETRY` is
-/// re-asked as it was; nothing has been consumed.
+/// Every cursor here is resumable: a pending answer parks the SCAN and the
+/// next step carries on from the same entry. A READDIR that answers
+/// `RETRY` is re-asked as it was; nothing has been consumed.
 unsafe fn handle_scan(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[u8]) -> bool {
     if s.job.phase == 0 {
         let (cursor, max) = match super::wire::decode_scan_req(bytes) {
@@ -1543,13 +1590,31 @@ unsafe fn handle_scan(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[u
             }
         };
         s.job.off = cursor as u64;
-        s.job.size = max as u32;
-        s.job.phase = if cursor == 0 && s.root_dir_len != 0 {
-            SCAN_OPENDIR
+        s.job.size = (max as usize).clamp(1, super::wire::MAX_SCAN_DIGESTS) as u32;
+        s.job.filled = 0;
+        if s.root_dir_len == 0 {
+            scan_page(s, 0);
+            return true;
+        }
+        let w = pick_walk(s, cursor);
+        s.job.wid = w as u8;
+        let ticks = s.ticks;
+        let Some(walk) = s.walks.get_mut(w) else {
+            nak(s, super::wire::ERR_IO);
+            return true;
+        };
+        walk.used = ticks;
+        s.job.phase = if walk.open != 0 && cursor != 0 && walk.at == cursor {
+            SCAN_ENTRY
         } else {
-            SCAN_PAGE
+            if walk.open != 0 {
+                close_file(sys, walk.dir_file);
+                walk.open = 0;
+            }
+            SCAN_OPENDIR
         };
     }
+    let w = s.job.wid as usize;
     let mut budget = SWEEP_ENTRIES_PER_STEP;
     loop {
         match s.job.phase {
@@ -1570,40 +1635,61 @@ unsafe fn handle_scan(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[u
                 if pending(file) {
                     return false;
                 }
-                if file < 0 {
-                    s.job.phase = SCAN_PAGE;
-                    continue;
-                }
-                s.job.dir_file = file;
+                let walk = match s.walks.get_mut(w) {
+                    Some(walk) if file >= 0 => walk,
+                    _ => {
+                        // An inventory that cannot be read is not an
+                        // empty one.
+                        nak(s, super::wire::ERR_IO);
+                        return true;
+                    }
+                };
+                walk.open = 1;
+                walk.dir_file = file;
+                walk.at = 0;
                 s.job.phase = SCAN_READDIR;
             }
             SCAN_READDIR => {
                 // READDIR output: [count: u16 LE][ [len: u8][is_dir: u8][name] ]*
                 // repeated until the provider returns 0 ("drained").
+                let Some(walk) = s.walks.get_mut(w) else {
+                    nak(s, super::wire::ERR_IO);
+                    return true;
+                };
                 let n = (sys.provider_call)(
-                    s.job.dir_file,
+                    walk.dir_file,
                     FS_READDIR,
                     core::ptr::null_mut(),
                     0,
-                    s.job.dir.as_mut_ptr(),
+                    walk.dir.as_mut_ptr(),
                     DIR_BUF,
                 );
                 if pending(n) {
                     return false;
                 }
-                let count = u16::from_le_bytes([s.job.dir[0], s.job.dir[1]]);
+                let count = u16::from_le_bytes([walk.dir[0], walk.dir[1]]);
                 if n < 2 || count == 0 {
-                    close_file(sys, s.job.dir_file);
-                    s.job.phase = SCAN_PAGE;
-                    continue;
+                    close_file(sys, walk.dir_file);
+                    walk.open = 0;
+                    if n < 0 {
+                        nak(s, super::wire::ERR_IO);
+                    } else {
+                        scan_page(s, 0);
+                    }
+                    return true;
                 }
-                s.job.dir_n = (n as usize).min(DIR_BUF) as u16;
-                s.job.dir_pos = 2;
-                s.job.dir_count = count;
-                s.job.dir_seen = 0;
+                walk.dir_n = (n as usize).min(DIR_BUF) as u16;
+                walk.dir_pos = 2;
+                walk.dir_count = count;
+                walk.dir_seen = 0;
                 s.job.phase = SCAN_ENTRY;
             }
             SCAN_ENTRY => {
+                if s.job.filled >= s.job.size {
+                    let at = s.walks.get(w).map_or(0, |walk| walk.at);
+                    scan_page(s, at);
+                    return true;
+                }
                 if budget == 0 {
                     // Yield the step; the cursor resumes at this entry.
                     return false;
@@ -1627,63 +1713,64 @@ unsafe fn handle_scan(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[u
                 }
                 s.job.phase = SCAN_ENTRY;
             }
-            SCAN_PROBE => {
+            _ => {
                 match poll_probe(&mut s.job.probe, sys, held(&s.job.path, s.job.plen)) {
                     ProbePoll::Pending => return false,
-                    ProbePoll::Absent => s.job.phase = SCAN_ENTRY,
+                    ProbePoll::Absent => {}
                     ProbePoll::Found { size, keyed } => {
-                        s.job.phase = SCAN_ENTRY;
-                        if size as usize <= super::wire::MAX_BODY {
-                            let digest = s.job.digest;
-                            match find_empty_slot(s) {
-                                Some(slot) => {
-                                    slot.digest = digest;
-                                    slot.size = size;
-                                    slot.in_use = 1;
-                                    slot.keyed = keyed;
-                                    s.rehydrated = s.rehydrated.wrapping_add(1);
-                                }
-                                // The table is full: the sweep stops.
-                                None => {
-                                    close_file(sys, s.job.dir_file);
-                                    s.job.phase = SCAN_PAGE;
-                                }
-                            }
+                        let digest = s.job.digest;
+                        if add_slot(s, &digest, size, keyed) {
+                            s.rehydrated = s.rehydrated.wrapping_add(1);
                         }
+                        page_add(s, &digest, keyed);
                     }
                 }
-            }
-            _ => {
-                let cursor = s.job.off as u32;
-                let max = s.job.size as u8;
-                scan_page(s, cursor, max);
-                return true;
+                s.job.phase = SCAN_ENTRY;
             }
         }
     }
 }
 
-/// Answer one SCAN page from the slot table.
-unsafe fn scan_page(s: &mut ModuleState, cursor: u32, max: u8) {
-    let take = (max as usize).min(super::wire::MAX_SCAN_DIGESTS);
-    let mut digests = [[0u8; super::wire::DIGEST_LEN]; super::wire::MAX_SCAN_DIGESTS];
-    let mut keyed = [0u8; super::wire::MAX_SCAN_DIGESTS];
-    let mut count = 0usize;
-    let mut idx = cursor as usize;
-    while idx < BODY_SLOTS && count < take {
-        if s.slots[idx].in_use != 0 {
-            digests[count] = s.slots[idx].digest;
-            keyed[count] = s.slots[idx].keyed;
-            count += 1;
+/// The walk a SCAN at `cursor` goes on with: the one that stopped there,
+/// else a free one, else the one longest unused.
+fn pick_walk(s: &ModuleState, cursor: u32) -> usize {
+    let mut pick = 0;
+    let mut age = 0;
+    for (i, w) in s.walks.iter().enumerate() {
+        if w.open != 0 && cursor != 0 && w.at == cursor {
+            return i;
         }
-        idx += 1;
+        let a = if w.open == 0 {
+            u32::MAX
+        } else {
+            s.ticks.wrapping_sub(w.used)
+        };
+        if a > age {
+            age = a;
+            pick = i;
+        }
     }
-    let next_cursor = if idx >= BODY_SLOTS { 0 } else { idx as u32 };
+    pick
+}
+
+/// List `digest` on the page being built.
+fn page_add(s: &mut ModuleState, digest: &[u8; super::wire::DIGEST_LEN], keyed: u8) {
+    let n = s.job.filled as usize;
+    if let (Some(d), Some(k)) = (s.job.page.get_mut(n), s.job.page_keyed.get_mut(n)) {
+        *d = *digest;
+        *k = keyed;
+        s.job.filled += 1;
+    }
+}
+
+/// Answer the page built, with the cursor to go on from.
+unsafe fn scan_page(s: &mut ModuleState, next_cursor: u32) {
+    let count = (s.job.filled as usize).min(super::wire::MAX_SCAN_DIGESTS);
     let n = match super::wire::encode_scan_resp(
         &mut s.scratch,
         next_cursor,
-        &digests[..count],
-        &keyed[..count],
+        &s.job.page[..count],
+        &s.job.page_keyed[..count],
     ) {
         Ok(n) => n,
         Err(_) => {
@@ -1698,40 +1785,49 @@ unsafe fn scan_page(s: &mut ModuleState, cursor: u32, max: u8) {
 // What `next_sweep_entry` found.
 /// The held READDIR answer is used up: read the next batch.
 const SWEEP_BATCH: u8 = 0;
-/// Not ours, or already indexed: move on.
+/// Not ours, an earlier page's, or listed from the slot table: move on.
 const SWEEP_SKIP: u8 = 1;
 /// A dead temporary or staging file, its path in `job.tmp`: remove it.
 const SWEEP_UNLINK: u8 = 2;
-/// An unindexed body, its path in `job.path`: probe it for a slot.
+/// An unindexed body, its path in `job.path`: probe it, then list it.
 const SWEEP_PROBE: u8 = 3;
 
 /// Consume the next entry of the held READDIR answer and say what the
 /// sweep owes it. The cursor advances before the work is done, which is
 /// safe because the work's arguments are copied into the job first.
 unsafe fn next_sweep_entry(s: &mut ModuleState) -> u8 {
-    let n = (s.job.dir_n as usize).min(DIR_BUF);
-    let pos = s.job.dir_pos as usize;
-    if s.job.dir_seen >= s.job.dir_count {
-        return SWEEP_BATCH;
-    }
-    let (name_len, is_dir) = match (s.job.dir.get(pos), s.job.dir.get(pos + 1)) {
-        (Some(l), Some(d)) if pos + 2 <= n => (*l as usize, *d),
-        _ => return SWEEP_BATCH,
-    };
-    let start = pos + 2;
-    let end = start + name_len;
-    if end > n {
-        return SWEEP_BATCH;
-    }
-    s.job.dir_pos = end as u16;
-    s.job.dir_seen = s.job.dir_seen.wrapping_add(1);
-    if is_dir != 0 {
-        return SWEEP_SKIP;
-    }
     let mut name_buf = [0u8; 256];
-    if let Some(src) = s.job.dir.get(start..end) {
-        for (o, b) in name_buf.iter_mut().zip(src.iter()) {
-            *o = *b;
+    let name_len;
+    {
+        let Some(w) = s.walks.get_mut(s.job.wid as usize) else {
+            return SWEEP_BATCH;
+        };
+        let n = (w.dir_n as usize).min(DIR_BUF);
+        let pos = w.dir_pos as usize;
+        if w.dir_seen >= w.dir_count {
+            return SWEEP_BATCH;
+        }
+        let is_dir;
+        (name_len, is_dir) = match (w.dir.get(pos), w.dir.get(pos + 1)) {
+            (Some(l), Some(d)) if pos + 2 <= n => (*l as usize, *d),
+            _ => return SWEEP_BATCH,
+        };
+        let start = pos + 2;
+        let end = start + name_len;
+        if end > n {
+            return SWEEP_BATCH;
+        }
+        w.dir_pos = end as u16;
+        w.dir_seen = w.dir_seen.wrapping_add(1);
+        w.at = w.at.wrapping_add(1);
+        // Up to the cursor, every entry was an earlier page's.
+        if is_dir != 0 || u64::from(w.at) <= s.job.off {
+            return SWEEP_SKIP;
+        }
+        if let Some(src) = w.dir.get(start..end) {
+            for (o, b) in name_buf.iter_mut().zip(src.iter()) {
+                *o = *b;
+            }
         }
     }
     let raw = match name_buf.get(..name_len) {
@@ -1770,7 +1866,8 @@ unsafe fn next_sweep_entry(s: &mut ModuleState) -> u8 {
         Some(d) => d,
         None => return SWEEP_SKIP,
     };
-    if find_slot(s, &digest).is_some() {
+    if let Some(keyed) = find_slot(s, &digest).map(|slot| slot.keyed) {
+        page_add(s, &digest, keyed);
         return SWEEP_SKIP;
     }
     let mut path = [0u8; PATH_BUF];
@@ -2305,7 +2402,7 @@ unsafe fn handle_wcommit(s: &mut ModuleState, sys: &super::SyscallTable, bytes: 
                 }
                 // The temporary became the artefact: nothing to remove.
                 s.wsessions[wid].in_use = 0;
-                return finish_wcommit(s, written);
+                return finish_wcommit(s, sys, written);
             }
             WC_CREATE => {
                 let path = held(&s.job.path, s.job.plen);
@@ -2438,7 +2535,7 @@ unsafe fn handle_wcommit(s: &mut ModuleState, sys: &super::SyscallTable, bytes: 
                     nak(s, super::wire::ERR_IO);
                     return true;
                 }
-                return finish_wcommit(s, written);
+                return finish_wcommit(s, sys, written);
             }
             _ => {
                 session_cleanup(s, wid);
@@ -2459,8 +2556,9 @@ unsafe fn fail_wcommit_copy(s: &mut ModuleState, sys: &super::SyscallTable, wid:
     true
 }
 
-unsafe fn finish_wcommit(s: &mut ModuleState, written: u64) -> bool {
+unsafe fn finish_wcommit(s: &mut ModuleState, sys: &super::SyscallTable, written: u64) -> bool {
     let digest = s.job.digest;
+    note_written(s, sys, &digest);
     record_slot(s, &digest, written.min(u32::MAX as u64) as usize, 0);
     s.stream_commits = s.stream_commits.wrapping_add(1);
     let n = match super::wire::encode_wcommit_resp(&mut s.scratch, &digest) {
@@ -2675,31 +2773,97 @@ unsafe fn flush_resp(s: &mut ModuleState) -> bool {
     s.out.flush(sys, chan, &s.scratch)
 }
 
-#[allow(
-    clippy::manual_find,
-    reason = "find_slot returns the in-use slot holding a digest as a mutable borrow; the explicit loop keeps Iterator::find's panic paths out of the PIC link"
-)]
+/// Monotonic milliseconds, wrapping; 0 where the platform has no clock.
+unsafe fn clock_ms(sys: &super::SyscallTable) -> u32 {
+    let mut b = [0u8; 8];
+    let rc = (sys.provider_call)(
+        -1,
+        TIMER_MILLIS,
+        b.as_mut_ptr(),
+        b.len(),
+        core::ptr::null_mut(),
+        0,
+    );
+    if rc < 0 {
+        return 0;
+    }
+    u64::from_le_bytes(b) as u32
+}
+
+/// The place in `written_at` that `digest` shares.
+fn settle_slot(digest: &[u8; super::wire::DIGEST_LEN]) -> usize {
+    usize::from(u16::from_le_bytes([digest[0], digest[1]])) & (super::limits::SETTLE_SLOTS - 1)
+}
+
+/// A write of `digest` is about to be acknowledged.
+unsafe fn note_written(
+    s: &mut ModuleState,
+    sys: &super::SyscallTable,
+    digest: &[u8; super::wire::DIGEST_LEN],
+) {
+    if let Some(at) = s.written_at.get_mut(settle_slot(digest)) {
+        *at = clock_ms(sys).max(1);
+    }
+}
+
+/// Whether every write of `digest` acknowledged here is `BODY_SETTLE_MS` old.
+/// One from before the module started may be as late as that.
+unsafe fn settled(
+    s: &ModuleState,
+    sys: &super::SyscallTable,
+    digest: &[u8; super::wire::DIGEST_LEN],
+) -> bool {
+    let at = match s.written_at.get(settle_slot(digest)) {
+        Some(&at) if at != 0 => at,
+        _ => s.started_at,
+    };
+    clock_ms(sys).wrapping_sub(at) >= super::limits::BODY_SETTLE_MS
+}
+
+/// Where `digest` is in the slot table's order, or would go.
+fn seek_slot(s: &ModuleState, digest: &[u8; super::wire::DIGEST_LEN]) -> Result<usize, usize> {
+    s.order
+        .seek(|i| super::hash::bytes_cmp(&s.slots[i].digest, digest))
+}
+
 fn find_slot<'a>(
     s: &'a mut ModuleState,
     digest: &[u8; super::wire::DIGEST_LEN],
 ) -> Option<&'a mut DiskSlot> {
-    for slot in s.slots.iter_mut() {
-        if slot.in_use != 0 && slot.digest == *digest {
-            return Some(slot);
-        }
-    }
-    None
+    let i = s.order.get(seek_slot(s, digest).ok()?)?;
+    s.slots.get_mut(i)
 }
 
-#[allow(
-    clippy::manual_find,
-    reason = "find_empty_slot returns the first free disk slot; the explicit loop keeps Iterator::find's panic paths out of the PIC link"
-)]
-fn find_empty_slot(s: &mut ModuleState) -> Option<&mut DiskSlot> {
-    for slot in s.slots.iter_mut() {
-        if slot.in_use == 0 {
-            return Some(slot);
-        }
+/// Index a body the table lacks. False when the table is full; the body is
+/// then found on disk.
+fn add_slot(
+    s: &mut ModuleState,
+    digest: &[u8; super::wire::DIGEST_LEN],
+    size: u32,
+    keyed: u8,
+) -> bool {
+    let Err(place) = seek_slot(s, digest) else {
+        return false;
+    };
+    let Some(i) = s.order.take(place) else {
+        return false;
+    };
+    s.slots[i] = DiskSlot {
+        digest: *digest,
+        size,
+        in_use: 1,
+        keyed,
+    };
+    true
+}
+
+/// Drop `digest` from the table.
+fn drop_slot(s: &mut ModuleState, digest: &[u8; super::wire::DIGEST_LEN]) {
+    let Ok(place) = seek_slot(s, digest) else {
+        return;
+    };
+    if let Some(slot) = s.order.get(place).and_then(|i| s.slots.get_mut(i)) {
+        slot.in_use = 0;
     }
-    None
+    s.order.give(place);
 }

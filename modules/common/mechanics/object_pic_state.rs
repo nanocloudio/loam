@@ -1,11 +1,10 @@
 // In-arena object-plane state machine. The PIC stores only the
 // fields it needs for routing and counting; full descriptors stay on
-// the WAL / Raft log. Same FNV-1a hashing approach as
-// namespace_pic_state.
+// the WAL / Raft log. Slots stay put and their indices are kept in id
+// order, as in namespace_pic_state.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObjectSlot {
-    pub object_id_hash: u64,
     pub namespace_hash: u64,
     pub size_bytes: u64,
     pub revision: u64,
@@ -21,13 +20,9 @@ pub struct ObjectSlot {
     pub replica_count: u8,
     pub erasure: Option<(u8, u8)>,
     pub occupied: bool,
-    /// The object id, stored whole. Identity is these bytes; the
-    /// hash above only narrows the scan. FNV-1a is non-cryptographic
-    /// and trivially collidable, so a hash-only match would let a
-    /// caller who can name their own ids reach a descriptor that is
-    /// not theirs. `loam_limits::MAX_OBJECT_ID` is enforced at the
-    /// wire, so the id always fits and the comparison is always
-    /// definitive.
+    /// The object id, stored whole: identity is these bytes.
+    /// `loam_limits::MAX_OBJECT_ID` is enforced at the wire, so the id
+    /// always fits.
     pub object_id_bytes: [u8; super::limits::MAX_OBJECT_ID],
     pub object_id_len: u8,
 }
@@ -57,7 +52,6 @@ pub use super::hash::hex_val;
 impl ObjectSlot {
     pub const fn empty() -> Self {
         Self {
-            object_id_hash: 0,
             namespace_hash: 0,
             size_bytes: 0,
             revision: 0,
@@ -75,12 +69,6 @@ impl ObjectSlot {
     /// The slot's stored object id.
     pub fn object_id(&self) -> &[u8] {
         &self.object_id_bytes[..self.object_id_len as usize]
-    }
-
-    /// Hash-narrowed, byte-decided identity. Never match on the hash
-    /// alone.
-    pub fn matches(&self, object_id_hash: u64, object_id: &[u8]) -> bool {
-        self.occupied && self.object_id_hash == object_id_hash && self.object_id() == object_id
     }
 }
 
@@ -165,6 +153,8 @@ pub const MAX_QUOTA_ROOTS: usize = 32;
 
 pub struct PicObjectState<const N: usize> {
     slots: [ObjectSlot; N],
+    /// The occupied slots in id order.
+    order: super::order::SlotOrder<N>,
     roots: [RootUsage; MAX_QUOTA_ROOTS],
 }
 
@@ -172,6 +162,7 @@ impl<const N: usize> PicObjectState<N> {
     pub const fn new() -> Self {
         Self {
             slots: [ObjectSlot::empty(); N],
+            order: super::order::SlotOrder::new(),
             roots: [RootUsage::empty(); MAX_QUOTA_ROOTS],
         }
     }
@@ -243,39 +234,21 @@ impl<const N: usize> PicObjectState<N> {
     }
 
     pub fn len(&self) -> usize {
-        let mut n = 0;
-        let mut i = 0;
-        while i < N {
-            if self.slots[i].occupied {
-                n += 1;
-            }
-            i += 1;
-        }
-        n
+        self.order.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.order.is_empty()
+    }
+
+    /// Where an id is in order, or would go.
+    fn seek(&self, object_id: &[u8]) -> Result<usize, usize> {
+        self.order
+            .seek(|i| super::hash::bytes_cmp(self.slots[i].object_id(), object_id))
     }
 
     pub fn lookup(&self, object_id: &[u8]) -> Option<&ObjectSlot> {
-        self.lookup_hashed(fnv1a64(object_id), object_id)
-    }
-
-    /// Resolve an id whose hash the caller already has. The id bytes
-    /// are still required and still decide the match; there is no
-    /// hash-only variant, by design.
-    #[allow(
-        clippy::manual_find,
-        reason = "lookup_hashed compares the id bytes under the hash narrowing; written as a loop because Iterator::find pulls panic paths the PIC link does not carry"
-    )]
-    pub fn lookup_hashed(&self, object_id_hash: u64, object_id: &[u8]) -> Option<&ObjectSlot> {
-        for s in &self.slots {
-            if s.matches(object_id_hash, object_id) {
-                return Some(s);
-            }
-        }
-        None
+        self.slots.get(self.order.get(self.seek(object_id).ok()?)?)
     }
 
     /// Insert an entry. Object ids are content digests — immutable
@@ -301,8 +274,7 @@ impl<const N: usize> PicObjectState<N> {
         if object_id.len() > super::limits::MAX_OBJECT_ID {
             return Err(ApplyError::IdTooLong);
         }
-        let id_h = fnv1a64(object_id);
-        if let Some(existing) = self.lookup_hashed(id_h, object_id) {
+        if let Some(existing) = self.lookup(object_id) {
             if existing.size_bytes == size_bytes {
                 // Dedup, not a write: identical bytes bound at a
                 // second path store one object. It must not be
@@ -325,31 +297,30 @@ impl<const N: usize> PicObjectState<N> {
             }
         }
         let derived = derived_digest(object_id);
-        for s in self.slots.iter_mut() {
-            if !s.occupied {
-                *s = ObjectSlot {
-                    object_id_hash: id_h,
-                    namespace_hash: fnv1a64(namespace),
-                    size_bytes,
-                    revision,
-                    content_digest: derived.unwrap_or([0u8; DIGEST_LEN]),
-                    id_derived: derived.is_some(),
-                    data_class,
-                    replica_count,
-                    erasure,
-                    occupied: true,
-                    object_id_bytes: {
-                        let mut b = [0u8; super::limits::MAX_OBJECT_ID];
-                        b[..object_id.len()].copy_from_slice(object_id);
-                        b
-                    },
-                    object_id_len: object_id.len() as u8,
-                };
-                self.credit(ns_h, size_bytes);
-                return Ok(ApplyOk::Put);
-            }
-        }
-        Err(ApplyError::OutOfCapacity)
+        let free = match self.seek(object_id) {
+            Err(place) => self.order.take(place),
+            Ok(_) => None,
+        };
+        let Some(i) = free else {
+            return Err(ApplyError::OutOfCapacity);
+        };
+        let mut object_id_bytes = [0u8; super::limits::MAX_OBJECT_ID];
+        object_id_bytes[..object_id.len()].copy_from_slice(object_id);
+        self.slots[i] = ObjectSlot {
+            namespace_hash: ns_h,
+            size_bytes,
+            revision,
+            content_digest: derived.unwrap_or([0u8; DIGEST_LEN]),
+            id_derived: derived.is_some(),
+            data_class,
+            replica_count,
+            erasure,
+            occupied: true,
+            object_id_bytes,
+            object_id_len: object_id.len() as u8,
+        };
+        self.credit(ns_h, size_bytes);
+        Ok(ApplyOk::Put)
     }
 
     /// Overwrite an existing entry. The PIC apply path is permissive
@@ -369,51 +340,36 @@ impl<const N: usize> PicObjectState<N> {
         replica_count: u8,
         erasure: Option<(u8, u8)>,
     ) -> Result<ApplyOk, ApplyError> {
-        let id_h = fnv1a64(object_id);
         let ns_h = fnv1a64(namespace);
-        // Find the slot first so the old charge can be reversed
-        // before the new one lands. An update that moved a root, or
-        // changed a size, must leave both roots' usage correct.
-        let mut prev: Option<(u64, u64)> = None;
-        for s in self.slots.iter_mut() {
-            if s.matches(id_h, object_id) {
-                prev = Some((s.namespace_hash, s.size_bytes));
-                s.namespace_hash = ns_h;
-                s.size_bytes = size_bytes;
-                s.revision = revision;
-                s.data_class = data_class;
-                s.replica_count = replica_count;
-                s.erasure = erasure;
-                break;
-            }
-        }
-        match prev {
-            Some((old_ns, old_bytes)) => {
-                self.debit(old_ns, old_bytes);
-                self.credit(ns_h, size_bytes);
-                Ok(ApplyOk::Updated)
-            }
-            None => Err(ApplyError::NotPresent),
-        }
+        let i = self
+            .seek(object_id)
+            .ok()
+            .and_then(|place| self.order.get(place))
+            .ok_or(ApplyError::NotPresent)?;
+        let s = &mut self.slots[i];
+        // The old charge is reversed before the new one lands: an update
+        // that moved a root, or changed a size, must leave both roots'
+        // usage correct.
+        let (old_ns, old_bytes) = (s.namespace_hash, s.size_bytes);
+        s.namespace_hash = ns_h;
+        s.size_bytes = size_bytes;
+        s.revision = revision;
+        s.data_class = data_class;
+        s.replica_count = replica_count;
+        s.erasure = erasure;
+        self.debit(old_ns, old_bytes);
+        self.credit(ns_h, size_bytes);
+        Ok(ApplyOk::Updated)
     }
 
     pub fn remove(&mut self, object_id: &[u8]) -> Result<ApplyOk, ApplyError> {
-        let id_h = fnv1a64(object_id);
-        let mut freed: Option<(u64, u64)> = None;
-        for s in self.slots.iter_mut() {
-            if s.matches(id_h, object_id) {
-                freed = Some((s.namespace_hash, s.size_bytes));
-                *s = ObjectSlot::empty();
-                break;
-            }
-        }
-        match freed {
-            Some((ns_h, bytes)) => {
-                self.debit(ns_h, bytes);
-                Ok(ApplyOk::Removed)
-            }
-            None => Err(ApplyError::NotPresent),
-        }
+        let place = self.seek(object_id).map_err(|_| ApplyError::NotPresent)?;
+        let i = self.order.get(place).ok_or(ApplyError::NotPresent)?;
+        let (ns_h, bytes) = (self.slots[i].namespace_hash, self.slots[i].size_bytes);
+        self.slots[i] = ObjectSlot::empty();
+        self.order.give(place);
+        self.debit(ns_h, bytes);
+        Ok(ApplyOk::Removed)
     }
 
     /// One page of the descriptor inventory. Walks slots from

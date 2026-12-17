@@ -1,7 +1,7 @@
 // Wire format for the `raft_metadata_client` proposal/commit
 // protocol. no_std, layered into both the PIC mod.rs and host
 // tests. Mirrors the structural decisions in
-// `loam_wire.rs` / `loam_object_wire.rs` / `loam_block_wire.rs`:
+// `loam_wire.rs` / `loam_object_wire.rs`:
 // little-endian, length-prefixed, opcode-tagged, with a single
 // reserved tag (0).
 //
@@ -28,7 +28,7 @@
 //                    [index:u64][offset:u64]
 //
 // Plane bytes:
-//   0x01 = namespace, 0x02 = object, 0x03 = block, 0x04 = boot.
+//   0x01 = namespace, 0x02 = object, 0x04 = boot.
 //
 // ONE ORDERED STREAM. Every node of a group is handed every commit, in
 // log order, its own proposals' and the other nodes' alike: that is what
@@ -73,7 +73,6 @@ pub const OP_SNAP_DONE: u8 = 0x17;
 
 pub const PLANE_NAMESPACE: u8 = 0x01;
 pub const PLANE_OBJECT: u8 = 0x02;
-pub const PLANE_BLOCK: u8 = 0x03;
 /// A node's boot record. The inner bytes are its nonce.
 pub const PLANE_BOOT: u8 = 0x04;
 
@@ -125,10 +124,7 @@ pub enum WireError {
 }
 
 fn is_plane(plane: u8) -> bool {
-    matches!(
-        plane,
-        PLANE_NAMESPACE | PLANE_OBJECT | PLANE_BLOCK | PLANE_BOOT
-    )
+    matches!(plane, PLANE_NAMESPACE | PLANE_OBJECT | PLANE_BOOT)
 }
 
 fn bounded_inner(len: usize) -> Result<(), WireError> {

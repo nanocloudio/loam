@@ -1,0 +1,176 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="648" viewBox="0 0 920 648"
+     role="img" aria-labelledby="t d"
+     font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">A block volume: one binding over a tree of bodies</title>
+  <desc id="d">At the top, the namespace binding: the volume's path names a root page by digest, at a revision. At depth 2 the root page lists leaf pages and each leaf lists up to 1024 extents. At depth 1 the root lists the extents itself. Every page and extent is a body named by its digest. A flush writes the changed extent, its leaf and a new root, drawn as the highlighted path, then binds the volume's path to the new root at the next revision. Below, the layouts. Root page: magic LVMR at byte 0, volume_id 16 bytes at 4, size u64 at 20, extent_size u32 at 28, depth u8 at 32, a zero byte at 33, count u16 at 34, then count digests of 32 bytes from 36. Leaf page: magic LVML at 0, first_index u64 at 4, count u16 at 12, then count digests of 32 bytes from 14.</desc>
+  <style>
+    /* Diagram palette. Every diagram paints its own white background (.bg), so it reads the same
+       on any page and in any viewer. Text is one neutral ink; each box's border is a deeper shade
+       of its own fill; colour otherwise lives in fills, lines and marks. */
+
+    .bg    { fill: #ffffff; }
+
+    /* Text */
+    .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+    .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #1f2328; }
+    .band, .lab, .labr { font-size: 11px; letter-spacing: 2.2px; }
+    .band  { text-anchor: middle; }
+    .lab   { text-anchor: start; }
+    .labr  { text-anchor: end; }
+    .name, .corename { font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .head, .headl, .headr { font-size: 12.5px; font-weight: 600; }
+    .head  { text-anchor: middle; }
+    .headl { text-anchor: start; }
+    .headr { text-anchor: end; font-weight: 400; }
+    .sub   { font-size: 11.5px; text-anchor: middle; }
+    .note  { font-size: 12px; text-anchor: middle; }
+    .cell  { font-size: 12.5px; text-anchor: middle; }
+    .key, .keyr { font-size: 12px; }
+    .key   { text-anchor: start; }
+    .keyr  { text-anchor: end; }
+    .tag, .tagl { font-size: 11px; }
+    .tag   { text-anchor: middle; }
+    .tagl  { text-anchor: start; }
+    .chip  { font-size: 10.5px; font-weight: 600; letter-spacing: 1px; text-anchor: middle; }
+    .btn, .btnl { font-size: 12.5px; font-weight: 600; text-anchor: middle; }
+    .targets { font-size: 12px; text-anchor: middle; }
+    .mono, .targets { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    /* Primary: neutrals and the accent */
+    .box   { fill: #ffffff; stroke: #8c959f; }
+    .core  { fill: #eaf5ff; stroke: #54aeff; }
+    .frame { fill: none; stroke: #1f2328; stroke-width: 1.4; }
+    .plat  { fill: none; stroke: #1f2328; stroke-dasharray: 4 3; }
+    .wire  { fill: none; stroke: #6e7781; stroke-width: 1.4; }
+    .live  { fill: none; stroke: #0969da; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .fail  { fill: none; stroke: #6e7781; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .rule  { fill: none; stroke: #d1d9e0; }
+    .lead  { fill: none; stroke: #afb8c1; }
+    .gut   { fill: #8c959f; }
+    .add   { fill: #eaeef2; }
+    .dot   { fill: #8c959f; }
+    .dotl  { fill: #0969da; }
+    .ring  { fill: none; stroke: #6e7781; stroke-width: 1.2; }
+    .arrow { fill: #6e7781; }
+    .arrowl { fill: #0969da; }
+
+    /* Secondary: hues for colour-coding categories. -box is a tinted fill with a matching edge;
+       -soft is a paler box that nests inside its -box; -line is a stroke, combined with .wire,
+       .live or .frame; -mark fills dots, gutters and arrowheads. */
+    .teal-box   { fill: #d3f0e9; stroke: #4ac2ae; } .teal-soft   { fill: #f3fbf9; stroke: #4ac2ae; } .teal-line   { stroke: #13897b; } .teal-mark   { fill: #13897b; }
+    .green-box  { fill: #d7f2de; stroke: #4ac26b; } .green-soft  { fill: #f4fbf6; stroke: #4ac26b; } .green-line  { stroke: #1a7f37; } .green-mark  { fill: #1a7f37; }
+    .amber-box  { fill: #fbefc0; stroke: #d4a72c; } .amber-soft  { fill: #fefbec; stroke: #d4a72c; } .amber-line  { stroke: #9a6700; } .amber-mark  { fill: #9a6700; }
+    .orange-box { fill: #fbe4d2; stroke: #fb8f44; } .orange-soft { fill: #fef8f2; stroke: #fb8f44; } .orange-line { stroke: #bc4c00; } .orange-mark { fill: #bc4c00; }
+    .red-box    { fill: #fbdcda; stroke: #ff8182; } .red-soft    { fill: #fef6f5; stroke: #ff8182; } .red-line    { stroke: #cf222e; } .red-mark    { fill: #cf222e; }
+    .pink-box   { fill: #f9dcec; stroke: #ff80c8; } .pink-soft   { fill: #fef6fa; stroke: #ff80c8; } .pink-line   { stroke: #bf3989; } .pink-mark   { fill: #bf3989; }
+    .purple-box { fill: #e9e0fb; stroke: #c297ff; } .purple-soft { fill: #f9f6fe; stroke: #c297ff; } .purple-line { stroke: #8250df; } .purple-mark { fill: #8250df; }
+
+    /* High contrast: darker ink, edges and lines; fills unchanged. */
+    @media (prefers-contrast: more) {
+      .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+      .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #000000; }
+      .box, .core, .frame, .plat, .wire, .fail, .ring, .lead,
+      .teal-box, .green-box, .amber-box, .orange-box, .red-box, .pink-box, .purple-box,
+      .teal-soft, .green-soft, .amber-soft, .orange-soft, .red-soft, .pink-soft, .purple-soft { stroke: #24292f; }
+      .live  { stroke: #023b95; }
+      .rule  { stroke: #59636e; }
+      .gut, .dot, .arrow { fill: #24292f; }
+      .dotl, .arrowl { fill: #023b95; }
+    }
+  </style>
+  <rect class="bg" width="100%" height="100%"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="al" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowl" d="M0 1 L9 5 L0 9 z"/></marker>
+  </defs>
+  <text class="lab" x="40" y="38">DEPTH 2 · UP TO 1024 LEAVES</text>
+  <text class="headr" x="880" y="38">every page and extent is a body, named by its digest</text>
+  <rect class="box" x="300" y="60" width="320" height="52" rx="6"/>
+  <text class="name" x="460" y="83.5">NAMESPACE BINDING</text>
+  <text class="sub" x="460" y="101.5">path → root digest, at a revision</text>
+  <rect class="core" x="360" y="148" width="200" height="48" rx="6"/>
+  <text class="corename" x="460" y="169.5">ROOT PAGE</text>
+  <text class="sub" x="460" y="187.5">lists the leaves</text>
+  <path class="wire" d="M460 112 L460 148" marker-end="url(#a)"/>
+  <rect class="box" x="120" y="234" width="200" height="48" rx="6"/>
+  <text class="name" x="220" y="255.5">LEAF PAGE</text>
+  <text class="sub" x="220" y="273.5">first 1024 extents</text>
+  <rect class="core" x="360" y="234" width="200" height="48" rx="6"/>
+  <text class="corename" x="460" y="255.5">LEAF PAGE</text>
+  <text class="sub" x="460" y="273.5">next 1024 extents</text>
+  <rect class="box" x="600" y="234" width="200" height="48" rx="6"/>
+  <text class="name" x="700" y="255.5">LEAF PAGE</text>
+  <text class="sub" x="700" y="273.5">…</text>
+  <path class="wire" d="M460 196 L460 234" marker-end="url(#a)"/>
+  <path class="wire" d="M400 196 L400 215 L220 215 L220 234" marker-end="url(#a)"/>
+  <path class="wire" d="M520 196 L520 215 L700 215 L700 234" marker-end="url(#a)"/>
+  <rect class="box" x="120" y="322" width="95" height="36" rx="5"/>
+  <text class="cell" x="167.5" y="345">extent</text>
+  <rect class="box" x="225" y="322" width="95" height="36" rx="5"/>
+  <text class="cell" x="272.5" y="345">extent</text>
+  <rect class="box" x="360" y="322" width="95" height="36" rx="5"/>
+  <text class="cell" x="407.5" y="345">extent</text>
+  <rect class="core" x="465" y="322" width="95" height="36" rx="5"/>
+  <text class="cell" x="512.5" y="345">extent</text>
+  <rect class="box" x="600" y="322" width="95" height="36" rx="5"/>
+  <text class="cell" x="647.5" y="345">extent</text>
+  <rect class="box" x="705" y="322" width="95" height="36" rx="5"/>
+  <text class="cell" x="752.5" y="345">extent</text>
+  <path class="wire" d="M220 282 L220 302 L167.5 302 L167.5 322" marker-end="url(#a)"/>
+  <path class="wire" d="M220 282 L220 302 L272.5 302 L272.5 322" marker-end="url(#a)"/>
+  <path class="wire" d="M460 282 L460 302 L407.5 302 L407.5 322" marker-end="url(#a)"/>
+  <path class="wire" d="M460 282 L460 302 L512.5 302 L512.5 322" marker-end="url(#a)"/>
+  <path class="wire" d="M700 282 L700 302 L647.5 302 L647.5 322" marker-end="url(#a)"/>
+  <path class="wire" d="M700 282 L700 302 L752.5 302 L752.5 322" marker-end="url(#a)"/>
+  <text class="note" x="460" y="386">A flush writes the highlighted bodies anew, then moves the binding. At depth 1 the root lists the extents itself.</text>
+  <text class="lab" x="40" y="428">ROOT PAGE</text>
+  <rect class="box" x="40" y="444" width="80" height="52" rx="0"/>
+  <text class="head" x="80" y="466">magic</text>
+  <text class="cell mono" x="80" y="484">LVMR</text>
+  <text class="tagl mono" x="42" y="510">0</text>
+  <rect class="box" x="120" y="444" width="110" height="52" rx="0"/>
+  <text class="head" x="175" y="466">volume_id</text>
+  <text class="cell mono" x="175" y="484">16 bytes</text>
+  <text class="tagl mono" x="122" y="510">4</text>
+  <rect class="box" x="230" y="444" width="80" height="52" rx="0"/>
+  <text class="head" x="270" y="466">size</text>
+  <text class="cell mono" x="270" y="484">u64</text>
+  <text class="tagl mono" x="232" y="510">20</text>
+  <rect class="box" x="310" y="444" width="110" height="52" rx="0"/>
+  <text class="head" x="365" y="466">extent_size</text>
+  <text class="cell mono" x="365" y="484">u32</text>
+  <text class="tagl mono" x="312" y="510">28</text>
+  <rect class="box" x="420" y="444" width="70" height="52" rx="0"/>
+  <text class="head" x="455" y="466">depth</text>
+  <text class="cell mono" x="455" y="484">u8</text>
+  <text class="tagl mono" x="422" y="510">32</text>
+  <rect class="box" x="490" y="444" width="50" height="52" rx="0"/>
+  <text class="head" x="515" y="466">zero</text>
+  <text class="cell mono" x="515" y="484">u8</text>
+  <text class="tagl mono" x="492" y="510">33</text>
+  <rect class="box" x="540" y="444" width="80" height="52" rx="0"/>
+  <text class="head" x="580" y="466">count</text>
+  <text class="cell mono" x="580" y="484">u16</text>
+  <text class="tagl mono" x="542" y="510">34</text>
+  <rect class="core" x="620" y="444" width="260" height="52" rx="0"/>
+  <text class="head" x="750" y="466">digests</text>
+  <text class="cell mono" x="750" y="484">32 × count</text>
+  <text class="tagl mono" x="622" y="510">36</text>
+  <text class="lab" x="40" y="548">LEAF PAGE</text>
+  <rect class="box" x="40" y="564" width="80" height="52" rx="0"/>
+  <text class="head" x="80" y="586">magic</text>
+  <text class="cell mono" x="80" y="604">LVML</text>
+  <text class="tagl mono" x="42" y="630">0</text>
+  <rect class="box" x="120" y="564" width="190" height="52" rx="0"/>
+  <text class="head" x="215" y="586">first_index</text>
+  <text class="cell mono" x="215" y="604">u64</text>
+  <text class="tagl mono" x="122" y="630">4</text>
+  <rect class="box" x="310" y="564" width="80" height="52" rx="0"/>
+  <text class="head" x="350" y="586">count</text>
+  <text class="cell mono" x="350" y="604">u16</text>
+  <text class="tagl mono" x="312" y="630">12</text>
+  <rect class="core" x="390" y="564" width="490" height="52" rx="0"/>
+  <text class="head" x="635" y="586">digests</text>
+  <text class="cell mono" x="635" y="604">32 × count</text>
+  <text class="tagl mono" x="392" y="630">14</text>
+</svg>

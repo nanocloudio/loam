@@ -24,8 +24,7 @@ name = "fleet_epoch"
 direction = "output"
 content_type = "OctetStream"
 
-# Metrics counters (broadcast/update/error rates). Not yet wired
-# in the step body — reserved for the telemetry_agg integration.
+# Broadcast, update and error counters. Not yet wired in the step body.
 [[ports]]
 name = "metrics"
 direction = "output"

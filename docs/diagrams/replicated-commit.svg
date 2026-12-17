@@ -1,0 +1,158 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="470" viewBox="0 0 920 470"
+     role="img" aria-labelledby="t d"
+     font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">A replicated namespace record, from request to answer</title>
+  <desc id="d">Four modules in a row on one node: NAMESPACE_ROUTER, RAFT_METADATA_CLIENT, CLUSTOR_BRIDGE and CONSENSUS, with DURABILITY under CONSENSUS and every other node below. Step 1: the router proposes a record. Step 2: the client logs it, then forwards it, and sends it again until it commits. Step 3: the bridge puts it in its partition's envelope. Step 4: consensus commits it once a quorum has it on disk. Step 5: the committed entry comes back through the bridge, which adds the proof. Step 6: the client marks this node's own commits. Step 7: the router applies the record and answers. Every other node runs the same modules and applies the same log. A dashed line between DURABILITY and CLUSTOR_BRIDGE carries namespace images: captured when a segment is cut, installed on a node whose log is behind.</desc>
+  <style>
+    /* Diagram palette. Every diagram paints its own white background (.bg), so it reads the same
+       on any page and in any viewer. Text is one neutral ink; each box's border is a deeper shade
+       of its own fill; colour otherwise lives in fills, lines and marks. */
+
+    .bg    { fill: #ffffff; }
+
+    /* Text */
+    .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+    .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #1f2328; }
+    .band, .lab, .labr { font-size: 11px; letter-spacing: 2.2px; }
+    .band  { text-anchor: middle; }
+    .lab   { text-anchor: start; }
+    .labr  { text-anchor: end; }
+    .name, .corename { font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .head, .headl, .headr { font-size: 12.5px; font-weight: 600; }
+    .head  { text-anchor: middle; }
+    .headl { text-anchor: start; }
+    .headr { text-anchor: end; font-weight: 400; }
+    .sub   { font-size: 11.5px; text-anchor: middle; }
+    .note  { font-size: 12px; text-anchor: middle; }
+    .cell  { font-size: 12.5px; text-anchor: middle; }
+    .key, .keyr { font-size: 12px; }
+    .key   { text-anchor: start; }
+    .keyr  { text-anchor: end; }
+    .tag, .tagl { font-size: 11px; }
+    .tag   { text-anchor: middle; }
+    .tagl  { text-anchor: start; }
+    .chip  { font-size: 10.5px; font-weight: 600; letter-spacing: 1px; text-anchor: middle; }
+    .btn, .btnl { font-size: 12.5px; font-weight: 600; text-anchor: middle; }
+    .targets { font-size: 12px; text-anchor: middle; }
+    .mono, .targets { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    /* Primary: neutrals and the accent */
+    .box   { fill: #ffffff; stroke: #8c959f; }
+    .core  { fill: #eaf5ff; stroke: #54aeff; }
+    .frame { fill: none; stroke: #1f2328; stroke-width: 1.4; }
+    .plat  { fill: none; stroke: #1f2328; stroke-dasharray: 4 3; }
+    .wire  { fill: none; stroke: #6e7781; stroke-width: 1.4; }
+    .live  { fill: none; stroke: #0969da; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .fail  { fill: none; stroke: #6e7781; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .rule  { fill: none; stroke: #d1d9e0; }
+    .lead  { fill: none; stroke: #afb8c1; }
+    .gut   { fill: #8c959f; }
+    .add   { fill: #eaeef2; }
+    .dot   { fill: #8c959f; }
+    .dotl  { fill: #0969da; }
+    .ring  { fill: none; stroke: #6e7781; stroke-width: 1.2; }
+    .arrow { fill: #6e7781; }
+    .arrowl { fill: #0969da; }
+
+    /* Secondary: hues for colour-coding categories. -box is a tinted fill with a matching edge;
+       -soft is a paler box that nests inside its -box; -line is a stroke, combined with .wire,
+       .live or .frame; -mark fills dots, gutters and arrowheads. */
+    .teal-box   { fill: #d3f0e9; stroke: #4ac2ae; } .teal-soft   { fill: #f3fbf9; stroke: #4ac2ae; } .teal-line   { stroke: #13897b; } .teal-mark   { fill: #13897b; }
+    .green-box  { fill: #d7f2de; stroke: #4ac26b; } .green-soft  { fill: #f4fbf6; stroke: #4ac26b; } .green-line  { stroke: #1a7f37; } .green-mark  { fill: #1a7f37; }
+    .amber-box  { fill: #fbefc0; stroke: #d4a72c; } .amber-soft  { fill: #fefbec; stroke: #d4a72c; } .amber-line  { stroke: #9a6700; } .amber-mark  { fill: #9a6700; }
+    .orange-box { fill: #fbe4d2; stroke: #fb8f44; } .orange-soft { fill: #fef8f2; stroke: #fb8f44; } .orange-line { stroke: #bc4c00; } .orange-mark { fill: #bc4c00; }
+    .red-box    { fill: #fbdcda; stroke: #ff8182; } .red-soft    { fill: #fef6f5; stroke: #ff8182; } .red-line    { stroke: #cf222e; } .red-mark    { fill: #cf222e; }
+    .pink-box   { fill: #f9dcec; stroke: #ff80c8; } .pink-soft   { fill: #fef6fa; stroke: #ff80c8; } .pink-line   { stroke: #bf3989; } .pink-mark   { fill: #bf3989; }
+    .purple-box { fill: #e9e0fb; stroke: #c297ff; } .purple-soft { fill: #f9f6fe; stroke: #c297ff; } .purple-line { stroke: #8250df; } .purple-mark { fill: #8250df; }
+
+    /* High contrast: darker ink, edges and lines; fills unchanged. */
+    @media (prefers-contrast: more) {
+      .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+      .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #000000; }
+      .box, .core, .frame, .plat, .wire, .fail, .ring, .lead,
+      .teal-box, .green-box, .amber-box, .orange-box, .red-box, .pink-box, .purple-box,
+      .teal-soft, .green-soft, .amber-soft, .orange-soft, .red-soft, .pink-soft, .purple-soft { stroke: #24292f; }
+      .live  { stroke: #023b95; }
+      .rule  { stroke: #59636e; }
+      .gut, .dot, .arrow { fill: #24292f; }
+      .dotl, .arrowl { fill: #023b95; }
+    }
+  </style>
+  <rect class="bg" width="100%" height="100%"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="al" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowl" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="als" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowl" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="as" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+  </defs>
+  <rect class="frame" x="40" y="40" width="840" height="292" rx="12"/>
+  <text class="lab" x="56" y="66">ANY NODE</text>
+  <rect class="core" x="56" y="92" width="176" height="96" rx="6"/>
+  <text class="corename" x="144" y="130">NAMESPACE_ROUTER</text>
+  <text class="sub" x="144" y="148">applies in log order</text>
+  <text class="sub" x="144" y="163">answers its caller</text>
+  <rect class="box" x="292" y="92" width="174" height="96" rx="6"/>
+  <text class="name" x="379" y="130">METADATA_CLIENT</text>
+  <text class="sub mono" x="379" y="148">raft_metadata_client</text>
+  <text class="sub" x="379" y="163">logs, resends, marks</text>
+  <rect class="box" x="526" y="92" width="156" height="96" rx="6"/>
+  <text class="name" x="604" y="130">CLUSTOR_BRIDGE</text>
+  <text class="sub" x="604" y="148">envelopes</text>
+  <text class="sub" x="604" y="163">proof of each commit</text>
+  <rect class="box" x="742" y="92" width="122" height="96" rx="6"/>
+  <text class="name" x="803" y="130">CONSENSUS</text>
+  <text class="sub" x="803" y="148">one log</text>
+  <text class="sub" x="803" y="163">per partition</text>
+  <path class="wire" d="M232 122 L292 122" marker-end="url(#a)"/>
+  <path class="wire" d="M292 158 L232 158" marker-end="url(#a)"/>
+  <circle class="core" cx="262" cy="106" r="9"/>
+  <text class="chip" x="262.5" y="110">1</text>
+  <circle class="core" cx="262" cy="174" r="9"/>
+  <text class="chip" x="262.5" y="178">7</text>
+  <path class="wire" d="M466 122 L526 122" marker-end="url(#a)"/>
+  <path class="wire" d="M526 158 L466 158" marker-end="url(#a)"/>
+  <circle class="core" cx="496" cy="106" r="9"/>
+  <text class="chip" x="496.5" y="110">2</text>
+  <circle class="core" cx="496" cy="174" r="9"/>
+  <text class="chip" x="496.5" y="178">6</text>
+  <path class="wire" d="M682 122 L742 122" marker-end="url(#a)"/>
+  <path class="wire" d="M742 158 L682 158" marker-end="url(#a)"/>
+  <circle class="core" cx="712" cy="106" r="9"/>
+  <text class="chip" x="712.5" y="110">3</text>
+  <circle class="core" cx="712" cy="174" r="9"/>
+  <text class="chip" x="712.5" y="178">5</text>
+  <rect class="box" x="742" y="252" width="102" height="56" rx="6"/>
+  <text class="name" x="793" y="277.5">DURABILITY</text>
+  <text class="sub" x="793" y="295.5">log · images</text>
+  <path class="wire" d="M793 188 L793 252" marker-end="url(#a)" marker-start="url(#as)"/>
+  <circle class="core" cx="775" cy="220" r="9"/>
+  <text class="chip" x="775.5" y="224">4</text>
+  <path class="live" d="M742 280 L604 280 L604 188" marker-end="url(#al)" marker-start="url(#als)"/>
+  <text class="tag" x="673" y="272">namespace images</text>
+  <rect class="plat" x="40" y="366" width="840" height="52" rx="6"/>
+  <text class="name" x="460" y="389.5">EVERY OTHER NODE</text>
+  <text class="sub" x="460" y="407.5">the same modules, the same log, the same state</text>
+  <path class="wire" d="M856 188 L856 366" marker-end="url(#a)" marker-start="url(#as)"/>
+  <circle class="core" cx="65" cy="218" r="9"/>
+  <text class="chip" x="65.5" y="222">1</text>
+  <text class="key" x="83" y="222">propose</text>
+  <circle class="core" cx="65" cy="244" r="9"/>
+  <text class="chip" x="65.5" y="248">2</text>
+  <text class="key" x="83" y="248">log, then forward</text>
+  <circle class="core" cx="65" cy="270" r="9"/>
+  <text class="chip" x="65.5" y="274">3</text>
+  <text class="key" x="83" y="274">wrap for its partition</text>
+  <circle class="core" cx="65" cy="296" r="9"/>
+  <text class="chip" x="65.5" y="300">4</text>
+  <text class="key" x="83" y="300">a quorum has it on disk</text>
+  <circle class="core" cx="301" cy="218" r="9"/>
+  <text class="chip" x="301.5" y="222">5</text>
+  <text class="key" x="319" y="222">the committed entry returns</text>
+  <circle class="core" cx="301" cy="244" r="9"/>
+  <text class="chip" x="301.5" y="248">6</text>
+  <text class="key" x="319" y="248">this node’s own commits are marked</text>
+  <circle class="core" cx="301" cy="270" r="9"/>
+  <text class="chip" x="301.5" y="274">7</text>
+  <text class="key" x="319" y="274">apply, then answer</text>
+  <text class="note" x="460" y="446">A follower’s proposal reaches the log by way of the leader. A record is sent again until it commits.</text>
+</svg>

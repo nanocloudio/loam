@@ -2,7 +2,7 @@
 
 // Loam's raft_metadata_client PIC module. Implements the proposer
 // adapter between the public-surface PICs (namespace_router,
-// object_index, block_allocator) and a Clustor replica group.
+// object_index) and a Clustor replica group.
 //
 // The step body lives in `modules/common/replicated/raft_proposer_body.rs`;
 // this file is the `#[no_mangle] extern "C"` glue and the

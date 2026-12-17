@@ -47,6 +47,11 @@
 // a volume's pages and extents included — before it binds anything, so an
 // interrupted export leaves unreferenced bodies, never dangling names.
 //
+// All three hold the orphan sweep off the namespace they bind in, from
+// before they read what they will bind until after the last bind (see
+// "The copy hold"), and the manifest names the snapshot's own root, which
+// is what still pins the bodies when it is read.
+//
 // The includer's scope provides `SyscallTable`, `abi`, `admin`
 // (loam_admin_wire), `admin_client`, `body_wire`, `limits`, `map_wire`,
 // `manifest`, `Sha256` and `sha256`.
@@ -76,6 +81,11 @@ const PATH_MAX: usize = 1024;
 const STAGE_SUFFIX: &[u8; 5] = b".part";
 const KIND_VOLUME: u8 = 3;
 const LEASE_TTL_MS: u32 = 30_000;
+/// How long a copy hold outlives its last renewal. Long enough for the
+/// slowest answer between two renewals; a command that dies keeps the
+/// sweep off for no longer.
+const HOLD_TTL_MS: u32 = 2 * super::limits::BODY_ANSWER_MS as u32;
+const _: () = assert!(HOLD_TTL_MS <= super::limits::LEASE_TTL_MAX_MS);
 /// How long a volume commit waits out a flush the orphan sweep holds open.
 const BEGIN_PATIENCE_MS: u64 = 10_000;
 const BEGIN_RETRY_MS: u64 = 200;
@@ -245,6 +255,28 @@ pub struct ModuleState {
     pub holder: [u8; aw::LEASE_HOLDER_LEN],
     pub fence: u64,
     pub begin_since: u64,
+    // the copy hold
+    pub hold: u8,
+    pub hold_client: u8,
+    pub hold_root: [u8; super::limits::MAX_ROOT],
+    pub hold_root_len: u8,
+    pub hold_key: [u8; super::limits::MAX_PATH],
+    pub hold_key_len: u16,
+    pub hold_holder: [u8; aw::LEASE_HOLDER_LEN],
+    pub hold_fence: u64,
+    /// When the lease in force was asked for.
+    pub hold_at: u64,
+    /// A renewal goes out between a request being built and it being
+    /// sent, so it has its own buffer; `pend_*` is the request behind it.
+    pub hold_req: [u8; aw::LEASE_REQ_MAX],
+    pub pend_client: u8,
+    pub pend_len: u32,
+    // a plain bind in flight, kept to be sent again while a sweep has its
+    // object reserved
+    pub bind_client: u8,
+    pub bind_len: u32,
+    pub bind_since: u64,
+    pub bind_again: u8,
     // map pages
     pub page: [u8; mp::MAX_PAGE_LEN],
     pub page_len: u32,
@@ -392,7 +424,13 @@ unsafe fn flush_out(s: &mut ModuleState) -> bool {
 }
 
 /// End the command with `code`, its message already said.
+/// End the command. One that succeeded under a copy hold ends only once
+/// the hold is shown to have lasted.
 fn finish(s: &mut ModuleState, code: i32) {
+    if code == 0 && s.hold == HOLD_HELD {
+        s.hold = HOLD_LAST;
+        return;
+    }
     s.exit_code = code;
     s.done = 1;
 }
@@ -1034,9 +1072,25 @@ unsafe fn open_session(
 }
 
 /// Send the `n`-byte request in `req` on session `k` and await its answer.
+/// Send the request in `req[..n]` on session `k`, behind a renewal of the
+/// copy hold when one is due.
 unsafe fn ask(s: &mut ModuleState, k: usize, n: usize) {
-    let sysp: &super::SyscallTable = &*s.syscalls;
+    if s.hold == HOLD_HELD && s.now_ms - s.hold_at >= u64::from(HOLD_TTL_MS / 3) {
+        s.pend_client = k as u8;
+        s.pend_len = n as u32;
+        s.hold = HOLD_RENEW;
+        return hold_renew(s);
+    }
+    ask_now(s, k, n)
+}
+
+unsafe fn ask_now(s: &mut ModuleState, k: usize, n: usize) {
     let req: &[u8] = &*(&s.req[..n] as *const [u8]);
+    send(s, k, req)
+}
+
+unsafe fn send(s: &mut ModuleState, k: usize, req: &[u8]) {
+    let sysp: &super::SyscallTable = &*s.syscalls;
     if !ac::send(&mut s.clients[k], sysp, req) {
         fail(s, b"the session could not take a request");
         return;
@@ -1411,6 +1465,23 @@ fn session_failed(s: &mut ModuleState, k: usize) {
 /// Advance the command: `answered` when an answer to its last request is
 /// in `ans`.
 unsafe fn advance(s: &mut ModuleState, answered: bool) {
+    if s.hold != HOLD_NONE && s.hold != HOLD_HELD {
+        return hold_step(s, answered);
+    }
+    if s.bind_again != 0 {
+        s.bind_again = 0;
+        let (k, n) = (s.bind_client as usize, s.bind_len as usize);
+        return ask(s, k, n);
+    }
+    if answered && s.bind_len != 0 {
+        // The orphan sweep has the object reserved, which ends shortly.
+        if bind_status(s, true) == aw::STATUS_BUSY && s.now_ms - s.bind_since < BEGIN_PATIENCE_MS {
+            s.bind_again = 1;
+            s.resume_at = s.now_ms + BEGIN_RETRY_MS;
+            return;
+        }
+        s.bind_len = 0;
+    }
     if s.vb != VB_IDLE {
         vb_step(s, answered);
         if s.vb != VB_IDLE || s.done != 0 {
@@ -2069,6 +2140,185 @@ unsafe fn cmd_get(s: &mut ModuleState, answered: bool) {
                 }
                 return fail(s, b"the bytes read do not hash to the object's digest");
             }
+        }
+    }
+}
+
+// ── The copy hold ──────────────────────────────────────────────────────────
+//
+// A snapshot, a restore and an export each bind names to bodies that were
+// there a moment before: listed, looked up, or just sent. Between the two
+// the orphan sweep could find such a body unbound and delete it, and the
+// bind would then name nothing. An open volume flush is what the namespace
+// already offers against that: while one stands, no body anywhere in it is
+// proven unreferenced. So these commands lease a key of their own (one that
+// is never bound) in the namespace they bind in, open a flush on it before
+// reading what they will bind, and end it after the last bind.
+//
+// The flush stands as long as its lease does. The lease is renewed before
+// any request sent a third of its TTL after the last, and once more at the
+// end: a renewal is granted only to a lease that never lapsed, so the last
+// one shows the sweep was held off throughout. A command whose hold was lost
+// fails, and running it again sends or refuses whatever went missing.
+
+const HOLD_NONE: u8 = 0;
+const HOLD_LEASE: u8 = 1;
+const HOLD_BEGIN: u8 = 2;
+const HOLD_HELD: u8 = 3;
+/// A renewal is out, with a request waiting behind it.
+const HOLD_RENEW: u8 = 4;
+/// The command is done: the renewal that shows the hold lasted.
+const HOLD_LAST: u8 = 5;
+const HOLD_RELEASE: u8 = 6;
+
+/// Take the hold on session `k`, in `root`. Its key is `near` with a name of
+/// its own after it, so a capability for the keys beside it covers it; the
+/// command resumes, unanswered, once it stands.
+unsafe fn hold_start(s: &mut ModuleState, k: usize, root: &[u8], near: &[u8]) {
+    let mut h = [0u8; aw::LEASE_HOLDER_LEN];
+    if !random(s, &mut h) {
+        return fail(s, b"the platform offers no randomness for a lease holder");
+    }
+    let mut name = [0u8; 1 + 16];
+    name[0] = b'~';
+    let mut i = 0;
+    while i < 8 {
+        name[1 + 2 * i] = hex(h[i] >> 4);
+        name[2 + 2 * i] = hex(h[i] & 15);
+        i += 1;
+    }
+    let at = near.len().min(super::limits::MAX_PATH - name.len());
+    put(&mut s.hold_key, &near[..at]);
+    put(&mut s.hold_key[at..], &name);
+    s.hold_key_len = (at + name.len()) as u16;
+    put(&mut s.hold_root, root);
+    s.hold_root_len = root.len().min(super::limits::MAX_ROOT) as u8;
+    s.hold_holder = h;
+    s.hold_client = k as u8;
+    s.hold = HOLD_LEASE;
+    hold_lease(s, aw::LEASE_ACQUIRE)
+}
+
+fn hex(n: u8) -> u8 {
+    if n < 10 {
+        b'0' + n
+    } else {
+        b'a' + n - 10
+    }
+}
+
+unsafe fn hold_renew(s: &mut ModuleState) {
+    hold_lease(s, aw::LEASE_RENEW)
+}
+
+/// Ask for the hold's lease, from its own buffer.
+unsafe fn hold_lease(s: &mut ModuleState, mode: u8) {
+    let cid = next_cid(s);
+    let root: &[u8] = &*(&s.hold_root[..s.hold_root_len as usize] as *const [u8]);
+    let key: &[u8] = &*(&s.hold_key[..s.hold_key_len as usize] as *const [u8]);
+    let h = s.hold_holder;
+    if mode != aw::LEASE_RELEASE {
+        s.hold_at = s.now_ms;
+    }
+    match aw::encode_admin_lease(&mut s.hold_req, cid, mode, root, key, &h, HOLD_TTL_MS) {
+        Ok(n) => {
+            let k = s.hold_client as usize;
+            let req: &[u8] = &*(&s.hold_req[..n] as *const [u8]);
+            send(s, k, req)
+        }
+        Err(_) => fail(s, b"the root is not one the wire carries"),
+    }
+}
+
+unsafe fn hold_begin(s: &mut ModuleState) {
+    let cid = next_cid(s);
+    let req = aw::DecodedAdminVolume {
+        correlation_id: cid,
+        mode: aw::VOLUME_BEGIN,
+        namespace_root: &*(&s.hold_root[..s.hold_root_len as usize] as *const [u8]),
+        path: &*(&s.hold_key[..s.hold_key_len as usize] as *const [u8]),
+        object_id: &[],
+        holder: s.hold_holder,
+        fence: s.hold_fence,
+        expected: 0,
+    };
+    let k = s.hold_client as usize;
+    match aw::encode_admin_volume(&mut s.req, &req) {
+        Ok(n) => ask_now(s, k, n),
+        Err(_) => fail(s, b"a volume request could not be encoded"),
+    }
+}
+
+/// What the node answered the hold's lease request with: its fence.
+unsafe fn hold_granted(s: &mut ModuleState) -> Option<u64> {
+    match aw::decode_admin_lease_ack(answer(s)) {
+        Ok((_, aw::STATUS_OK, fence, _)) => Some(fence),
+        Ok((_, st, _, _)) if s.hold == HOLD_LEASE => {
+            fail_status(s, b"holding the orphan sweep off", st);
+            None
+        }
+        Ok(_) => {
+            fail(
+                s,
+                b"the hold on the orphan sweep was lost, so a body may be missing; run it again",
+            );
+            None
+        }
+        Err(_) => {
+            fail(s, b"the node's answer does not decode");
+            None
+        }
+    }
+}
+
+unsafe fn hold_step(s: &mut ModuleState, answered: bool) {
+    match s.hold {
+        HOLD_LEASE => {
+            if let Some(fence) = hold_granted(s) {
+                s.hold_fence = fence;
+                s.hold = HOLD_BEGIN;
+                s.begin_since = s.now_ms;
+                hold_begin(s)
+            }
+        }
+        HOLD_BEGIN => {
+            if !answered {
+                return hold_begin(s);
+            }
+            match aw::decode_admin_volume_ack(answer(s)) {
+                Ok((_, aw::STATUS_OK, _)) => {
+                    s.hold = HOLD_HELD;
+                    command(s, false)
+                }
+                // The orphan sweep holds a reservation that ends shortly.
+                Ok((_, aw::STATUS_BUSY, _)) if s.now_ms - s.begin_since < BEGIN_PATIENCE_MS => {
+                    s.resume_at = s.now_ms + BEGIN_RETRY_MS;
+                }
+                Ok((_, st, _)) => fail_status(s, b"holding the orphan sweep off", st),
+                Err(_) => fail(s, b"the node's answer does not decode"),
+            }
+        }
+        HOLD_RENEW => {
+            if hold_granted(s).is_some() {
+                s.hold = HOLD_HELD;
+                let (k, n) = (s.pend_client as usize, s.pend_len as usize);
+                ask_now(s, k, n)
+            }
+        }
+        HOLD_LAST => {
+            if !answered {
+                return hold_renew(s);
+            }
+            if hold_granted(s).is_some() {
+                s.hold = HOLD_RELEASE;
+                hold_lease(s, aw::LEASE_RELEASE)
+            }
+        }
+        _ => {
+            // Released or not, the command is done; a lease that could not
+            // be released lapses.
+            s.hold = HOLD_NONE;
+            finish(s, 0)
         }
     }
 }
@@ -2736,7 +2986,12 @@ unsafe fn bind_entry(s: &mut ModuleState, k: usize, root: &[u8]) {
         ctype,
         key_ref,
     ) {
-        Ok(n) => ask(s, k, n),
+        Ok(n) => {
+            s.bind_client = k as u8;
+            s.bind_len = n as u32;
+            s.bind_since = s.now_ms;
+            ask(s, k, n)
+        }
         Err(_) => fail(s, b"an entry is not one the wire carries"),
     }
 }
@@ -2815,6 +3070,8 @@ const SC_FINAL: u8 = 6;
 const SC_SYNC: u8 = 7;
 /// The manifest being renamed into place.
 const SC_PUBLISH: u8 = 8;
+/// The hold stands: the manifest is created, then the source listed.
+const SC_HELD: u8 = 9;
 
 unsafe fn cmd_screate(s: &mut ModuleState, answered: bool) {
     let src: &[u8] = &*(carg(s, 0).unwrap_or(&[]) as *const [u8]);
@@ -2822,13 +3079,17 @@ unsafe fn cmd_screate(s: &mut ModuleState, answered: bool) {
     let file: &[u8] = &*(carg(s, 2).unwrap_or(&[]) as *const [u8]);
     match s.st {
         0 => {
+            s.st = SC_HELD;
+            hold_start(s, 0, snap, b"/")
+        }
+        SC_HELD => {
             s.file2 = match fs_create(s, file) {
                 FilePoll::Ready(open_file) => open_file,
                 FilePoll::Pending => return,
                 FilePoll::Failed => return fail(s, b"the manifest file cannot be created"),
             };
             let mut h = [0u8; mw::HEADER_MAX];
-            let Ok(n) = mw::encode_header(&mut h, src, 0) else {
+            let Ok(n) = mw::encode_header(&mut h, snap, 0) else {
                 return fail(s, b"the root is longer than a root may be");
             };
             stage(s, &h[..n]);
@@ -2893,7 +3154,7 @@ unsafe fn cmd_screate(s: &mut ModuleState, answered: bool) {
             s.st = 2;
             screate_next(s, src, snap)
         }
-        SC_SEEK | SC_FINAL | SC_SYNC | SC_PUBLISH => screate_finish(s, src, file),
+        SC_SEEK | SC_FINAL | SC_SYNC | SC_PUBLISH => screate_finish(s, snap, file),
         _ => {}
     }
 }
@@ -2914,13 +3175,13 @@ unsafe fn screate_next(s: &mut ModuleState, src: &[u8], snap: &[u8]) {
     }
     s.st = SC_SEEK;
     let file: &[u8] = &*(carg(s, 2).unwrap_or(&[]) as *const [u8]);
-    screate_finish(s, src, file)
+    screate_finish(s, snap, file)
 }
 
 /// Every entry is in: the header again, with the count, then the fence.
 /// Each part resumes on a later step while the provider has not
 /// answered.
-unsafe fn screate_finish(s: &mut ModuleState, src: &[u8], file: &[u8]) {
+unsafe fn screate_finish(s: &mut ModuleState, snap: &[u8], file: &[u8]) {
     let open_file = s.file2;
     if s.st == SC_SEEK {
         let mut zero = super::abi::contracts::storage::fs::seek::encode(0);
@@ -2939,7 +3200,7 @@ unsafe fn screate_finish(s: &mut ModuleState, src: &[u8], file: &[u8]) {
             return fail(s, b"the manifest file cannot be finished");
         }
         let mut h = [0u8; mw::HEADER_MAX];
-        let n = mw::encode_header(&mut h, src, s.count as u32).unwrap_or(0);
+        let n = mw::encode_header(&mut h, snap, s.count as u32).unwrap_or(0);
         stage(s, &h[..n]);
         s.st = SC_FINAL;
     }
@@ -2981,6 +3242,10 @@ const SR_NEXT: u8 = 2;
 const SR_KEPT: u8 = 3;
 /// A refused bind asked what the name holds.
 const SR_CHECK: u8 = 4;
+/// The entry in hand is to be looked up under the snapshot root.
+const SR_PIN: u8 = 5;
+/// That lookup was asked for.
+const SR_PINNED: u8 = 6;
 
 unsafe fn cmd_srestore(s: &mut ModuleState, answered: bool) {
     let file: &[u8] = &*(carg(s, 0).unwrap_or(&[]) as *const [u8]);
@@ -3015,6 +3280,35 @@ unsafe fn cmd_srestore(s: &mut ModuleState, answered: bool) {
                 s.count += 1;
                 s.st = SR_NEXT;
             }
+            // Only what the snapshot still binds has its bodies, so an entry
+            // is bound anew only while the snapshot holds it. The hold keeps
+            // them from here on, whatever becomes of the snapshot.
+            SR_PIN => {
+                s.st = SR_PINNED;
+                let snap: &[u8] = &*(&s.mf_root[..s.mf_root_len as usize] as *const [u8]);
+                let key: &[u8] = &*(&s.key[..s.key_len as usize] as *const [u8]);
+                return send_lookup(s, 0, snap, key);
+            }
+            SR_PINNED => {
+                if !answered {
+                    return;
+                }
+                if !holds_entry(s) {
+                    return match aw::decode_admin_lookup_ack(answer(s)) {
+                        Ok((_, aw::STATUS_OK | aw::STATUS_NOT_FOUND, _)) => {
+                            say(s, b"error: the snapshot no longer holds ");
+                            let key: &[u8] = &*(&s.key[..s.key_len as usize] as *const [u8]);
+                            say(s, key);
+                            say(s, b", so nothing keeps its bytes\n");
+                            finish(s, 1)
+                        }
+                        Ok((_, st, _)) => fail_status(s, b"snapshot lookup", st),
+                        Err(_) => fail(s, b"the node's answer does not decode"),
+                    };
+                }
+                s.st = SR_BOUND;
+                return bind_entry(s, 0, dst);
+            }
             SR_CHECK => {
                 if !answered {
                     return;
@@ -3044,8 +3338,12 @@ unsafe fn cmd_srestore(s: &mut ModuleState, answered: bool) {
             _ => {
                 return match mf_next(s) {
                     Mf::Got => {
-                        s.st = SR_BOUND;
-                        bind_entry(s, 0, dst)
+                        s.st = SR_PIN;
+                        if s.hold == HOLD_NONE {
+                            let key: &[u8] = &*(&s.key[..s.key_len as usize] as *const [u8]);
+                            return hold_start(s, 0, dst, key);
+                        }
+                        continue;
                     }
                     Mf::Wait => {}
                     Mf::End => {
@@ -3419,6 +3717,8 @@ const EX_BIND_NEXT: u8 = 9;
 const EX_KEPT: u8 = 10;
 /// A refused bind asked what the destination's name holds.
 const EX_CHECK: u8 = 11;
+/// The hold stands at the destination: the first entry moves.
+const EX_HELD: u8 = 12;
 
 unsafe fn cmd_export(s: &mut ModuleState, answered: bool) {
     let file: &[u8] = &*(carg(s, 0).unwrap_or(&[]) as *const [u8]);
@@ -3439,8 +3739,11 @@ unsafe fn cmd_export(s: &mut ModuleState, answered: bool) {
             },
             EX_NEXT => match mf_next(s) {
                 Mf::Got => {
-                    s.st = EX_ENTRY;
-                    return mv_start_entry(s);
+                    s.st = EX_HELD;
+                    if s.hold == HOLD_NONE {
+                        let key: &[u8] = &*(&s.key[..s.key_len as usize] as *const [u8]);
+                        return hold_start(s, 1, dst, key);
+                    }
                 }
                 Mf::Wait => return,
                 Mf::End => {
@@ -3450,6 +3753,10 @@ unsafe fn cmd_export(s: &mut ModuleState, answered: bool) {
                     s.st = EX_BIND;
                 }
             },
+            EX_HELD => {
+                s.st = EX_ENTRY;
+                return mv_start_entry(s);
+            }
             EX_ENTRY => {
                 // The entry's body is at the destination.
                 if s.kind == KIND_VOLUME {

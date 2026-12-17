@@ -326,6 +326,12 @@ fluxor run loam-nbd \
   --param ca=/etc/loam/ca.pem --param cert=/etc/loam/client.der --param key=/etc/loam/client.key.der
 ```
 
+<p align="center">
+  <img src="diagrams/nbd-export.svg"
+       alt="The NBD client reaches the mounting node over mutual TLS. There, nbd_serve exports loam_volume, which holds the volume's writer lease and reaches the storage node over mutual TLS. In loam-crypt-nbd, crypt_block sits between the two, so the storage node holds only ciphertext."
+       width="920">
+</p>
+
 NBD authenticates nothing, so the export is behind mutual TLS: a `tls`
 server in the graph presents `cert` and admits only a client whose
 certificate chains to `ca`; `nbd_serve` sees the authenticated stream
@@ -377,6 +383,21 @@ $L snapshot restore snap-1.manifest tenant-clone     # bodies shared, not copied
 $L snapshot delete snap-1                            # the GC reclaims the rest
 $L export snap-1.manifest tenant --to node2:7443 --to-capability /etc/loam/node2.cap
 ```
+
+The bytes of a manifest's entries are kept by the snapshot that made it,
+so its header names the snapshot's root and not the source's. A restore or
+an export reads the entries there, under a capability that reaches that
+root, and refuses a manifest whose snapshot has been deleted. A manifest
+that names its source's root has to be taken again.
+
+While `snapshot create`, `snapshot restore` and `export` run, they hold
+off the orphan sweep at the node they write to, so a body found already
+there is still there when its name is bound. The hold is renewed as the
+command goes on and released when it ends. A command that stops half way
+leaves it to lapse, three minutes at most, and the sweep goes on from
+there. If the hold is lost under a command, because the node was out of
+reach for that long, the command fails and says that a body may be
+missing: run it again.
 
 A clone or an export keeps the key reference: it describes the bytes,
 and those bytes are the same bytes. Retention and hold describe the
@@ -463,7 +484,7 @@ What such a graph has to say for itself:
   router to have a `wal_path`. It cannot be changed over existing data: the
   router refuses to start on a log written under another count.
 - `forward_proposals: 1` on `consensus` in a group of more than one node.
-  Without it a follower keeps what it is asked to write until it leads.
+  Without it a follower's writes reach the log only once it leads.
 - `self_id` is distinct per node on `raft_metadata_client`, as on
   clustor's modules.
 - The snapshot edges go together: `durability.app_snapshot_ctl`,

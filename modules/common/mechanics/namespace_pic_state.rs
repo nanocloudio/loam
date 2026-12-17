@@ -6,18 +6,14 @@
 // the durable state — that lives in WAL + Raft log, accessible via
 // other modules or host paths.
 //
-// State shape: a fixed-size array of binding slots. Each slot is
-// (path_hash, object_id_hash, revision, kind, occupied). Lookups are
-// O(N) linear scan (N small, branch-predictable). Inserts and
-// removes mutate in place. Capacity is set at compile time via the
-// const generic so different PIC builds can pick different sizes.
+// State shape: a fixed-size array of binding slots that never move,
+// and their indices in key order (`slot_order`), root then path. A
+// lookup is a binary search and a listing or a merge steps along the
+// order. Capacity is set at compile time via the const generic so
+// different PIC builds can pick different sizes.
 //
-// IDENTITY IS THE KEY BYTES, not their hash. Each slot stores the
-// full root and path, and a lookup compares them after matching the
-// hashes — the hash narrows the scan, the bytes decide. FNV-1a is a
-// non-cryptographic hash and is trivially collidable by
-// construction, so a hash-only match would let anyone who can name
-// their own keys reach a binding that is not theirs. The ceilings in
+// IDENTITY IS THE KEY BYTES. Each slot stores the full root and path,
+// and they are what a lookup compares. The ceilings in
 // `loam_limits.rs` are what make this affordable: a key that is
 // accepted is a key that fits inline, enforced by refusal at the
 // wire, so the comparison is always definitive and every bound key
@@ -101,8 +97,8 @@ pub fn retained_at(retain_until_ms: u64, hold: bool, now: u64) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BindingSlot {
+    /// FNV-1a of the root, which names the partition the key is in.
     pub namespace_hash: u64,
-    pub path_hash: u64,
     pub object_id_hash: u64,
     pub revision: u64,
     pub kind: u8,
@@ -183,7 +179,6 @@ impl BindingSlot {
     pub const fn empty() -> Self {
         Self {
             namespace_hash: 0,
-            path_hash: 0,
             object_id_hash: 0,
             revision: 0,
             kind: 0,
@@ -252,18 +247,6 @@ impl BindingSlot {
         self.hold = u8::from(m.hold);
     }
 
-    /// Hash-narrowed, byte-decided key equality. The hashes are a
-    /// cheap filter; `root` and `path` are what actually identify
-    /// the binding. Never match on the hashes alone — see the
-    /// module header.
-    pub fn matches(&self, namespace_hash: u64, path_hash: u64, root: &[u8], path: &[u8]) -> bool {
-        self.occupied
-            && self.namespace_hash == namespace_hash
-            && self.path_hash == path_hash
-            && self.root() == root
-            && self.path() == path
-    }
-
     /// The slot's stored namespace root.
     pub fn root(&self) -> &[u8] {
         &self.root_bytes[..self.root_len as usize]
@@ -272,6 +255,52 @@ impl BindingSlot {
     /// The slot's stored path.
     pub fn path(&self) -> &[u8] {
         &self.path_bytes[..self.path_len as usize]
+    }
+
+    /// A slot an eviction may free: the snapshot holds its record, and the
+    /// record holds everything the slot does.
+    fn evictable(&self) -> bool {
+        self.occupied && self.snapshotted != 0 && self.locked == 0
+    }
+
+    /// Point the binding at an object.
+    fn point_at(
+        &mut self,
+        object_id_hash: u64,
+        object_id: &[u8],
+        kind: u8,
+        revision: u64,
+        meta: &Meta<'_>,
+    ) {
+        self.object_id_hash = object_id_hash;
+        self.object_id_bytes[..object_id.len()].copy_from_slice(object_id);
+        self.object_id_len = object_id.len() as u8;
+        self.kind = kind;
+        self.revision = revision;
+        self.set_meta(meta);
+    }
+
+    /// Make the binding a tombstone.
+    fn bury(&mut self, revision: u64) {
+        self.kind = KIND_TOMBSTONE;
+        self.revision = revision;
+        self.object_id_hash = 0;
+        self.object_id_len = 0;
+        self.set_meta(&Meta::NONE);
+    }
+
+    /// Take everything `from` holds but its key and its place in the
+    /// change stream.
+    fn take_content(&mut self, from: &Self) {
+        self.point_at(
+            from.object_id_hash,
+            from.object_id(),
+            from.kind,
+            from.revision,
+            &from.meta(),
+        );
+        self.expires_at = from.expires_at;
+        self.locked = from.locked;
     }
 
     /// True when this slot already points at exactly `object_id` with
@@ -343,22 +372,26 @@ pub enum ApplyOk {
     Unbound,
 }
 
-/// FNV-1a 64-bit. Same algorithm as `partition_assignment`; suitable
-/// for non-cryptographic identity hashes.
-/// FNV-1a, from the one shared implementation. Three byte-identical
-/// copies of a hash that narrows every identity scan is a drift
-/// hazard, not a line count — see `loam_hash.rs`.
+/// FNV-1a, from the one shared implementation — see `loam_hash.rs`.
 pub use super::hash::fnv1a64;
 
-pub fn key_hash(namespace_root: &[u8], path: &[u8]) -> (u64, u64) {
-    (fnv1a64(namespace_root), fnv1a64(path))
-}
+/// Changes `changed_at` can still name the slot of.
+pub const RECENT_CHANGES: usize = 64;
 
-/// Fixed-capacity binding table. `N` must be a compile-time
-/// constant. Lookups + mutations are O(N) — N is meant to be small
-/// (16…256) for PIC use; the host runtime uses LoamInstance instead.
+/// Fixed-capacity binding table. `N` must be a compile-time constant.
+/// All zero is an empty one.
 pub struct PicNamespaceState<const N: usize> {
     slots: [BindingSlot; N],
+    /// The occupied slots in key order.
+    order: super::order::SlotOrder<N>,
+    /// Occupied slots the snapshot does not cover. Kept by `change` and
+    /// the few that replace a slot whole.
+    dirty: u32,
+    /// Where the search for a slot to evict goes on from.
+    hand: u32,
+    /// The slot each of the last changes was made to, by position in the
+    /// change stream.
+    recent: [u16; RECENT_CHANGES],
     /// Monotone position in this arena's change stream. Bumped and
     /// stamped by every mutating method, so a caller cannot forget to
     /// order a change it just made.
@@ -380,6 +413,10 @@ impl<const N: usize> PicNamespaceState<N> {
     pub const fn new() -> Self {
         Self {
             slots: [BindingSlot::empty(); N],
+            order: super::order::SlotOrder::new(),
+            dirty: 0,
+            hand: 0,
+            recent: [0; RECENT_CHANGES],
             change_seq: 0,
             change_horizon: 0,
         }
@@ -409,48 +446,85 @@ impl<const N: usize> PicNamespaceState<N> {
     }
 
     pub fn len(&self) -> usize {
-        let mut n = 0;
-        let mut i = 0;
-        while i < N {
-            if self.slots[i].occupied {
-                n += 1;
-            }
-            i += 1;
-        }
-        n
+        self.order.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.order.is_empty()
+    }
+
+    /// Where `(root, path)` is in key order, or would go.
+    fn seek(&self, root: &[u8], path: &[u8]) -> Result<usize, usize> {
+        self.order.seek(|i| {
+            let s = &self.slots[i];
+            super::hash::key_cmp(s.root(), s.path(), root, path)
+        })
+    }
+
+    /// The slot holding `(root, path)`.
+    fn find(&self, root: &[u8], path: &[u8]) -> Option<usize> {
+        self.order.get(self.seek(root, path).ok()?)
     }
 
     pub fn lookup(&self, namespace_root: &[u8], path: &[u8]) -> Option<&BindingSlot> {
-        let (ns_h, p_h) = key_hash(namespace_root, path);
-        self.lookup_hashed(ns_h, p_h, namespace_root, path)
+        self.slots.get(self.find(namespace_root, path)?)
     }
 
-    /// Resolve a key whose hashes the caller has already computed.
-    /// The key bytes are still required and still decide the match
-    /// — the hashes only narrow the scan. There is deliberately no
-    /// hash-only variant: one would reintroduce the aliasing this
-    /// signature exists to prevent.
-    #[allow(
-        clippy::manual_find,
-        reason = "the namespace lookup decides by the root and path bytes under both hashes; a loop because Iterator::find pulls panic paths the PIC link does not carry"
-    )]
-    pub fn lookup_hashed(
-        &self,
-        namespace_hash: u64,
-        path_hash: u64,
-        root: &[u8],
-        path: &[u8],
-    ) -> Option<&BindingSlot> {
-        for s in &self.slots {
-            if s.matches(namespace_hash, path_hash, root, path) {
-                return Some(s);
-            }
+    /// The slot the change at `seq` was made to, as it stands now. `None`
+    /// for one too old to say.
+    pub fn changed_at(&self, seq: u64) -> Option<&BindingSlot> {
+        if seq == 0 || seq > self.change_seq || self.change_seq - seq >= RECENT_CHANGES as u64 {
+            return None;
         }
-        None
+        let i = self.recent[seq as usize & (RECENT_CHANGES - 1)];
+        // A slot freed since, or a place no change took, stands at less.
+        self.slots
+            .get(i as usize)
+            .filter(|s| s.occupied && s.change_rev >= seq)
+    }
+
+    /// Stamp slot `i` with the next place in the change stream.
+    fn stamp(&mut self, i: usize) {
+        const _: () = assert!(RECENT_CHANGES.is_power_of_two());
+        self.change_seq = self.change_seq.wrapping_add(1);
+        self.slots[i].change_rev = self.change_seq;
+        self.recent[self.change_seq as usize & (RECENT_CHANGES - 1)] = i as u16;
+    }
+
+    /// Change the content of occupied slot `i`: the change is stamped,
+    /// and the slot is no longer what any snapshot holds.
+    fn change(&mut self, i: usize, f: impl FnOnce(&mut BindingSlot)) {
+        let s = &mut self.slots[i];
+        if s.snapshotted != 0 {
+            self.dirty += 1;
+        }
+        s.snapshotted = 0;
+        s.cmp_emitted = 0;
+        f(s);
+        self.stamp(i);
+    }
+
+    /// A free slot for `(root, path)`, which no slot holds, filled with
+    /// the key and stamped. The key fits its ceilings (`key_fits`), so it
+    /// is always stored whole: every bound key is listable and every
+    /// lookup byte-decided.
+    fn insert(&mut self, root: &[u8], path: &[u8]) -> Option<usize> {
+        let place = match self.seek(root, path) {
+            Ok(_) => return None,
+            Err(place) => place,
+        };
+        let i = self.order.take(place)?;
+        let s = &mut self.slots[i];
+        *s = BindingSlot::empty();
+        s.occupied = true;
+        s.namespace_hash = fnv1a64(root);
+        s.path_bytes[..path.len()].copy_from_slice(path);
+        s.path_len = path.len() as u16;
+        s.root_bytes[..root.len()].copy_from_slice(root);
+        s.root_len = root.len() as u8;
+        self.dirty += 1;
+        self.stamp(i);
+        Some(i)
     }
 
     pub fn bind(
@@ -468,13 +542,7 @@ impl<const N: usize> PicNamespaceState<N> {
         {
             return Err(ApplyError::KeyTooLong);
         }
-        let (ns_h, p_h) = key_hash(namespace_root, path);
         let oid_h = fnv1a64(object_id);
-        // The change-stream position this call will occupy IF it
-        // mutates. Allocated before the scan because the scan borrows
-        // the slots; unused values simply leave a gap, and a gap in a
-        // monotone counter costs a consumer nothing.
-        let seq = self.change_seq.wrapping_add(1);
         // Rebind-as-upsert, gated on a STRICTLY higher revision:
         // producers that advance a pointer (key → new content digest)
         // pass a monotone revision per write; replays of older binds
@@ -488,9 +556,11 @@ impl<const N: usize> PicNamespaceState<N> {
         // refusing it would make retry of an interrupted write
         // indistinguishable from a genuine conflict. Same revision,
         // DIFFERENT object is a genuine conflict and is refused.
-        for s in self.slots.iter_mut() {
-            if s.occupied && s.matches(ns_h, p_h, namespace_root, path) {
-                if s.locked != 0 && !s.binds_same(oid_h, object_id, kind) {
+        let i = match self.find(namespace_root, path) {
+            Some(i) => {
+                let s = &self.slots[i];
+                let same = s.binds_same(oid_h, object_id, kind);
+                if s.locked != 0 && !same {
                     // A rebind to the SAME object is not a change, so
                     // an idempotent retry still succeeds against a
                     // locked binding — refusing it would make a
@@ -498,63 +568,24 @@ impl<const N: usize> PicNamespaceState<N> {
                     // to overwrite.
                     return Err(ApplyError::Locked);
                 }
-                if revision == s.revision && s.binds_same(oid_h, object_id, kind) {
+                if revision == s.revision && same {
                     return Ok(ApplyOk::Bound { revision });
                 }
-                if revision > s.revision {
-                    s.object_id_hash = oid_h;
-                    s.revision = revision;
-                    s.kind = kind;
-                    s.snapshotted = 0;
-                    s.cmp_emitted = 0;
-                    s.object_id_len = 0;
-                    if !object_id.is_empty() {
-                        s.object_id_bytes[..object_id.len()].copy_from_slice(object_id);
-                        s.object_id_len = object_id.len() as u8;
-                    }
-                    s.set_meta(meta);
-                    s.change_rev = seq;
-                    self.change_seq = seq;
+                if revision <= s.revision {
+                    return Err(ApplyError::AlreadyBound);
+                }
+                i
+            }
+            None => match self.insert(namespace_root, path) {
+                Some(i) => {
+                    self.slots[i].point_at(oid_h, object_id, kind, revision, meta);
                     return Ok(ApplyOk::Bound { revision });
                 }
-                return Err(ApplyError::AlreadyBound);
-            }
-        }
-        for s in self.slots.iter_mut() {
-            if !s.occupied {
-                let mut slot = BindingSlot {
-                    namespace_hash: ns_h,
-                    path_hash: p_h,
-                    object_id_hash: oid_h,
-                    revision,
-                    kind,
-                    occupied: true,
-                    ..BindingSlot::empty()
-                };
-                if !object_id.is_empty() {
-                    slot.object_id_bytes[..object_id.len()].copy_from_slice(object_id);
-                    slot.object_id_len = object_id.len() as u8;
-                }
-                // Inline path/root, always in full: `key_fits` above
-                // refused anything that would not fit, so there is no
-                // oversize branch to take. This is what makes every
-                // bound key listable and every lookup byte-decided.
-                if !path.is_empty() {
-                    slot.path_bytes[..path.len()].copy_from_slice(path);
-                    slot.path_len = path.len() as u16;
-                }
-                if !namespace_root.is_empty() {
-                    slot.root_bytes[..namespace_root.len()].copy_from_slice(namespace_root);
-                    slot.root_len = namespace_root.len() as u8;
-                }
-                slot.set_meta(meta);
-                slot.change_rev = seq;
-                *s = slot;
-                self.change_seq = seq;
-                return Ok(ApplyOk::Bound { revision });
-            }
-        }
-        Err(ApplyError::OutOfCapacity)
+                None => return Err(ApplyError::OutOfCapacity),
+            },
+        };
+        self.change(i, |s| s.point_at(oid_h, object_id, kind, revision, meta));
+        Ok(ApplyOk::Bound { revision })
     }
 
     /// Bind `(namespace_root, path)` to `object_id` at `revision`,
@@ -583,30 +614,16 @@ impl<const N: usize> PicNamespaceState<N> {
         {
             return Err(ApplyError::KeyTooLong);
         }
-        let (ns_h, p_h) = key_hash(namespace_root, path);
-        let oid_h = fnv1a64(object_id);
-        let seq = self.change_seq.wrapping_add(1);
-        for s in self.slots.iter_mut() {
-            if s.matches(ns_h, p_h, namespace_root, path) {
-                if s.locked != 0 {
-                    return Err(ApplyError::Locked);
-                }
-                s.object_id_hash = oid_h;
-                s.revision = revision;
-                s.kind = kind;
-                s.snapshotted = 0;
-                s.cmp_emitted = 0;
-                s.expires_at = 0;
-                s.object_id_len = 0;
-                if !object_id.is_empty() {
-                    s.object_id_bytes[..object_id.len()].copy_from_slice(object_id);
-                    s.object_id_len = object_id.len() as u8;
-                }
-                s.set_meta(meta);
-                s.change_rev = seq;
-                self.change_seq = seq;
-                return Ok(ApplyOk::Bound { revision });
+        if let Some(i) = self.find(namespace_root, path) {
+            if self.slots[i].locked != 0 {
+                return Err(ApplyError::Locked);
             }
+            let oid_h = fnv1a64(object_id);
+            self.change(i, |s| {
+                s.point_at(oid_h, object_id, kind, revision, meta);
+                s.expires_at = 0;
+            });
+            return Ok(ApplyOk::Bound { revision });
         }
         self.bind(namespace_root, path, object_id, kind, revision, meta)
     }
@@ -635,71 +652,49 @@ impl<const N: usize> PicNamespaceState<N> {
         if !key_fits(namespace_root, from, &[]) || !key_fits(namespace_root, to, &[]) {
             return Err(ApplyError::KeyTooLong);
         }
-        let (ns_h, from_h) = key_hash(namespace_root, from);
-        let (_, to_h) = key_hash(namespace_root, to);
-        let mut src_at = None;
-        let mut dst_at = None;
-        let mut free_at = None;
-        for i in 0..N {
-            let s = &self.slots[i];
-            if s.matches(ns_h, from_h, namespace_root, from) {
-                src_at = Some(i);
-            } else if s.matches(ns_h, to_h, namespace_root, to) {
-                if s.kind != KIND_TOMBSTONE {
-                    return Err(ApplyError::DestinationOccupied);
-                }
-                dst_at = Some(i);
-            } else if !s.occupied && free_at.is_none() {
-                free_at = Some(i);
-            }
-        }
-        let Some(src_at) = src_at else {
+        let Some(src_at) = self
+            .find(namespace_root, from)
+            .filter(|&i| self.slots[i].kind != KIND_TOMBSTONE)
+        else {
             return Err(ApplyError::NotBound);
         };
-        let src = self.slots[src_at];
-        if src.kind == KIND_TOMBSTONE {
-            return Err(ApplyError::NotBound);
+        let dst_at = self.find(namespace_root, to);
+        if dst_at.is_some_and(|i| self.slots[i].kind != KIND_TOMBSTONE) {
+            return Err(ApplyError::DestinationOccupied);
         }
+        let src = self.slots[src_at];
         if src.locked != 0 {
             // A move is a delete plus a create as far as the old name
             // is concerned, so a lock has to stop it or the lock is
             // trivially bypassed by renaming.
             return Err(ApplyError::Locked);
         }
-        // A tombstone at `to` holds the revision a bind must exceed.
-        let to_rev = match dst_at {
-            Some(d) if self.slots[d].revision >= new_revision => {
-                self.slots[d].revision.wrapping_add(1)
+        // The new name first: with no room for it nothing has changed. A
+        // tombstone at `to` holds the revision a bind must exceed.
+        let (dst, to_rev) = match dst_at {
+            Some(d) => {
+                let past = self.slots[d].revision.wrapping_add(1);
+                (d, new_revision.max(past))
             }
-            _ => new_revision,
+            None => match self.insert(namespace_root, to) {
+                Some(d) => (d, new_revision),
+                None => return Err(ApplyError::OutOfCapacity),
+            },
         };
-        let Some(dst) = dst_at.or(free_at) else {
-            return Err(ApplyError::OutOfCapacity);
+        let moved = |d: &mut BindingSlot| {
+            d.take_content(&src);
+            d.revision = to_rev;
         };
-        let seq = self.change_seq.wrapping_add(1);
-        // The new name: the binding's content, under `to`.
-        let mut moved = src;
-        moved.path_hash = to_h;
-        moved.revision = to_rev;
-        moved.snapshotted = 0;
-        moved.cmp_emitted = 0;
-        moved.path_bytes = [0u8; MAX_LIST_PATH];
-        moved.path_bytes[..to.len()].copy_from_slice(to);
-        moved.path_len = to.len() as u16;
-        moved.change_rev = seq;
-        self.slots[dst] = moved;
+        if dst_at.is_some() {
+            self.change(dst, moved);
+        } else {
+            moved(&mut self.slots[dst]);
+        }
         // The old name: a tombstone, in place.
-        let t = &mut self.slots[src_at];
-        t.kind = KIND_TOMBSTONE;
-        t.revision = new_revision;
-        t.object_id_hash = 0;
-        t.object_id_len = 0;
-        t.set_meta(&Meta::NONE);
-        t.expires_at = 0;
-        t.snapshotted = 0;
-        t.cmp_emitted = 0;
-        t.change_rev = seq.wrapping_add(1);
-        self.change_seq = seq.wrapping_add(1);
+        self.change(src_at, |t| {
+            t.bury(new_revision);
+            t.expires_at = 0;
+        });
         Ok(ApplyOk::Renamed { new_revision })
     }
 
@@ -732,52 +727,16 @@ impl<const N: usize> PicNamespaceState<N> {
         if !key_fits(namespace_root, path, &[]) {
             return Err(ApplyError::KeyTooLong);
         }
-        let seq = self.change_seq.wrapping_add(1);
-        let (ns_h, p_h) = key_hash(namespace_root, path);
-        for s in self.slots.iter_mut() {
-            if s.matches(ns_h, p_h, namespace_root, path) {
-                if s.locked != 0 {
-                    return Err(ApplyError::Locked);
-                }
-                s.kind = KIND_TOMBSTONE;
-                s.revision = revision;
-                s.object_id_hash = 0;
-                s.object_id_len = 0;
-                s.set_meta(&Meta::NONE);
-                s.snapshotted = 0;
-                s.cmp_emitted = 0;
-                s.change_rev = seq;
-                self.change_seq = seq;
-                return Ok(ApplyOk::Unbound);
-            }
+        match self.find(namespace_root, path) {
+            Some(i) if self.slots[i].locked != 0 => return Err(ApplyError::Locked),
+            Some(i) => self.change(i, |s| s.bury(revision)),
+            // Nothing to bury here, but the snapshot may hold the key.
+            None => match self.insert(namespace_root, path) {
+                Some(i) => self.slots[i].bury(revision),
+                None => return Err(ApplyError::OutOfCapacity),
+            },
         }
-        for s in self.slots.iter_mut() {
-            if !s.occupied {
-                let mut slot = BindingSlot::empty();
-                slot.namespace_hash = ns_h;
-                slot.path_hash = p_h;
-                slot.revision = revision;
-                slot.kind = KIND_TOMBSTONE;
-                slot.occupied = true;
-                // A fresh tombstone carries its key bytes like any
-                // other slot. It has to: `matches` decides on bytes,
-                // so a keyless tombstone would never be found again
-                // and would mask the snapshot record forever.
-                if !path.is_empty() {
-                    slot.path_bytes[..path.len()].copy_from_slice(path);
-                    slot.path_len = path.len() as u16;
-                }
-                if !namespace_root.is_empty() {
-                    slot.root_bytes[..namespace_root.len()].copy_from_slice(namespace_root);
-                    slot.root_len = namespace_root.len() as u8;
-                }
-                slot.change_rev = seq;
-                *s = slot;
-                self.change_seq = seq;
-                return Ok(ApplyOk::Unbound);
-            }
-        }
-        Err(ApplyError::OutOfCapacity)
+        Ok(ApplyOk::Unbound)
     }
 
     /// Set or clear a binding's expiry. `at == 0` means never.
@@ -792,16 +751,15 @@ impl<const N: usize> PicNamespaceState<N> {
         path: &[u8],
         at: u64,
     ) -> Result<ApplyOk, ApplyError> {
-        let (ns_h, p_h) = key_hash(namespace_root, path);
-        for s in self.slots.iter_mut() {
-            if s.matches(ns_h, p_h, namespace_root, path) && s.kind != KIND_TOMBSTONE {
-                s.expires_at = at;
-                return Ok(ApplyOk::Bound {
-                    revision: s.revision,
-                });
-            }
-        }
-        Err(ApplyError::NotBound)
+        let i = self
+            .find(namespace_root, path)
+            .filter(|&i| self.slots[i].kind != KIND_TOMBSTONE)
+            .ok_or(ApplyError::NotBound)?;
+        let s = &mut self.slots[i];
+        s.expires_at = at;
+        Ok(ApplyOk::Bound {
+            revision: s.revision,
+        })
     }
 
     /// One page of bindings that have expired as of `now`.
@@ -874,16 +832,15 @@ impl<const N: usize> PicNamespaceState<N> {
         path: &[u8],
         locked: bool,
     ) -> Result<ApplyOk, ApplyError> {
-        let (ns_h, p_h) = key_hash(namespace_root, path);
-        for s in self.slots.iter_mut() {
-            if s.matches(ns_h, p_h, namespace_root, path) && s.kind != KIND_TOMBSTONE {
-                s.locked = u8::from(locked);
-                return Ok(ApplyOk::Bound {
-                    revision: s.revision,
-                });
-            }
-        }
-        Err(ApplyError::NotBound)
+        let i = self
+            .find(namespace_root, path)
+            .filter(|&i| self.slots[i].kind != KIND_TOMBSTONE)
+            .ok_or(ApplyError::NotBound)?;
+        let s = &mut self.slots[i];
+        s.locked = u8::from(locked);
+        Ok(ApplyOk::Bound {
+            revision: s.revision,
+        })
     }
 
     /// Is this binding locked?
@@ -904,38 +861,38 @@ impl<const N: usize> PicNamespaceState<N> {
     /// choosing `spare`'s `(root, path)` slot — a rename retried behind
     /// an eviction must not evict the binding it is moving.
     pub fn evict_one_snapshotted_sparing(&mut self, spare: Option<(&[u8], &[u8])>) -> bool {
-        let spare = spare.map(|(r, p)| (key_hash(r, p), r, p));
-        let mut evicted = None;
-        for s in self.slots.iter_mut() {
-            if let Some(((ns_h, p_h), r, p)) = spare {
-                if s.matches(ns_h, p_h, r, p) {
-                    continue;
-                }
+        if self.order.len() == self.dirty as usize {
+            return false;
+        }
+        let spare = spare.and_then(|(r, p)| self.find(r, p));
+        let mut i = self.hand as usize;
+        for _ in 0..N {
+            if i >= N {
+                i = 0;
             }
+            let s = &self.slots[i];
             // A locked binding is never evicted. The arena is a hot
             // cache over the snapshot, and the snapshot record does
             // not carry the lock — so evicting one would silently
             // unlock it on the next lookup. Pinning it costs a cache
             // slot; the alternative costs the guarantee.
-            if s.locked != 0 {
-                continue;
-            }
-            if s.occupied && s.snapshotted != 0 {
-                evicted = Some(s.change_rev);
-                *s = BindingSlot::empty();
-                break;
-            }
-        }
-        match evicted {
-            Some(rev) => {
+            if s.evictable() && spare != Some(i) {
+                let Ok(place) = self.seek(s.root(), s.path()) else {
+                    return false;
+                };
                 // The slot's record survives in the snapshot, but its
                 // POSITION in the change stream does not — a delta
                 // window can no longer prove what happened at it.
+                let rev = s.change_rev;
                 self.forget_change(rev);
-                true
+                self.order.give(place);
+                self.slots[i] = BindingSlot::empty();
+                self.hand = i as u32 + 1;
+                return true;
             }
-            None => false,
+            i += 1;
         }
+        false
     }
 
     /// Drop every entry whose root's hash `of` names, because something
@@ -943,9 +900,17 @@ impl<const N: usize> PicNamespaceState<N> {
     /// at goes with them, and what replaced them has no place in this
     /// stream, so every window from before is LOST.
     pub fn drop_roots(&mut self, of: impl Fn(u64) -> bool) {
-        for s in self.slots.iter_mut() {
-            if s.occupied && of(s.namespace_hash) {
+        let mut place = self.order.len();
+        while place > 0 {
+            place -= 1;
+            let Some(i) = self.order.get(place) else {
+                continue;
+            };
+            let s = &mut self.slots[i];
+            if of(s.namespace_hash) {
+                self.dirty -= u32::from(s.snapshotted == 0);
                 *s = BindingSlot::empty();
+                self.order.give(place);
             }
         }
         self.change_seq = self.change_seq.wrapping_add(1);
@@ -955,29 +920,30 @@ impl<const N: usize> PicNamespaceState<N> {
     /// Whether `n` more keys fit, in free slots or in ones that may be
     /// evicted.
     pub fn room_for(&self, n: usize) -> bool {
-        let mut room = 0usize;
-        for s in self.slots.iter() {
-            if !s.occupied || (s.snapshotted != 0 && s.locked == 0) {
+        let mut room = N - self.order.len();
+        if room >= n {
+            return true;
+        }
+        let mut i = self.hand as usize;
+        for _ in 0..N {
+            if i >= N {
+                i = 0;
+            }
+            if self.slots[i].evictable() {
                 room += 1;
                 if room >= n {
                     return true;
                 }
             }
+            i += 1;
         }
         false
-    }
-
-    pub fn occupied_count(&self) -> usize {
-        self.slots.iter().filter(|s| s.occupied).count()
     }
 
     /// Occupied slots the snapshot does NOT cover (fresh writes +
     /// unprocessed tombstones) — the compactor's re-trigger fuel.
     pub fn dirty_count(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|s| s.occupied && s.snapshotted == 0)
-            .count()
+        self.dirty as usize
     }
 
     pub fn slot_ref(&self, i: usize) -> Option<&BindingSlot> {
@@ -999,6 +965,7 @@ impl<const N: usize> PicNamespaceState<N> {
     pub fn finalize_emitted(&mut self, tag: u8) {
         for s in self.slots.iter_mut() {
             if s.occupied && s.cmp_emitted == tag {
+                self.dirty -= u32::from(s.snapshotted == 0);
                 s.snapshotted = 1;
                 s.cmp_emitted = 0;
             }
@@ -1006,70 +973,50 @@ impl<const N: usize> PicNamespaceState<N> {
     }
 
     /// The occupied slot with the smallest key — root bytes, then path
-    /// bytes — strictly greater than `after`: the compactor's merge
-    /// cursor over the (unsorted) arena. O(N) per call, bounded per
-    /// step.
+    /// bytes — strictly greater than `after`, among the roots whose hash
+    /// `of` names: the compactor's merge cursor over the arena.
     pub fn min_key_above(
         &self,
         after: Option<(&[u8], &[u8])>,
         of: impl Fn(u64) -> bool,
     ) -> Option<usize> {
-        let mut best: Option<usize> = None;
-        for i in 0..N {
-            let s = &self.slots[i];
-            if !s.occupied || !of(s.namespace_hash) {
-                continue;
+        let mut place = after.map_or(0, |(root, path)| self.above(root, path));
+        while let Some(i) = self.order.get(place) {
+            if of(self.slots[i].namespace_hash) {
+                return Some(i);
             }
-            if let Some((ar, ap)) = after {
-                if super::hash::key_cmp(s.root(), s.path(), ar, ap) != core::cmp::Ordering::Greater
-                {
-                    continue;
-                }
-            }
-            let better = match best {
-                None => true,
-                Some(b) => {
-                    let bs = &self.slots[b];
-                    super::hash::key_cmp(s.root(), s.path(), bs.root(), bs.path())
-                        == core::cmp::Ordering::Less
-                }
-            };
-            if better {
-                best = Some(i);
-            }
+            place += 1;
         }
-        best
+        None
+    }
+
+    /// The first place in key order past `(root, path)`.
+    fn above(&self, root: &[u8], path: &[u8]) -> usize {
+        match self.seek(root, path) {
+            Ok(place) => place + 1,
+            Err(place) => place,
+        }
     }
 
     /// The occupied slot under `namespace_root` whose path starts with
     /// `prefix` and sorts strictly after `after`, smallest first —
     /// tombstones included, since a listing merged with the snapshot
     /// must see the deletions that mask it. One step of a name-ordered
-    /// listing; O(N).
+    /// listing.
     pub fn next_listed(&self, namespace_root: &[u8], prefix: &[u8], after: &[u8]) -> Option<usize> {
-        let mut best: Option<usize> = None;
-        for i in 0..N {
+        // Nothing before `prefix` starts with it, and what does is
+        // together from there on.
+        let place = if super::hash::bytes_cmp(after, prefix) == core::cmp::Ordering::Less {
+            match self.seek(namespace_root, prefix) {
+                Ok(place) | Err(place) => place,
+            }
+        } else {
+            self.above(namespace_root, after)
+        };
+        self.order.get(place).filter(|&i| {
             let s = &self.slots[i];
-            if !s.occupied || s.path_len == 0 || s.root() != namespace_root {
-                continue;
-            }
-            let p = s.path();
-            if !p.starts_with(prefix)
-                || super::hash::bytes_cmp(p, after) != core::cmp::Ordering::Greater
-            {
-                continue;
-            }
-            let better = match best {
-                None => true,
-                Some(b) => {
-                    super::hash::bytes_cmp(p, self.slots[b].path()) == core::cmp::Ordering::Less
-                }
-            };
-            if better {
-                best = Some(i);
-            }
-        }
-        best
+            s.path_len != 0 && s.root() == namespace_root && s.path().starts_with(prefix)
+        })
     }
 }
 

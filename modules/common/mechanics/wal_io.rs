@@ -56,6 +56,10 @@ pub const MAX_WAL_REC: usize = 4096;
 /// the provider's point of view — one write, not two.
 pub const APPEND_SCRATCH: usize = 8 + MAX_WAL_REC;
 
+/// Records one fence covers at most. They share the one frame buffer, so
+/// large ones make a smaller group.
+pub const GROUP_RECORDS: usize = 32;
+
 /// Neither answer is a result yet; see `fs_names::pending`.
 const fn pending(rc: i32) -> bool {
     rc == answer::RETRY || rc == answer::IN_PROGRESS
@@ -80,7 +84,9 @@ pub enum WalAppendError {
     /// A zero-length record. Indistinguishable from padding on
     /// replay, so it is refused rather than written.
     EmptyPayload,
-    /// An append is already staged on this appender.
+    /// No room beside the records already staged. Send those first.
+    Full,
+    /// Records already sent have not been decided.
     Busy,
     /// A partial frame sits at the tail, so this WAL can carry no
     /// further durability claim. Latched until the WAL is re-opened.
@@ -338,9 +344,13 @@ unsafe fn fs_seek(syscalls: &SyscallTable, file: i32, offset: u32) -> i32 {
 // moves a short count or answers `RETRY`, `FSYNC` answers
 // `IN_PROGRESS` until the fence is down. An append that collapses
 // that into a failure turns transient device latency into operation
-// refusal, so the append is a state machine instead: `begin` stages
-// one frame, `poll` drives it, and only `Durable` licenses the caller
-// to mutate state or acknowledge.
+// refusal, so the append is a state machine instead: `stage` gathers
+// records, `start` sends them, `poll` drives them, and only `Durable`
+// licenses the caller to mutate state or acknowledge.
+//
+// A fence costs the device the same however much is behind it, so the
+// records gathered go out as one write under one fence. The caller then
+// takes them back one by one, in order, with `next_record` and `advance`.
 //
 // Two device tiers, selected once per WAL from the provider's `CAPS`
 // bitmap:
@@ -374,12 +384,34 @@ pub enum AppendState {
     Failed(WalAppendError),
 }
 
+/// Where a module's records stand with its log: none are in its hands.
+pub const STAGE_NONE: u8 = 0;
+/// They are on their way to the device.
+pub const STAGE_SENT: u8 = 1;
+/// They are durable, and being applied and answered.
+pub const STAGE_DURABLE: u8 = 2;
+/// The log did not take them, and they are being refused.
+pub const STAGE_FAILED: u8 = 3;
+
+impl AppendState {
+    /// The `STAGE_*` a group that was sent has come to.
+    pub const fn stage(self) -> u8 {
+        match self {
+            AppendState::Pending => STAGE_SENT,
+            AppendState::Durable => STAGE_DURABLE,
+            _ => STAGE_FAILED,
+        }
+    }
+}
+
 const PHASE_IDLE: u8 = 0;
 const PHASE_SEEK: u8 = 1;
 const PHASE_WRITE: u8 = 2;
 const PHASE_SUBMIT: u8 = 3;
 const PHASE_POLL: u8 = 4;
 const PHASE_FSYNC: u8 = 5;
+/// Records are staged and nothing is sent.
+const PHASE_GATHER: u8 = 6;
 
 /// One WAL's append state machine. Owns the frame buffer so the bytes
 /// handed to an async provider stay valid until the fence completes;
@@ -393,8 +425,12 @@ pub struct WalAppender {
     /// note above. Latched; only re-opening the WAL clears it.
     broken: u8,
     caps: u32,
+    /// Records staged.
+    count: u8,
     frame_len: u32,
     written: u32,
+    /// The staged record the caller is at, once the fence has decided.
+    at: u32,
     ticket: [u8; 8],
     frame: [u8; APPEND_SCRATCH],
 }
@@ -406,18 +442,29 @@ impl WalAppender {
             caps_known: 0,
             broken: 0,
             caps: 0,
+            count: 0,
             frame_len: 0,
             written: 0,
+            at: 0,
             ticket: [0u8; 8],
             frame: [0u8; APPEND_SCRATCH],
         }
     }
 
-    /// True while a staged frame is neither durable nor failed. The
+    /// True while records sent are neither durable nor failed. The
     /// caller must not consume new work, reuse the frame buffer, or
     /// acknowledge anything while this holds.
     pub fn busy(&self) -> bool {
-        self.phase != PHASE_IDLE
+        self.phase != PHASE_IDLE && self.phase != PHASE_GATHER
+    }
+
+    /// Records staged and not yet sent.
+    pub fn staged(&self) -> usize {
+        if self.phase == PHASE_GATHER {
+            self.count as usize
+        } else {
+            0
+        }
     }
 
     /// True once a partial frame has been left at the tail. Every
@@ -430,53 +477,88 @@ impl WalAppender {
     pub fn reset(&mut self) {
         self.phase = PHASE_IDLE;
         self.broken = 0;
+        self.count = 0;
         self.frame_len = 0;
         self.written = 0;
+        self.at = 0;
     }
 
-    /// Stage one record. Returns the first `poll` outcome, so a
+    /// Stage one record behind those already staged. `Full` leaves them
+    /// as they are: send them, and stage this one after.
+    pub fn stage(&mut self, payload: &[u8]) -> Result<(), WalAppendError> {
+        if self.broken != 0 {
+            return Err(WalAppendError::Broken);
+        }
+        if self.busy() {
+            return Err(WalAppendError::Busy);
+        }
+        if payload.is_empty() {
+            return Err(WalAppendError::EmptyPayload);
+        }
+        if payload.len() > MAX_WAL_REC {
+            return Err(WalAppendError::PayloadTooLarge);
+        }
+        if self.phase == PHASE_IDLE {
+            self.phase = PHASE_GATHER;
+            self.count = 0;
+            self.frame_len = 0;
+            self.at = 0;
+        }
+        let at = self.frame_len as usize;
+        let end = at + 8 + payload.len();
+        if self.count as usize >= GROUP_RECORDS || end > self.frame.len() {
+            return Err(WalAppendError::Full);
+        }
+        let crc = crc32(payload);
+        self.frame[at..at + 4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        self.frame[at + 4..at + 8].copy_from_slice(&crc.to_le_bytes());
+        self.frame[at + 8..end].copy_from_slice(payload);
+        self.frame_len = end as u32;
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Send what is staged. Returns the first `poll` outcome, so a
     /// provider that completes synchronously needs no second step.
     ///
     /// # Safety
     /// `syscalls` must point at a live `SyscallTable` and `file` at a
     /// WAL opened for writing.
+    pub unsafe fn start(&mut self, syscalls: &SyscallTable, file: i32) -> AppendState {
+        if self.phase == PHASE_GATHER {
+            self.written = 0;
+            self.phase = PHASE_SEEK;
+        }
+        self.poll(syscalls, file)
+    }
+
+    /// Stage one record and send it alone.
+    ///
+    /// # Safety
+    /// Same constraints as `start`.
     pub unsafe fn begin(
         &mut self,
         syscalls: &SyscallTable,
         file: i32,
         payload: &[u8],
     ) -> AppendState {
-        if self.broken != 0 {
-            return AppendState::Failed(WalAppendError::Broken);
-        }
-        if self.phase != PHASE_IDLE {
+        if self.phase == PHASE_GATHER {
             return AppendState::Failed(WalAppendError::Busy);
         }
-        if payload.is_empty() {
-            return AppendState::Failed(WalAppendError::EmptyPayload);
+        match self.stage(payload) {
+            Ok(()) => self.start(syscalls, file),
+            Err(e) => AppendState::Failed(e),
         }
-        if payload.len() > MAX_WAL_REC {
-            return AppendState::Failed(WalAppendError::PayloadTooLarge);
-        }
-        let frame_len = 8 + payload.len();
-        let crc = crc32(payload);
-        self.frame[0..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-        self.frame[4..8].copy_from_slice(&crc.to_le_bytes());
-        self.frame[8..frame_len].copy_from_slice(payload);
-        self.frame_len = frame_len as u32;
-        self.written = 0;
-        self.phase = PHASE_SEEK;
-        self.poll(syscalls, file)
     }
 
-    /// Drive the staged frame one step further.
+    /// Drive what was sent one step further.
     ///
     /// # Safety
-    /// Same constraints as `begin`, with the same `file`.
+    /// Same constraints as `start`, with the same `file`.
     pub unsafe fn poll(&mut self, syscalls: &SyscallTable, file: i32) -> AppendState {
         loop {
             match self.phase {
-                PHASE_IDLE => return AppendState::Idle,
+                PHASE_IDLE | PHASE_GATHER => return AppendState::Idle,
                 PHASE_SEEK => {
                     // FS_SEEK is SEEK_SET-only, so the tail comes from
                     // a stat. Re-stating per append also keeps the WAL
@@ -637,19 +719,31 @@ impl WalAppender {
         self.caps & CAP_FSYNC_ASYNC != 0
     }
 
-    /// The payload of the most recently staged frame. Valid from
-    /// `begin` until the next `begin`, so a caller that stages a
-    /// record and resolves it on a later step needs no copy of its
-    /// own.
-    pub fn payload(&self) -> &[u8] {
-        let end = (self.frame_len as usize).min(self.frame.len());
-        if end < 8 {
-            return &[];
+    /// The next record of a group whose fence has decided, durable or
+    /// failed, until `advance` moves past it. The bytes are good until the
+    /// next `stage`.
+    pub fn next_record(&self) -> Option<&[u8]> {
+        if self.phase != PHASE_IDLE {
+            return None;
         }
-        &self.frame[8..end]
+        let end = self.frame_len as usize;
+        let at = self.at as usize;
+        let len = self.frame.get(at..at + 4)?;
+        if at + 8 > end {
+            return None;
+        }
+        let len = u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize;
+        self.frame.get(at + 8..at + 8 + len)
     }
 
-    /// The frame buffer, lent out while no append is staged — the
+    /// Done with the record `next_record` gives.
+    pub fn advance(&mut self) {
+        if let Some(n) = self.next_record().map(<[u8]>::len) {
+            self.at += 8 + n as u32;
+        }
+    }
+
+    /// The frame buffer, lent out while nothing is staged — the
     /// replay buffer a boot passes `WalReplay::poll`, which needs one
     /// that outlives a step. Empty while an append is staged, since the
     /// staged bytes must stay put until their fence completes.
@@ -657,6 +751,7 @@ impl WalAppender {
         if self.phase != PHASE_IDLE {
             return &mut [];
         }
+        self.frame_len = 0;
         &mut self.frame
     }
 

@@ -912,12 +912,16 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         if s.resp_len != 0 || !s.body_tx.has_room_for_frame() {
             break;
         }
-        let mut buf = [0u8; READ_BUF];
-        let n = (syscalls.channel_read)(s.admin_in_chan, buf.as_mut_ptr(), READ_BUF);
+        // Not cleared: it holds the largest request, and most steps have
+        // none to read.
+        let mut buf = core::mem::MaybeUninit::<[u8; READ_BUF]>::uninit();
+        let at = buf.as_mut_ptr() as *mut u8;
+        let n = (syscalls.channel_read)(s.admin_in_chan, at, READ_BUF);
         if n <= 0 {
             break;
         }
-        let bytes = &buf[..n as usize];
+        // The channel wrote the first `n` bytes.
+        let bytes = core::slice::from_raw_parts(at, (n as usize).min(READ_BUF));
         let op = match super::admin::peek_opcode(bytes) {
             Some(op) => op,
             None => {
@@ -1839,7 +1843,7 @@ unsafe fn raw_forward(s: &mut ModuleState, syscalls: &super::SyscallTable) {
         return;
     }
     let n = if op == super::admin::OP_DELETE_BODY {
-        super::body_wire::encode_delete_req(&mut s.scratch, &key)
+        super::body_wire::encode_delete_req(&mut s.scratch, &key, super::body_wire::DELETE_NOW)
     } else {
         let body: &[u8] = &*(&s.raw.body[..s.raw.body_len as usize] as *const [u8]);
         super::body_wire::encode_put_keyed_req(&mut s.scratch, &key, body)
@@ -2619,7 +2623,8 @@ unsafe fn gc_delete_body(s: &mut ModuleState, syscalls: &super::SyscallTable) {
         gc_keep_current(s, syscalls);
         return;
     }
-    let req_n = match super::body_wire::encode_delete_req(&mut s.scratch, &digest) {
+    let mode = super::body_wire::DELETE_ORPHAN;
+    let req_n = match super::body_wire::encode_delete_req(&mut s.scratch, &digest, mode) {
         Ok(n) => n,
         Err(_) => {
             gc_release_current(s, syscalls);
@@ -2954,6 +2959,9 @@ unsafe fn gc_apply_obj_remove(s: &mut ModuleState, syscalls: &super::SyscallTabl
 unsafe fn gc_apply_delete(s: &mut ModuleState, syscalls: &super::SyscallTable, resp: &[u8]) {
     if resp.first() == Some(&super::body_wire::OP_DELETE) {
         s.gc_deleted = s.gc_deleted.wrapping_add(1);
+    } else if resp == [super::body_wire::OP_NAK, super::body_wire::ERR_UNSETTLED] {
+        // Another node may be about to bind it. A later pass asks again.
+        s.gc_kept = s.gc_kept.wrapping_add(1);
     } else {
         s.apply_errors = s.apply_errors.wrapping_add(1);
     }

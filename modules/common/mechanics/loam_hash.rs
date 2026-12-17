@@ -1,19 +1,10 @@
-// The small pure functions shared by the three state machines and
-// the body store.
+// The small pure functions the state machines and the body store share.
 //
-// `fnv1a64` is the one that matters. It narrows every identity scan
-// in the namespace, object and block surfaces — three files, three
-// byte-identical copies, and a hash function that defines which key
-// a lookup lands on. Two of those copies drifting by one constant
-// would not fail to compile, would not fail a unit test in either
-// file, and would silently split one keyspace into two. It belongs
-// in one place for that reason alone, before any line count.
-//
-// Note what fnv1a64 is NOT: it is not the identity. Every slot type
-// compares full key bytes after the hash matches, because FNV-1a is
-// trivially collidable by construction, and a tenant who names
-// their own keys can collide it deliberately. The hash is a scan
-// filter and nothing more.
+// `fnv1a64` is NOT an identity: it is trivially collidable by
+// construction, and a tenant who names their own keys can collide it
+// deliberately. It names a root's partition and its quota row, and it is a
+// filter in front of a comparison of the bytes; nothing is found by it
+// alone.
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;

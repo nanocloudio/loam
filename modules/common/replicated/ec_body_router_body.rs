@@ -976,12 +976,14 @@ unsafe fn advance_head(s: &mut ModuleState, syscalls: &super::SyscallTable, join
 // ── DELETE ─────────────────────────────────────────────────────────
 
 unsafe fn handle_delete(s: &mut ModuleState, syscalls: &super::SyscallTable, bytes: &[u8]) {
-    if bytes.len() < 1 + super::body_wire::DIGEST_LEN {
+    let Ok((named, mode)) = super::body_wire::decode_delete_req(bytes) else {
         emit_nak(s, s.up_cid, super::body_wire::ERR_BAD_REQ);
         return;
-    }
+    };
+    // Other nodes' routers write to these stores as well.
+    let mode = super::body_wire::delete_shared(mode);
     let mut digest = [0u8; super::body_wire::DIGEST_LEN];
-    digest.copy_from_slice(&bytes[1..1 + super::body_wire::DIGEST_LEN]);
+    digest.copy_from_slice(named);
     let mut targets_buf = [0u8; MAX_FLEET];
     let total = rank_targets(s, &digest, &mut targets_buf);
     if total == 0 {
@@ -1004,16 +1006,8 @@ unsafe fn handle_delete(s: &mut ModuleState, syscalls: &super::SyscallTable, byt
     };
     for (i, &member) in targets_buf[..total].iter().enumerate() {
         let key = super::ec_wire::derive_shard_key(&digest, i as u8);
-        s.scratch[0] = super::body_wire::OP_DELETE;
-        s.scratch[1..1 + super::body_wire::DIGEST_LEN].copy_from_slice(&key);
-        if !dispatch_to_target(
-            s,
-            syscalls,
-            member,
-            join_idx,
-            gen,
-            1 + super::body_wire::DIGEST_LEN,
-        ) {
+        let n = super::body_wire::encode_delete_req(&mut s.scratch, &key, mode).unwrap_or(0);
+        if !dispatch_to_target(s, syscalls, member, join_idx, gen, n) {
             s.joins[join_idx as usize].fail = s.joins[join_idx as usize].fail.wrapping_add(1);
         }
     }
@@ -1617,16 +1611,9 @@ unsafe fn scrub_dispatch_cleanup(s: &mut ModuleState, syscalls: &super::SyscallT
         j.need = 1;
         j.gen
     };
-    s.scratch[0] = super::body_wire::OP_DELETE;
-    s.scratch[1..1 + super::body_wire::DIGEST_LEN].copy_from_slice(&key);
-    if dispatch_to_target(
-        s,
-        syscalls,
-        member,
-        join_idx,
-        gen,
-        1 + super::body_wire::DIGEST_LEN,
-    ) {
+    let mode = super::body_wire::DELETE_NOW;
+    let n = super::body_wire::encode_delete_req(&mut s.scratch, &key, mode).unwrap_or(0);
+    if dispatch_to_target(s, syscalls, member, join_idx, gen, n) {
         s.scrub_cleanups = s.scrub_cleanups.wrapping_add(1);
     } else {
         free_join(s, join_idx);

@@ -297,17 +297,6 @@ pub const OBJECT_SLOTS: usize = if MINIMAL {
     8192
 };
 
-/// Volume slots per `block_allocator` instance. Volumes are
-/// coarse-grained — one per logical disk or image — so the budget
-/// is far smaller than the per-binding and per-object arenas.
-pub const BLOCK_SLOTS: usize = if MINIMAL {
-    8
-} else if CONSTRAINED {
-    64
-} else {
-    1024
-};
-
 /// Extents a `loam_volume` holds at once, staged or clean. Its commits
 /// carry up to this many less two: a commit's map pages (a leaf and the
 /// root) are uploaded whole however few extents it carries, so a larger
@@ -316,9 +305,9 @@ pub const BLOCK_SLOTS: usize = if MINIMAL {
 pub const VOLUME_EXTENT_SLOTS: usize = if MINIMAL { 8 } else { 32 };
 
 /// Body slots per `body_store` instance. The slot table is an index
-/// over the on-disk inventory, not the inventory itself — a cursor-0
-/// SCAN rehydrates it from the root directory — so this bounds
-/// working-set lookup, not how many bodies a node may hold.
+/// over the on-disk inventory, not the inventory itself — a SCAN pages
+/// through the root directory — so this bounds working-set lookup, not
+/// how many bodies a node may hold or a sweep can see.
 pub const BODY_SLOTS: usize = if MINIMAL {
     16
 } else if CONSTRAINED {
@@ -326,6 +315,24 @@ pub const BODY_SLOTS: usize = if MINIMAL {
 } else {
     8192
 };
+
+/// How long a body stays out of reach of other nodes' sweeps after a store
+/// acknowledged a write of it. The node that wrote it binds it in that time,
+/// in milliseconds where the metadata plane answers; past it, the sweep is
+/// free to find it unreferenced.
+pub const BODY_SETTLE_MS: u32 = 120_000;
+
+/// Times of a write a `body_store` remembers for `BODY_SETTLE_MS`, each for
+/// the digests that share its place; a power of two. Two bodies in one place
+/// are both kept until the later has settled, so too few only delays a sweep.
+pub const SETTLE_SLOTS: usize = BODY_SLOTS;
+const _: () = assert!(SETTLE_SLOTS.is_power_of_two() && SETTLE_SLOTS <= 1 << 16);
+
+/// Enumerations of the body root a `body_store` keeps open between SCAN
+/// pages: one for the orphan sweep and one for the scrub. Each holds a
+/// directory open at the `fs` provider, which the constrained profiles have
+/// few of. A third enumeration costs re-reading the directory to its place.
+pub const SCAN_WALKS: usize = if CONSTRAINED { 1 } else { 2 };
 
 // ── Concurrency and step budget ───────────────────────────────────
 //
@@ -352,15 +359,13 @@ pub const BODY_SLOTS: usize = if MINIMAL {
 /// a temp-file handle and an incremental hash, so this is memory and
 /// descriptors, not protocol — and the only in-flight table where
 /// the per-slot cost is large enough for `minimal` to be worth
-/// distinguishing.
+/// distinguishing. Above `minimal` it is one more than the streamed
+/// composed writes the admin plane can hold, so a scrub copying a large
+/// body never costs a client its stream.
 pub const WRITE_SESSIONS: usize = if MINIMAL {
     2
-} else if CONSTRAINED {
-    4
-} else if SERVER {
-    64
 } else {
-    16
+    ADMIN_STREAMED_PUTFILE + 1
 };
 
 /// Longest WAL path a module takes, and the inline buffer each WAL

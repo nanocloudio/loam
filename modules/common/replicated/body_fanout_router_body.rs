@@ -39,7 +39,10 @@
 //          HEAD-probes every digest's ranked replica set, and
 //          re-replicates bodies missing from ranked replicas —
 //          under-replication is found and healed without waiting
-//          for a client read.
+//          for a client read. A body larger than one record is
+//          copied by range from a holder into a streamed write at
+//          the member that lacks it, one body and one request at a
+//          time.
 //
 // Channels: every request and answer, upstream and to members, is a
 // body frame (`body_frame.rs`) carrying a correlation id. Upstream
@@ -75,8 +78,16 @@ const KIND_STREAM_COMMIT: u8 = 7;
 const KIND_STREAM_ABORT: u8 = 8;
 /// An upstream inventory SCAN, answered from one member.
 const KIND_ADMIN_SCAN: u8 = 9;
+/// The scrub's copy of a body larger than one record.
+const KIND_SCRUB_COPY: u8 = 10;
 
-/// Concurrent upstream streams the router can fan out.
+/// `JoinSlot::stream_idx` of a `KIND_STREAM_ABORT` nobody upstream asked for.
+const NO_STREAM: u8 = 0xFF;
+
+/// Oversize bodies the scrub may have queued to copy: every digest of the
+/// one page it probes at a time.
+const COPIES: usize = super::body_wire::MAX_SCAN_DIGESTS;
+
 /// Streamed writes the router fans out at once: one per streamed composed
 /// write the admin plane can hold.
 const ROUTER_STREAMS: usize = super::limits::ADMIN_STREAMED_PUTFILE;
@@ -120,6 +131,11 @@ pub struct JoinSlot {
     pub present_mask: u16, // SCRUB_PROBE: ranked indices that HeadResp'd
     pub repair_count: u8,  // SCRUB_FETCH: members to re-PUT on success
     pub stream_idx: u8,    // KIND_STREAM_*: which RouterStream
+    /// KIND_STREAM_*: that stream's incarnation, so a stage settling after
+    /// its stream failed never touches the one that took its place.
+    pub stream_gen: u16,
+    /// SCRUB_PROBE: the body's size, as a holder gave it.
+    pub size: u64,
     /// The correlation id of the upstream request this join answers.
     pub up_cid: u32,
     pub range_off: u64, // OP_RANGE walk: request offset
@@ -145,7 +161,33 @@ pub struct RouterStream {
     pub in_use: u8,
     pub targets: [u8; MAX_FLEET],
     pub count: u8,
+    pub gen: u16,
     pub member_wid: [u8; MAX_FLEET],
+    /// 1: the member holds a session under `member_wid`. An id it does not
+    /// hold may be another stream's, so only these are ever aborted.
+    pub member_open: [u8; MAX_FLEET],
+}
+
+/// A body larger than one record that some ranked members hold and others
+/// lack.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct BodyCopy {
+    pub in_use: u8,
+    pub holder_count: u8,
+    /// The holder being read; one that fails gives way to the next.
+    pub holder_at: u8,
+    pub missing_count: u8,
+    /// The member being written.
+    pub missing_at: u8,
+    /// Its session.
+    pub wid: u8,
+    pub size: u64,
+    /// Bytes that member has been sent.
+    pub off: u64,
+    pub digest: [u8; super::body_wire::DIGEST_LEN],
+    pub holders: [u8; MAX_FLEET],
+    pub missing: [u8; MAX_FLEET],
 }
 
 #[repr(C)]
@@ -213,6 +255,11 @@ pub struct ModuleState {
     pub scrub_probes: u32,
     pub scrub_fetches: u32,
     pub scrub_fetch_failed: u32,
+    /// Bodies waiting to be copied. No further page is scanned until
+    /// they are done.
+    pub copies: [BodyCopy; COPIES],
+    /// 1: a copy is under way, under its own join.
+    pub copying: u8,
     pub apply_errors: u32,
 }
 
@@ -310,6 +357,8 @@ unsafe fn alloc_join(s: &mut ModuleState) -> Option<u16> {
                 present_mask: 0,
                 repair_count: 0,
                 stream_idx: 0,
+                stream_gen: 0,
+                size: 0,
                 up_cid,
                 range_off: 0,
                 range_len: 0,
@@ -393,10 +442,14 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     if s.scrub_interval != 0
         && s.members.count != 0
         && s.scrub_scan_inflight == 0
+        && !s.copies.iter().any(|c| c.in_use != 0)
         && s.ticks.is_multiple_of(s.scrub_interval)
         && admits(s)
     {
         scrub_kick(s, syscalls);
+    }
+    if s.copying == 0 && admits(s) {
+        scrub_copy_start(s, syscalls);
     }
 
     // ── 4. Drain upstream body requests, fan out / route. ───────
@@ -802,13 +855,13 @@ unsafe fn advance_read(s: &mut ModuleState, syscalls: &super::SyscallTable, join
     reason = "DELETE fans out over the whole ranked replica set by index, so the loop needs no iterator adapter the PIC link cannot resolve"
 )]
 unsafe fn handle_delete(s: &mut ModuleState, syscalls: &super::SyscallTable, bytes: &[u8]) {
-    if bytes.len() < 1 + super::body_wire::DIGEST_LEN {
+    let Ok((digest, mode)) = super::body_wire::decode_delete_req(bytes) else {
         emit_nak(s, s.up_cid, super::body_wire::ERR_BAD_REQ);
         s.apply_errors = s.apply_errors.wrapping_add(1);
         return;
-    }
+    };
     let mut key = [0u8; super::placement::DIGEST_LEN];
-    key.copy_from_slice(&bytes[1..1 + super::body_wire::DIGEST_LEN]);
+    key.copy_from_slice(digest);
     let mut targets_buf = [0u8; MAX_FLEET];
     let chosen = rank_targets(s, &key, &mut targets_buf);
     if chosen == 0 {
@@ -829,12 +882,17 @@ unsafe fn handle_delete(s: &mut ModuleState, syscalls: &super::SyscallTable, byt
         j.op = super::body_wire::OP_DELETE;
         j.need = chosen as u8;
     }
-    // Forward the request bytes verbatim to every ranked replica.
-    s.scratch[..bytes.len()].copy_from_slice(bytes);
+    // To every ranked replica, which other nodes' routers write to as well.
+    let n = super::body_wire::encode_delete_req(
+        &mut s.scratch,
+        &key,
+        super::body_wire::delete_shared(mode),
+    )
+    .unwrap_or(0);
     let gen = s.joins[join_idx as usize].gen;
     for i in 0..chosen {
         let member_id = targets_buf[i];
-        if !dispatch_to_target(s, syscalls, member_id, join_idx, gen, bytes.len()) {
+        if !dispatch_to_target(s, syscalls, member_id, join_idx, gen, n) {
             s.joins[join_idx as usize].fail = s.joins[join_idx as usize].fail.wrapping_add(1);
         }
     }
@@ -893,37 +951,128 @@ unsafe fn free_stream(s: &mut ModuleState, sid: usize) {
     }
 }
 
-/// Best-effort WABORT to every member of a failing stream, then
-/// free it. The caller owns the upstream NAK.
+/// Abort a failing stream at every member that holds a session for it,
+/// then free it. Best-effort: a member not told reaps the session as idle.
+/// The caller owns the upstream NAK.
 unsafe fn abort_stream_members(s: &mut ModuleState, syscalls: &super::SyscallTable, sid: usize) {
     let stream = s.streams[sid];
     for i in 0..stream.count as usize {
-        let member = stream.targets[i];
-        let join_idx = match alloc_join(s) {
-            Some(idx) => idx,
-            None => continue,
-        };
-        let gen = {
-            let j = &mut s.joins[join_idx as usize];
-            j.kind = KIND_STREAM_ABORT;
-            j.op = super::body_wire::OP_WABORT;
-            j.need = 1;
-            j.stream_idx = 0xFF; // fire-and-forget: no upstream reply
-            j.gen
-        };
-        let req_n = match super::body_wire::encode_wabort_req(&mut s.scratch, stream.member_wid[i])
-        {
-            Ok(n) => n,
-            Err(_) => {
-                free_join(s, join_idx);
-                continue;
-            }
-        };
-        if !dispatch_to_target(s, syscalls, member, join_idx, gen, req_n) {
-            free_join(s, join_idx);
+        if stream.member_open[i] != 0 {
+            abort_session(s, syscalls, stream.targets[i], stream.member_wid[i]);
         }
     }
     free_stream(s, sid);
+}
+
+/// Tell `member` to drop its session `wid`; nobody waits for the answer.
+unsafe fn abort_session(s: &mut ModuleState, syscalls: &super::SyscallTable, member: u8, wid: u8) {
+    let Some(join_idx) = alloc_join(s) else {
+        return;
+    };
+    let gen = {
+        let j = &mut s.joins[join_idx as usize];
+        j.kind = KIND_STREAM_ABORT;
+        j.op = super::body_wire::OP_WABORT;
+        j.need = 1;
+        j.stream_idx = NO_STREAM;
+        j.gen
+    };
+    let sent = match super::body_wire::encode_wabort_req(&mut s.scratch, wid) {
+        Ok(n) => dispatch_to_target(s, syscalls, member, join_idx, gen, n),
+        Err(_) => false,
+    };
+    if !sent {
+        free_join(s, join_idx);
+    }
+}
+
+/// Note one member's answer to a stream stage.
+unsafe fn stream_answer(
+    s: &mut ModuleState,
+    join_idx: u16,
+    from_target: u8,
+    succeeded: bool,
+    nak_errno: u8,
+    resp: &[u8],
+) {
+    let j = s.joins[join_idx as usize];
+    // A member whose deadline passed is quiet, and may hold its session
+    // yet; one that refused has dropped it.
+    let quiet = s.members.is_quiet(from_target);
+    if let Some(st) = s.streams.get_mut(j.stream_idx as usize) {
+        if st.gen == j.stream_gen {
+            for r in 0..st.count as usize {
+                if st.targets[r] != from_target {
+                    continue;
+                }
+                if succeeded && j.kind == KIND_STREAM_OPEN {
+                    st.member_wid[r] = super::body_wire::decode_wopen_resp(resp).unwrap_or(0);
+                    st.member_open[r] = 1;
+                } else if (succeeded && j.kind == KIND_STREAM_COMMIT) || (!succeeded && !quiet) {
+                    st.member_open[r] = 0;
+                }
+            }
+        }
+    }
+    let j = &mut s.joins[join_idx as usize];
+    if !succeeded {
+        j.fail = j.fail.wrapping_add(1);
+        j.last_errno = nak_errno;
+        return;
+    }
+    j.ack = j.ack.wrapping_add(1);
+    if j.kind == KIND_STREAM_COMMIT && j.digest_set == 0 {
+        if let Ok(d) = super::body_wire::decode_wcommit_resp(resp) {
+            j.digest.copy_from_slice(d);
+            j.digest_set = 1;
+        }
+    }
+}
+
+/// Finish a stream stage once every member has answered it. A stage waits
+/// for all of them even after one refused, so a session a member opened
+/// late is known about and aborted.
+///
+/// A failed commit may leave some members holding the body: unreferenced,
+/// since the writer hears a NAK, and reconciled by scrub and the orphan
+/// sweep.
+unsafe fn stream_settle(s: &mut ModuleState, syscalls: &super::SyscallTable, join_idx: u16) {
+    let j = s.joins[join_idx as usize];
+    if j.ack.wrapping_add(j.fail) < j.need {
+        return;
+    }
+    free_join(s, join_idx);
+    let sid = j.stream_idx as usize;
+    let live = s.streams.get(sid).is_some_and(|st| st.gen == j.stream_gen);
+    if j.fail > 0 || !live {
+        if live {
+            abort_stream_members(s, syscalls, sid);
+        }
+        emit_nak(
+            s,
+            j.up_cid,
+            if j.last_errno == 0 {
+                super::body_wire::ERR_IO
+            } else {
+                j.last_errno
+            },
+        );
+        s.upstream_naked = s.upstream_naked.wrapping_add(1);
+        return;
+    }
+    let mut out = [0u8; 1 + super::body_wire::DIGEST_LEN];
+    let n = if j.kind == KIND_STREAM_OPEN {
+        super::body_wire::encode_wopen_resp(&mut out, sid as u8)
+    } else if j.kind == KIND_STREAM_APPEND {
+        super::body_wire::encode_wappend_resp(&mut out, sid as u8)
+    } else {
+        free_stream(s, sid);
+        super::body_wire::encode_wcommit_resp(&mut out, &j.digest)
+    };
+    if let Ok(n) = n {
+        emit(s, j.up_cid, out.get(..n).unwrap_or(&[]));
+    }
+    s.upstream_acked = s.upstream_acked.wrapping_add(1);
 }
 
 /// WOPEN: rank the replica set for the DECLARED digest (that is
@@ -960,9 +1109,12 @@ unsafe fn handle_stream_open(s: &mut ModuleState, syscalls: &super::SyscallTable
         let st = &mut s.streams[sid];
         st.in_use = 1;
         st.count = chosen as u8;
+        st.gen = st.gen.wrapping_add(1);
         st.targets[..chosen].copy_from_slice(&targets_buf[..chosen]);
         st.member_wid = [0u8; MAX_FLEET];
+        st.member_open = [0u8; MAX_FLEET];
     }
+    let stream_gen = s.streams[sid].gen;
     let join_idx = match alloc_join(s) {
         Some(i) => i,
         None => {
@@ -979,6 +1131,7 @@ unsafe fn handle_stream_open(s: &mut ModuleState, syscalls: &super::SyscallTable
         j.target_count = chosen as u8;
         j.targets[..chosen].copy_from_slice(&targets_buf[..chosen]);
         j.stream_idx = sid as u8;
+        j.stream_gen = stream_gen;
         j.gen
     };
     let req_n = match super::body_wire::encode_wopen_req(&mut s.scratch, &digest, total_len) {
@@ -996,12 +1149,7 @@ unsafe fn handle_stream_open(s: &mut ModuleState, syscalls: &super::SyscallTable
             s.joins[join_idx as usize].fail = s.joins[join_idx as usize].fail.wrapping_add(1);
         }
     }
-    let j = s.joins[join_idx as usize];
-    if j.fail > 0 {
-        free_join(s, join_idx);
-        abort_stream_members(s, syscalls, sid);
-        emit_nak(s, s.up_cid, super::body_wire::ERR_IO);
-    }
+    stream_settle(s, syscalls, join_idx);
 }
 
 /// WAPPEND: forward the chunk to every member under its wid.
@@ -1032,6 +1180,7 @@ unsafe fn handle_stream_append(s: &mut ModuleState, syscalls: &super::SyscallTab
         j.op = super::body_wire::OP_WAPPEND;
         j.need = stream.count;
         j.stream_idx = sid as u8;
+        j.stream_gen = stream.gen;
         j.gen
     };
     // Re-frame per member: same chunk, that member's wid. The
@@ -1045,12 +1194,7 @@ unsafe fn handle_stream_append(s: &mut ModuleState, syscalls: &super::SyscallTab
             s.joins[join_idx as usize].fail = s.joins[join_idx as usize].fail.wrapping_add(1);
         }
     }
-    let j = s.joins[join_idx as usize];
-    if j.fail > 0 {
-        free_join(s, join_idx);
-        abort_stream_members(s, syscalls, sid);
-        emit_nak(s, s.up_cid, super::body_wire::ERR_IO);
-    }
+    stream_settle(s, syscalls, join_idx);
 }
 
 /// WCOMMIT / WABORT: forward to every member.
@@ -1091,6 +1235,7 @@ unsafe fn handle_stream_ctl(
         j.op = op;
         j.need = stream.count;
         j.stream_idx = sid as u8;
+        j.stream_gen = stream.gen;
         j.gen
     };
     for i in 0..stream.count as usize {
@@ -1100,12 +1245,12 @@ unsafe fn handle_stream_ctl(
             s.joins[join_idx as usize].fail = s.joins[join_idx as usize].fail.wrapping_add(1);
         }
     }
+    if kind == KIND_STREAM_COMMIT {
+        stream_settle(s, syscalls, join_idx);
+        return;
+    }
     let j = s.joins[join_idx as usize];
-    if j.fail > 0 && kind == KIND_STREAM_COMMIT {
-        free_join(s, join_idx);
-        abort_stream_members(s, syscalls, sid);
-        emit_nak(s, s.up_cid, super::body_wire::ERR_IO);
-    } else if j.fail == j.need {
+    if j.fail == j.need {
         // Abort with every dispatch failed: nothing to wait for.
         free_join(s, join_idx);
         free_stream(s, sid);
@@ -1164,6 +1309,10 @@ unsafe fn apply_join_response(
         return;
     }
     if j_kind == KIND_SCRUB_PROBE {
+        let size = super::body_wire::decode_head_resp(resp).unwrap_or(0);
+        if succeeded {
+            s.joins[join_idx as usize].size = size;
+        }
         scrub_apply_probe(s, syscalls, join_idx, from_target, succeeded, nak_errno);
         return;
     }
@@ -1181,88 +1330,15 @@ unsafe fn apply_join_response(
         return;
     }
 
+    if j_kind == KIND_SCRUB_COPY {
+        scrub_copy_answer(s, syscalls, join_idx, succeeded, resp);
+        return;
+    }
+
     // ── Chunked-stream joins ────────────────────────────────────
-    if j_kind == KIND_STREAM_OPEN {
-        let sid = s.joins[join_idx as usize].stream_idx as usize;
-        if succeeded {
-            // Record which wid THIS member assigned.
-            let wid = super::body_wire::decode_wopen_resp(resp).unwrap_or(0);
-            let j = s.joins[join_idx as usize];
-            for r in 0..j.target_count as usize {
-                if j.targets[r] == from_target && sid < ROUTER_STREAMS {
-                    s.streams[sid].member_wid[r] = wid;
-                    break;
-                }
-            }
-            s.joins[join_idx as usize].ack = s.joins[join_idx as usize].ack.wrapping_add(1);
-            let j = s.joins[join_idx as usize];
-            if j.ack == j.need {
-                free_join(s, join_idx);
-                let mut out = [0u8; 2];
-                if super::body_wire::encode_wopen_resp(&mut out, sid as u8).is_ok() {
-                    emit(s, up_cid, &out[..2]);
-                }
-                s.upstream_acked = s.upstream_acked.wrapping_add(1);
-            }
-        } else {
-            free_join(s, join_idx);
-            abort_stream_members(s, syscalls, sid);
-            emit_nak(s, up_cid, nak_errno);
-            s.upstream_naked = s.upstream_naked.wrapping_add(1);
-        }
-        return;
-    }
-    if j_kind == KIND_STREAM_APPEND {
-        let sid = s.joins[join_idx as usize].stream_idx as usize;
-        if succeeded {
-            s.joins[join_idx as usize].ack = s.joins[join_idx as usize].ack.wrapping_add(1);
-            let j = s.joins[join_idx as usize];
-            if j.ack == j.need {
-                free_join(s, join_idx);
-                let mut out = [0u8; 2];
-                if super::body_wire::encode_wappend_resp(&mut out, sid as u8).is_ok() {
-                    emit(s, up_cid, &out[..2]);
-                }
-                s.upstream_acked = s.upstream_acked.wrapping_add(1);
-            }
-        } else {
-            free_join(s, join_idx);
-            abort_stream_members(s, syscalls, sid);
-            emit_nak(s, up_cid, nak_errno);
-            s.upstream_naked = s.upstream_naked.wrapping_add(1);
-        }
-        return;
-    }
-    if j_kind == KIND_STREAM_COMMIT {
-        let sid = s.joins[join_idx as usize].stream_idx as usize;
-        if succeeded {
-            if s.joins[join_idx as usize].digest_set == 0 {
-                if let Ok(d) = super::body_wire::decode_wcommit_resp(resp) {
-                    s.joins[join_idx as usize].digest.copy_from_slice(d);
-                    s.joins[join_idx as usize].digest_set = 1;
-                }
-            }
-            s.joins[join_idx as usize].ack = s.joins[join_idx as usize].ack.wrapping_add(1);
-            let j = s.joins[join_idx as usize];
-            if j.ack == j.need {
-                free_join(s, join_idx);
-                free_stream(s, sid);
-                let mut out = [0u8; 1 + super::body_wire::DIGEST_LEN];
-                if super::body_wire::encode_wcommit_resp(&mut out, &j.digest).is_ok() {
-                    emit(s, up_cid, &out);
-                }
-                s.upstream_acked = s.upstream_acked.wrapping_add(1);
-            }
-        } else {
-            // Some members may have already committed — their blobs
-            // are unreferenced (writer hears a NAK) and scrub/GC
-            // reconciles. Nothing partial is ever *served*: reads
-            // resolve by digest, and the digest was never returned.
-            free_join(s, join_idx);
-            abort_stream_members(s, syscalls, sid);
-            emit_nak(s, up_cid, nak_errno);
-            s.upstream_naked = s.upstream_naked.wrapping_add(1);
-        }
+    if j_kind == KIND_STREAM_OPEN || j_kind == KIND_STREAM_APPEND || j_kind == KIND_STREAM_COMMIT {
+        stream_answer(s, join_idx, from_target, succeeded, nak_errno, resp);
+        stream_settle(s, syscalls, join_idx);
         return;
     }
     if j_kind == KIND_STREAM_ABORT {
@@ -1272,7 +1348,7 @@ unsafe fn apply_join_response(
         let sid = j.stream_idx;
         if done {
             free_join(s, join_idx);
-            if sid != 0xFF {
+            if sid != NO_STREAM {
                 free_stream(s, sid as usize);
                 let mut out = [0u8; 1];
                 if super::body_wire::encode_wabort_resp(&mut out).is_ok() {
@@ -1482,12 +1558,8 @@ unsafe fn spawn_repair_puts(
 // on a member that left the fleet still get probed and repaired
 // onto the current fleet.
 //
-// Coverage note: body_store's slot table is rehydrated lazily
-// after a restart, so a freshly-rebooted member reports only what
-// this boot has touched. Scrub still converges because every
-// member is scanned — a digest is probed as long as ANY member
-// remembers it. A disk-inventory (READDIR-backed) scan is the
-// remaining gap for an all-members-rebooted-at-once fleet.
+// A member's inventory is its directory, so a body is found by the
+// member that has it whether or not that member was restarted since.
 
 /// Answer an upstream inventory SCAN from one fleet member.
 ///
@@ -1702,7 +1774,23 @@ unsafe fn scrub_apply_probe(
         // to copy from), or failures were transient (non-NOT_FOUND).
         return;
     }
-    scrub_spawn_fetch(s, syscalls, &j);
+    if j.size > super::body_wire::MAX_BODY as u64 {
+        scrub_queue_copy(s, &j);
+    } else {
+        scrub_spawn_fetch(s, syscalls, &j);
+    }
+}
+
+/// The probe's replicas in `mask`, in rank order.
+fn ranked_in(probe: &JoinSlot, mask: u16, out: &mut [u8; MAX_FLEET]) -> u8 {
+    let mut n = 0usize;
+    for i in 0..(probe.target_count as usize).min(MAX_FLEET) {
+        if mask & (1u16 << i) != 0 {
+            out[n] = probe.targets[i];
+            n += 1;
+        }
+    }
+    n as u8
 }
 
 /// GET the body from a holder (walking the present replicas), then
@@ -1724,25 +1812,212 @@ unsafe fn scrub_spawn_fetch(s: &mut ModuleState, syscalls: &super::SyscallTable,
         // Carried onward: the repair at the end of this chain is
         // where it decides between PUT and PUT_KEYED.
         j.keyed = probe.keyed;
-        let mut cnt = 0usize;
-        for i in 0..probe.target_count {
-            if probe.present_mask & (1u16 << i) != 0 {
-                j.targets[cnt] = probe.targets[i as usize];
-                cnt += 1;
-            }
-        }
-        j.target_count = cnt as u8;
-        let mut rc = 0usize;
-        for i in 0..probe.target_count {
-            if probe.not_found_mask & (1u16 << i) != 0 {
-                j.repair_targets[rc] = probe.targets[i as usize];
-                rc += 1;
-            }
-        }
-        j.repair_count = rc as u8;
+        j.target_count = ranked_in(probe, probe.present_mask, &mut j.targets);
+        j.repair_count = ranked_in(probe, probe.not_found_mask, &mut j.repair_targets);
     }
     s.scrub_fetches = s.scrub_fetches.wrapping_add(1);
     advance_read(s, syscalls, join_idx);
+}
+
+// ── Copying a body larger than one record ──────────────────────────
+//
+// For each member that lacks it: open a streamed write there for the
+// body's digest, read the body range by range from a holder, append each
+// range, commit. The store verifies the digest at the commit, so a holder
+// with bad bytes costs a retry from the next holder, never a bad copy.
+// One request is outstanding at a time, under one join held throughout.
+
+/// Queue the copy a probe found due. A full queue leaves it to the next
+/// pass.
+unsafe fn scrub_queue_copy(s: &mut ModuleState, probe: &JoinSlot) {
+    for c in s.copies.iter_mut() {
+        if c.in_use == 0 {
+            c.in_use = 1;
+            c.digest = probe.digest;
+            c.size = probe.size;
+            c.off = 0;
+            c.holder_at = 0;
+            c.missing_at = 0;
+            c.holder_count = ranked_in(probe, probe.present_mask, &mut c.holders);
+            c.missing_count = ranked_in(probe, probe.not_found_mask, &mut c.missing);
+            return;
+        }
+    }
+}
+
+/// Take up the next queued copy, if any.
+unsafe fn scrub_copy_start(s: &mut ModuleState, syscalls: &super::SyscallTable) {
+    let Some(i) = s.copies.iter().position(|c| c.in_use != 0) else {
+        return;
+    };
+    let Some(join_idx) = alloc_join(s) else {
+        return;
+    };
+    let j = &mut s.joins[join_idx as usize];
+    j.kind = KIND_SCRUB_COPY;
+    j.need = 1;
+    j.stream_idx = i as u8;
+    s.copying = 1;
+    s.scrub_fetches = s.scrub_fetches.wrapping_add(1);
+    scrub_copy_open(s, syscalls, join_idx);
+}
+
+/// Send the copy's next request, `n` bytes of `scratch`, to `member`.
+unsafe fn scrub_copy_send(
+    s: &mut ModuleState,
+    syscalls: &super::SyscallTable,
+    join_idx: u16,
+    member: u8,
+    op: u8,
+    n: Result<usize, super::body_wire::WireError>,
+) -> bool {
+    let j = &mut s.joins[join_idx as usize];
+    j.op = op;
+    let gen = j.gen;
+    match n {
+        Ok(n) => dispatch_to_target(s, syscalls, member, join_idx, gen, n),
+        Err(_) => false,
+    }
+}
+
+/// Open a write at the member due next, passing over any that cannot be
+/// asked. The copy ends when none is left.
+unsafe fn scrub_copy_open(s: &mut ModuleState, syscalls: &super::SyscallTable, join_idx: u16) {
+    let i = s.joins[join_idx as usize].stream_idx as usize;
+    loop {
+        let c = s.copies[i];
+        if c.missing_at >= c.missing_count {
+            s.copies[i].in_use = 0;
+            s.copying = 0;
+            free_join(s, join_idx);
+            return;
+        }
+        s.copies[i].off = 0;
+        s.repairs_started = s.repairs_started.wrapping_add(1);
+        let n = super::body_wire::encode_wopen_req(&mut s.scratch, &c.digest, c.size);
+        let member = c.missing[c.missing_at as usize];
+        if scrub_copy_send(s, syscalls, join_idx, member, super::body_wire::OP_WOPEN, n) {
+            return;
+        }
+        scrub_copy_pass(s, i);
+    }
+}
+
+/// Give up on the member being written; the next pass finds it again.
+unsafe fn scrub_copy_pass(s: &mut ModuleState, i: usize) {
+    s.copies[i].missing_at = s.copies[i].missing_at.wrapping_add(1);
+    s.repairs_failed = s.repairs_failed.wrapping_add(1);
+}
+
+/// Read the next range, from the first holder that can be asked. With no
+/// holder left the copy fails.
+unsafe fn scrub_copy_read(s: &mut ModuleState, syscalls: &super::SyscallTable, join_idx: u16) {
+    let i = s.joins[join_idx as usize].stream_idx as usize;
+    loop {
+        let c = s.copies[i];
+        if c.holder_at >= c.holder_count {
+            abort_session(s, syscalls, c.missing[c.missing_at as usize], c.wid);
+            s.repairs_failed = s.repairs_failed.wrapping_add(1);
+            s.scrub_fetch_failed = s.scrub_fetch_failed.wrapping_add(1);
+            s.copies[i].in_use = 0;
+            s.copying = 0;
+            free_join(s, join_idx);
+            return;
+        }
+        let want = (c.size - c.off).min(super::body_wire::MAX_BODY as u64) as u32;
+        let n = super::body_wire::encode_range_req(&mut s.scratch, &c.digest, c.off, want);
+        let member = c.holders[c.holder_at as usize];
+        if scrub_copy_send(s, syscalls, join_idx, member, super::body_wire::OP_RANGE, n) {
+            return;
+        }
+        s.copies[i].holder_at = c.holder_at.wrapping_add(1);
+    }
+}
+
+/// Act on the answer to the copy's one outstanding request.
+unsafe fn scrub_copy_answer(
+    s: &mut ModuleState,
+    syscalls: &super::SyscallTable,
+    join_idx: u16,
+    succeeded: bool,
+    resp: &[u8],
+) {
+    let j = s.joins[join_idx as usize];
+    let i = j.stream_idx as usize;
+    let c = s.copies[i];
+    let member = c.missing[c.missing_at as usize];
+    match j.op {
+        super::body_wire::OP_WOPEN => match super::body_wire::decode_wopen_resp(resp) {
+            Ok(wid) if succeeded => {
+                s.copies[i].wid = wid;
+                scrub_copy_read(s, syscalls, join_idx);
+            }
+            _ => {
+                scrub_copy_pass(s, i);
+                scrub_copy_open(s, syscalls, join_idx);
+            }
+        },
+        super::body_wire::OP_RANGE => {
+            let bytes = if succeeded {
+                super::body_wire::decode_range_resp(resp).unwrap_or(&[])
+            } else {
+                &[]
+            };
+            if bytes.is_empty() || bytes.len() as u64 > c.size - c.off {
+                s.copies[i].holder_at = c.holder_at.wrapping_add(1);
+                scrub_copy_read(s, syscalls, join_idx);
+                return;
+            }
+            let n = super::body_wire::encode_wappend_req(&mut s.scratch, c.wid, bytes);
+            s.copies[i].off = c.off + bytes.len() as u64;
+            if !scrub_copy_send(
+                s,
+                syscalls,
+                join_idx,
+                member,
+                super::body_wire::OP_WAPPEND,
+                n,
+            ) {
+                scrub_copy_pass(s, i);
+                scrub_copy_open(s, syscalls, join_idx);
+            }
+        }
+        super::body_wire::OP_WAPPEND if succeeded && c.off < c.size => {
+            scrub_copy_read(s, syscalls, join_idx);
+        }
+        super::body_wire::OP_WAPPEND if succeeded => {
+            let n = super::body_wire::encode_wcommit_req(&mut s.scratch, c.wid);
+            if !scrub_copy_send(
+                s,
+                syscalls,
+                join_idx,
+                member,
+                super::body_wire::OP_WCOMMIT,
+                n,
+            ) {
+                scrub_copy_pass(s, i);
+                scrub_copy_open(s, syscalls, join_idx);
+            }
+        }
+        super::body_wire::OP_WCOMMIT if succeeded => {
+            s.repairs_ok = s.repairs_ok.wrapping_add(1);
+            s.copies[i].missing_at = c.missing_at.wrapping_add(1);
+            scrub_copy_open(s, syscalls, join_idx);
+        }
+        super::body_wire::OP_WCOMMIT if c.holder_at + 1 < c.holder_count => {
+            // The bytes did not hash to the body's name, or the member
+            // could not publish them: once more from the next holder.
+            s.repairs_failed = s.repairs_failed.wrapping_add(1);
+            s.copies[i].holder_at = c.holder_at.wrapping_add(1);
+            scrub_copy_open(s, syscalls, join_idx);
+        }
+        _ => {
+            // Refused, the session is gone with it; unanswered, the
+            // member reaps it as idle.
+            scrub_copy_pass(s, i);
+            scrub_copy_open(s, syscalls, join_idx);
+        }
+    }
 }
 
 unsafe fn emit_nak(s: &mut ModuleState, cid: u32, errno: u8) {

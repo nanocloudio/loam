@@ -37,11 +37,17 @@ Two rules follow, and every metadata module holds them:
 A storage provider over a real device answers `answer::RETRY` for work it
 has accepted but not finished. A module that treated that as failure
 would convert ordinary device latency into operation refusal, so the
-append is a state machine rather than a call: one record is staged,
-driven across as many steps as the device needs, and only a completed
-fence licenses the mutation and the acknowledgement. While a record is
-staged the module consumes no further work, so nothing overtakes it
-and nothing is acknowledged ahead of it.
+append is a state machine rather than a call: what a step takes is
+staged, driven across as many steps as the device needs, and only a
+completed fence licenses the mutations and the acknowledgements. While
+records are with the device the module consumes no further work, so
+nothing overtakes them and nothing is acknowledged ahead of them.
+
+A fence costs the device the same however many records are behind it, so
+the records a step takes go out as one write under one fence, up to
+`GROUP_RECORDS` of them. They are then applied and answered one by one, in
+the order they came. A read queued behind a write waits for it, and sees
+it. A fence that fails refuses every record behind it.
 
 The machine selects its tier from the provider's capability bitmap:
 the pipelined asynchronous write plus fence-ticket tier where the
@@ -63,7 +69,8 @@ record appended after them would be acknowledged and then never replayed.
 Each module that keeps a log therefore truncates it to the end of its last
 whole record after replaying it, and takes no request until that is done.
 
-One append is in flight at a time, so a power cut tears at most one frame.
+One write is in flight at a time, one frame holding a group of records, so
+a power cut tears at most one frame.
 If more than one frame's worth of bytes follows the last whole record, the
 log is damaged in the middle and acknowledged records lie beyond the
 damage. The module then leaves the file alone and refuses to start, with
@@ -160,6 +167,12 @@ records its digest and size, and a namespace binding points a path at
 that descriptor. The orchestration between them lives in the router's
 memory and does not survive a restart.
 
+<p align="center">
+  <img src="diagrams/composed-write.svg"
+       alt="PUT_FILE stores the body, then the descriptor, then binds the path. Nothing is reachable before the bind. A crash earlier leaves a staging file, an orphan body, or a body and an unbound descriptor, each cleared by a sweep. A crash after the bind leaves the whole write."
+       width="920">
+</p>
+
 **The contract is idempotent retry, unreachable intermediate state,
 and conservative reclamation — not coordinator replay.** A crash
 abandons the composed operation; the client retries it whole, and each
@@ -249,6 +262,16 @@ deposed — its commit is refused `LEASE_LOST` — so what it wrote is
 ordinary garbage, and a writer that crashed mid-flush keeps the sweep
 away only until its lease lapses. The stamp is in the record, so
 replay ends the same flushes.
+
+The reservation fences binds, and a write that finds its body already
+stored relies on it before it has a bind to fence. On one node the sweep
+sees every write the router has under way, and keeps what one of them
+names. A store behind a fan-out or erasure-coding router takes writes from
+other nodes' routers too, which no one sweep can see. There the store
+decides: it refuses a sweep's delete of a body it acknowledged a write of
+in the last `BODY_SETTLE_MS` (two minutes), and after a restart, of any
+body for that long. The time is the store's own clock's, so no two clocks
+have to agree. A bind that takes longer than that to commit is not covered.
 
 Ordering is explicit. The descriptor is deleted before the body,
 because the descriptor is the half a binding would reach. Neither

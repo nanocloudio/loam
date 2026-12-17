@@ -3,13 +3,12 @@
 // the host test harness (tests/pic_object.rs).
 //
 // Mirrors the structure of `namespace_pic_body.rs`: log-then-arena
-// for every successful apply when a WAL is configured. The PIC
-// arena holds a 64-slot hash-keyed object table; full descriptors
-// stay on the WAL.
+// for every successful apply when a WAL is configured. The records a
+// step takes share one fence. The arena is in object-id order
+// (`slot_order.rs`).
 
 // Arena cap = total live object descriptors per PIC instance after
 // WAL replay. See `namespace_pic_body.rs` for the rationale.
-// ModuleState size: ObjectSlot(~48B) × 256 + 4 KiB scratch ≈ 16 KiB.
 // Capacity profile — see namespace_pic_body.rs.
 use fluxor_rt::StepReturn;
 
@@ -57,9 +56,9 @@ pub struct ModuleState {
     /// answers `answer::RETRY` costs a later step rather than an operation
     /// refusal.
     pub appender: super::wal::WalAppender,
-    /// A record has left `requests` and is staged for durability. It
-    /// is not applied, acked, or discarded until the append resolves,
-    /// and no other work is consumed meanwhile.
+    /// Records have left `requests` for the log (`wal::STAGE_*`). None is
+    /// applied, acked or discarded until their fence decides, and no
+    /// other work is consumed meanwhile.
     pub wal_staged: u8,
     pub wal_path: [u8; WAL_PATH_BUF],
     pub wal_path_len: u16,
@@ -325,50 +324,44 @@ unsafe fn init_state(
     0
 }
 
-/// Staged-record buffer. Sized by what the appender can hold, NOT by
-/// `READ_BUF` — that is the channel-read chunk size, and a record
-/// reassembled across chunks is legitimately larger. Undersizing here
-/// refuses a record the WAL already made durable, so the requester is
-/// told it failed and replay applies it anyway.
-const STAGED_REC: usize = super::wal::MAX_WAL_REC;
-
-/// Resolve the record a staged append took off `requests`. `durable`
-/// licenses the arena mutation and the success ack; without it the
-/// record is refused, because a refusal the requester can see is the
-/// only honest answer to a durability failure.
-unsafe fn resolve_staged(s: &mut ModuleState, syscalls: &super::SyscallTable, durable: bool) {
-    s.wal_staged = 0;
-    let mut payload = [0u8; STAGED_REC];
-    let n = s.appender.payload().len();
-    let ok = durable && n != 0 && n <= payload.len();
-    if ok {
-        payload[..n].copy_from_slice(s.appender.payload());
+/// Resolve the records a fence has decided, in order, one answer each.
+/// Durability licenses the arena mutation and the success ack; without it
+/// a record is refused, because a refusal the requester can see is the
+/// only honest answer to a durability failure. False while the answer
+/// channel is not taking one.
+unsafe fn resolve_staged(s: &mut ModuleState, syscalls: &super::SyscallTable) -> bool {
+    loop {
+        let Some(record) = s.appender.next_record() else {
+            s.wal_staged = super::wal::STAGE_NONE;
+            return true;
+        };
+        if s.reply.owed() {
+            return false;
+        }
+        // The frame buffer is not written until every record in it is
+        // resolved.
+        let record = &*(record as *const [u8]);
+        let outcome = match super::wire::peek_opcode(record) {
+            Some(op) if s.wal_staged == super::wal::STAGE_DURABLE => {
+                apply_to_arena(&mut s.objects, record).map(|_| op)
+            }
+            _ => Err(ApplyFault::Rejected),
+        };
+        let ack_byte = match outcome {
+            Ok(op) => {
+                s.ops_applied = s.ops_applied.wrapping_add(1);
+                op
+            }
+            Err(fault) => {
+                s.apply_errors = s.apply_errors.wrapping_add(1);
+                reply_for(fault)
+            }
+        };
+        let _ = s
+            .reply
+            .send(syscalls.channel_write, s.out_chan, &[ack_byte]);
+        s.appender.advance();
     }
-    let op = if ok {
-        super::wire::peek_opcode(&payload[..n])
-    } else {
-        None
-    };
-    let outcome = match (op, ok) {
-        (Some(op), true) => match apply_to_arena(&mut s.objects, &payload[..n]) {
-            Ok(_) => Ok(op),
-            Err(fault) => Err(fault),
-        },
-        _ => Err(ApplyFault::Rejected),
-    };
-    let ack_byte = match outcome {
-        Ok(op) => {
-            s.ops_applied = s.ops_applied.wrapping_add(1);
-            op
-        }
-        Err(fault) => {
-            s.apply_errors = s.apply_errors.wrapping_add(1);
-            reply_for(fault)
-        }
-    };
-    let _ = s
-        .reply
-        .send(syscalls.channel_write, s.out_chan, &[ack_byte]);
 }
 
 /// The one-byte answer a fault produces on `responses`.
@@ -414,15 +407,17 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         return StepReturn::Continue;
     }
 
-    // A staged append owns the step until it resolves: the record it
-    // describes has left `requests` and no other work may overtake
-    // it, reuse the frame buffer, or acknowledge ahead of it.
-    if s.wal_staged != 0 {
-        match s.appender.poll(syscalls, s.wal_file) {
-            super::wal::AppendState::Pending => return StepReturn::Continue,
-            super::wal::AppendState::Durable => resolve_staged(s, syscalls, true),
-            _ => resolve_staged(s, syscalls, false),
+    // Records in the log's hands own the step until they resolve: they
+    // have left `requests`, and no other work may overtake them, reuse
+    // the frame buffer, or acknowledge ahead of them.
+    if s.wal_staged == super::wal::STAGE_SENT {
+        s.wal_staged = s.appender.poll(syscalls, s.wal_file).stage();
+        if s.wal_staged == super::wal::STAGE_SENT {
+            return StepReturn::Continue;
         }
+    }
+    if s.wal_staged != super::wal::STAGE_NONE && !resolve_staged(s, syscalls) {
+        return StepReturn::Continue;
     }
 
     // `requests` is a byte stream. Refill a reassembly buffer, then
@@ -464,6 +459,10 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
             // byte to resync — a byte stream offers no frame to skip
             // to, and silence would leave the producer waiting.
             Err(_) => {
+                if s.appender.staged() != 0 {
+                    // Answered after those ahead of it.
+                    break;
+                }
                 s.apply_errors = s.apply_errors.wrapping_add(1);
                 if s.req_resyncing == 0 {
                     s.req_resyncing = 1;
@@ -479,6 +478,17 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         let bytes = &s.req_asm[req_off..req_off + rec_len] as *const [u8];
         let bytes = &*bytes;
         req_off += rec_len;
+
+        // A mutation waits for the log with those ahead of it; anything
+        // else is answered now, so only once none is ahead.
+        let mutates = matches!(
+            super::wire::peek_opcode(bytes),
+            Some(super::wire::OP_OBJ_PUT | super::wire::OP_OBJ_UPDATE | super::wire::OP_OBJ_REMOVE)
+        );
+        if !mutates && s.appender.staged() != 0 {
+            req_off -= rec_len;
+            break;
+        }
 
         let op = match super::wire::peek_opcode(bytes) {
             Some(
@@ -520,18 +530,16 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
             continue;
         }
 
-        // Durability first: the append is staged, not completed here.
-        // A device that has accepted the frame but not finished it
-        // leaves the record staged and the step returns; the arena
-        // and the ack wait for the fence.
+        // Durability first: the record joins the group this step sends,
+        // and the arena and the ack wait for its fence.
         if s.wal_file >= 0 {
-            match s.appender.begin(syscalls, s.wal_file, bytes) {
-                super::wal::AppendState::Durable => {}
-                super::wal::AppendState::Pending => {
-                    s.wal_staged = 1;
+            match s.appender.stage(bytes) {
+                Ok(()) => continue,
+                Err(_) if s.appender.staged() != 0 => {
+                    req_off -= rec_len;
                     break;
                 }
-                _ => {
+                Err(_) => {
                     s.apply_errors = s.apply_errors.wrapping_add(1);
                     let nak = [0xFFu8];
                     let _ = s.reply.send(syscalls.channel_write, s.out_chan, &nak);
@@ -564,6 +572,12 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
             i += 1;
         }
         s.req_asm_len = remaining;
+    }
+    if s.appender.staged() != 0 {
+        s.wal_staged = s.appender.start(syscalls, s.wal_file).stage();
+        if s.wal_staged != super::wal::STAGE_SENT {
+            resolve_staged(s, syscalls);
+        }
     }
     StepReturn::Continue
 }

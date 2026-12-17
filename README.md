@@ -143,24 +143,18 @@ arena sizing, snapshots, erasure coding, and block volumes.
 | `admin_gate` | — (internal) | The admin plane's session layer: TLS and in-graph sessions, capabilities presented and verified against the mesh roots, every request admitted by scope and permission |
 | `admin_router` | — (internal) | The admin op surface; demuxes the file and body lifecycle and runs the orphan-body GC |
 | `object_index` | — (internal) | Object descriptors — OBJ_PUT / UPDATE / REMOVE / GET, WAL-backed. Declares no surface: descriptors are not object bytes |
-| `block_allocator` | — (internal) | Block volume metadata, WAL-backed. Declares no surface: volume accounting is not a block device; a volume's bytes are `loam_volume`'s |
 | `raft_metadata_client` | — (internal) | Proposes metadata decisions through a replica group; single and replicated modes |
 | `clustor_bridge` | — (internal) | Carries loam decision records across the replica group's channel envelope |
 | `body_store` | — (internal) | Content-addressed blobs on disk, with streamed writes and keyed EC shards |
 | `placement_router` | — (internal) | Fleet membership; broadcasts a FleetEpoch snapshot on every change |
 | `body_fanout_router` | — (internal) | Replicated bodies, local or on other nodes: all-must-succeed PUT, ranked GET/HEAD fallback with read repair, full-set DELETE, background scrub |
 | `ec_body_router` | — (internal) | Erasure-coded bodies: k+m Reed-Solomon shards, reconstructing GET, scrub with re-placement and repair |
-| `block_log` | — (internal) | Channel-fronted append-only log over the fluxor `fs` contract |
 | `loam_cli` | — (applet) | The operator applet `fluxor exec loam` runs |
 | `loam_load_gen` | — (probe) | Offers Propose records at a controlled rate, reporting offered against emitted |
 | `loam_throughput_counter` | — (probe) | Counts resolved operations per window, committed split from refused |
 | `metadata_e2e_probe` | — (probe) | Single-shot metadata round trip |
 | `namespace_e2e_probe` | — (probe) | BIND, RENAME and DELETE through the contract, then a read of what each other node wrote |
 | `body_e2e_probe` | — (probe) | Single-shot body round trip |
-
-`telemetry_agg` is a reserved name carrying the stub step body — it
-holds its place in a graph and does nothing else, pending the
-metrics and readiness surface.
 
 ## Authority
 
@@ -176,6 +170,12 @@ raw keyed body plane `Admin`. A refusal is answered `FORBIDDEN` in
 the request's own shape.
 
 ## Replication
+
+<p align="center">
+  <img src="docs/diagrams/two-planes.svg"
+       alt="The metadata plane, namespace_router and object_index, names each body by its digest. The namespace is replicated through a clustor group. The body plane, a body router over body_store members on this and other nodes, stays outside every Raft log."
+       width="920">
+</p>
 
 The metadata plane binds through clustor: `raft_metadata_client` in
 replicated mode proposes through `clustor_bridge` into a replica

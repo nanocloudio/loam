@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="430" viewBox="0 0 920 430"
+     role="img" aria-labelledby="t d"
+     font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">Two ways to place a body</title>
+  <desc id="d">PLACEMENT_ROUTER broadcasts the fleet, FleetEpoch, to both routers; each ranks the members for a digest by itself. Left, BODY_FANOUT_ROUTER with two replicas: the whole body goes to the members ranked 1 and 2, all of which must store it before the write is acknowledged; the member ranked 3 is not chosen; a read asks them in rank order. Right, EC_BODY_ROUTER with k = 2 data and m = 1 parity shards: shard i goes to the member ranked i, under a key derived from the digest and i; any k shards rebuild the body.</desc>
+  <style>
+    /* Diagram palette. Every diagram paints its own white background (.bg), so it reads the same
+       on any page and in any viewer. Text is one neutral ink; each box's border is a deeper shade
+       of its own fill; colour otherwise lives in fills, lines and marks. */
+
+    .bg    { fill: #ffffff; }
+
+    /* Text */
+    .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+    .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #1f2328; }
+    .band, .lab, .labr { font-size: 11px; letter-spacing: 2.2px; }
+    .band  { text-anchor: middle; }
+    .lab   { text-anchor: start; }
+    .labr  { text-anchor: end; }
+    .name, .corename { font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .head, .headl, .headr { font-size: 12.5px; font-weight: 600; }
+    .head  { text-anchor: middle; }
+    .headl { text-anchor: start; }
+    .headr { text-anchor: end; font-weight: 400; }
+    .sub   { font-size: 11.5px; text-anchor: middle; }
+    .note  { font-size: 12px; text-anchor: middle; }
+    .cell  { font-size: 12.5px; text-anchor: middle; }
+    .key, .keyr { font-size: 12px; }
+    .key   { text-anchor: start; }
+    .keyr  { text-anchor: end; }
+    .tag, .tagl { font-size: 11px; }
+    .tag   { text-anchor: middle; }
+    .tagl  { text-anchor: start; }
+    .chip  { font-size: 10.5px; font-weight: 600; letter-spacing: 1px; text-anchor: middle; }
+    .btn, .btnl { font-size: 12.5px; font-weight: 600; text-anchor: middle; }
+    .targets { font-size: 12px; text-anchor: middle; }
+    .mono, .targets { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    /* Primary: neutrals and the accent */
+    .box   { fill: #ffffff; stroke: #8c959f; }
+    .core  { fill: #eaf5ff; stroke: #54aeff; }
+    .frame { fill: none; stroke: #1f2328; stroke-width: 1.4; }
+    .plat  { fill: none; stroke: #1f2328; stroke-dasharray: 4 3; }
+    .wire  { fill: none; stroke: #6e7781; stroke-width: 1.4; }
+    .live  { fill: none; stroke: #0969da; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .fail  { fill: none; stroke: #6e7781; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .rule  { fill: none; stroke: #d1d9e0; }
+    .lead  { fill: none; stroke: #afb8c1; }
+    .gut   { fill: #8c959f; }
+    .add   { fill: #eaeef2; }
+    .dot   { fill: #8c959f; }
+    .dotl  { fill: #0969da; }
+    .ring  { fill: none; stroke: #6e7781; stroke-width: 1.2; }
+    .arrow { fill: #6e7781; }
+    .arrowl { fill: #0969da; }
+
+    /* Secondary: hues for colour-coding categories. -box is a tinted fill with a matching edge;
+       -soft is a paler box that nests inside its -box; -line is a stroke, combined with .wire,
+       .live or .frame; -mark fills dots, gutters and arrowheads. */
+    .teal-box   { fill: #d3f0e9; stroke: #4ac2ae; } .teal-soft   { fill: #f3fbf9; stroke: #4ac2ae; } .teal-line   { stroke: #13897b; } .teal-mark   { fill: #13897b; }
+    .green-box  { fill: #d7f2de; stroke: #4ac26b; } .green-soft  { fill: #f4fbf6; stroke: #4ac26b; } .green-line  { stroke: #1a7f37; } .green-mark  { fill: #1a7f37; }
+    .amber-box  { fill: #fbefc0; stroke: #d4a72c; } .amber-soft  { fill: #fefbec; stroke: #d4a72c; } .amber-line  { stroke: #9a6700; } .amber-mark  { fill: #9a6700; }
+    .orange-box { fill: #fbe4d2; stroke: #fb8f44; } .orange-soft { fill: #fef8f2; stroke: #fb8f44; } .orange-line { stroke: #bc4c00; } .orange-mark { fill: #bc4c00; }
+    .red-box    { fill: #fbdcda; stroke: #ff8182; } .red-soft    { fill: #fef6f5; stroke: #ff8182; } .red-line    { stroke: #cf222e; } .red-mark    { fill: #cf222e; }
+    .pink-box   { fill: #f9dcec; stroke: #ff80c8; } .pink-soft   { fill: #fef6fa; stroke: #ff80c8; } .pink-line   { stroke: #bf3989; } .pink-mark   { fill: #bf3989; }
+    .purple-box { fill: #e9e0fb; stroke: #c297ff; } .purple-soft { fill: #f9f6fe; stroke: #c297ff; } .purple-line { stroke: #8250df; } .purple-mark { fill: #8250df; }
+
+    /* High contrast: darker ink, edges and lines; fills unchanged. */
+    @media (prefers-contrast: more) {
+      .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+      .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #000000; }
+      .box, .core, .frame, .plat, .wire, .fail, .ring, .lead,
+      .teal-box, .green-box, .amber-box, .orange-box, .red-box, .pink-box, .purple-box,
+      .teal-soft, .green-soft, .amber-soft, .orange-soft, .red-soft, .pink-soft, .purple-soft { stroke: #24292f; }
+      .live  { stroke: #023b95; }
+      .rule  { stroke: #59636e; }
+      .gut, .dot, .arrow { fill: #24292f; }
+      .dotl, .arrowl { fill: #023b95; }
+    }
+  </style>
+  <rect class="bg" width="100%" height="100%"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="al" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowl" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="as" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+  </defs>
+  <rect class="box" x="40" y="40" width="840" height="52" rx="6"/>
+  <text class="name" x="460" y="63.5">PLACEMENT_ROUTER</text>
+  <text class="sub" x="460" y="81.5">broadcasts the fleet · each router ranks its members for a digest by itself</text>
+  <rect class="frame" x="40" y="132" width="400" height="240" rx="12"/>
+  <text class="band" x="240" y="158">REPLICATED · 2 COPIES</text>
+  <rect class="core" x="60" y="176" width="360" height="58" rx="6"/>
+  <text class="corename" x="240" y="202.5">BODY_FANOUT_ROUTER</text>
+  <text class="sub" x="240" y="220.5">all must store it; a read asks in rank order</text>
+  <path class="live" d="M240 92 L240 132" marker-end="url(#al)"/>
+  <rect class="teal-box" x="60" y="294" width="112" height="58" rx="6"/>
+  <text class="name" x="116" y="320.5">MEMBER</text>
+  <text class="sub" x="116" y="338.5">whole body</text>
+  <path class="wire" d="M116 234 L116 294" marker-end="url(#a)" marker-start="url(#as)"/>
+  <text class="tagl" x="122" y="270">rank 1</text>
+  <rect class="teal-box" x="184" y="294" width="112" height="58" rx="6"/>
+  <text class="name" x="240" y="320.5">MEMBER</text>
+  <text class="sub" x="240" y="338.5">whole body</text>
+  <path class="wire" d="M240 234 L240 294" marker-end="url(#a)" marker-start="url(#as)"/>
+  <text class="tagl" x="246" y="270">rank 2</text>
+  <rect class="box" x="308" y="294" width="112" height="58" rx="6"/>
+  <text class="name" x="364" y="320.5">MEMBER</text>
+  <text class="sub" x="364" y="338.5">not chosen</text>
+  <text class="tagl" x="370" y="270">rank 3</text>
+  <rect class="frame" x="480" y="132" width="400" height="240" rx="12"/>
+  <text class="band" x="680" y="158">ERASURE-CODED · K = 2, M = 1</text>
+  <rect class="core" x="500" y="176" width="360" height="58" rx="6"/>
+  <text class="corename" x="680" y="202.5">EC_BODY_ROUTER</text>
+  <text class="sub" x="680" y="220.5">any k shards rebuild the body</text>
+  <path class="live" d="M680 92 L680 132" marker-end="url(#al)"/>
+  <rect class="teal-box" x="500" y="294" width="112" height="58" rx="6"/>
+  <text class="name" x="556" y="320.5">MEMBER</text>
+  <text class="sub" x="556" y="338.5">data shard 0</text>
+  <path class="wire" d="M556 234 L556 294" marker-end="url(#a)" marker-start="url(#as)"/>
+  <text class="tagl" x="562" y="270">rank 1</text>
+  <rect class="teal-box" x="624" y="294" width="112" height="58" rx="6"/>
+  <text class="name" x="680" y="320.5">MEMBER</text>
+  <text class="sub" x="680" y="338.5">data shard 1</text>
+  <path class="wire" d="M680 234 L680 294" marker-end="url(#a)" marker-start="url(#as)"/>
+  <text class="tagl" x="686" y="270">rank 2</text>
+  <rect class="purple-box" x="748" y="294" width="112" height="58" rx="6"/>
+  <text class="name" x="804" y="320.5">MEMBER</text>
+  <text class="sub" x="804" y="338.5">parity shard 2</text>
+  <path class="wire" d="M804 234 L804 294" marker-end="url(#a)" marker-start="url(#as)"/>
+  <text class="tagl" x="810" y="270">rank 3</text>
+  <text class="tagl" x="248" y="117">FleetEpoch</text>
+  <text class="tagl" x="688" y="117">FleetEpoch</text>
+  <text class="note" x="460" y="404">A member is a body_store in the graph, or one on another node through remote_channel over mutual TLS.</text>
+</svg>

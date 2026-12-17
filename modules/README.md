@@ -31,13 +31,11 @@ Slot counts below are the bare-metal profile; see
 | `object_provider` | `storage.object` | [`common/mechanics/object_provider_body.rs`](common/mechanics/object_provider_body.rs); objects named `bucket/key` as files under namespace root `bucket`. Exports `module_provider_dispatch`: `PRESENT` relays a caller's capability to `admin_gate` on a session of its own, so one caller's scopes never reach another's; reads answer `RETRY` and writes `IN_PROGRESS` until the admin plane decides; a streamed upload spools under `spool_dir` and goes in as one `PUT_FILE` stream. wave's `s3_serve` speaks S3 in front of it |
 | `loam_volume` | `storage.block` | [`common/replicated/loam_volume_body.rs`](common/replicated/loam_volume_body.rs); one Loam volume as a block device, reached over the admin wire (`admin_in` / `admin_out`): an in-graph link to `admin_gate`, or a client-mode `tls` to a node, after presenting the capabilities in its `capability` file. Holds the volume's writer lease and renews it from a third of its TTL on, beside whatever it is waiting for, reads through the committed extent map, stages writes, and completes `FLUSH` / `FUA` / `PREFLUSH` after the fenced commit, with `RevisionMonotone` at the new revision. `EXEC` completes in-call when nothing must be fetched or committed and answers `RETRY` otherwise; `SUBMIT` / `REAP` carry the rest. A refused commit, a lost lease or a silent node closes the device |
 
-`object_index` (whole-set arena, 256 object slots) and
-`block_allocator` (64 volume slots) are WAL-backed and reachable by
-their ports, but declare NO canonical surface. Neither could honour
-one: `storage.object` is whole-blob byte access and descriptors are
-not object bytes; `storage.block` is raw block I/O and volume
-accounting is not a block device. Each `manifest.toml` records that
-in place, next to the claim it declines to make.
+`object_index` (whole-set arena, 256 object slots) is WAL-backed and
+reachable by its ports, but declares NO canonical surface:
+`storage.object` is whole-blob byte access, and descriptors are not
+object bytes. Its `manifest.toml` records that in place, next to the
+claim it declines to make.
 
 ### Internal (no public surface)
 
@@ -48,12 +46,10 @@ in place, next to the claim it declines to make.
 | `admin_gate` | The admin plane's session layer, in front of `admin_router`: sessions from a server `tls`'s clear side (each bound to its peer certificate) and from in-graph links. A session presents capabilities with `MSG_CAP_PRESENT`, verified against the `mesh_roots` it is configured with; every request is then admitted by what it touches — a `/`-terminated prefix of `root/path`, or the body plane — and the permission it needs, or answered `FORBIDDEN`. A stream belongs to the session that opened it, and a lease's holder is bound to the session's identity |
 | `admin_router` | The admin op surface: bind, file and body ops, plus orphan-body GC |
 | `body_store` | Content-addressed blob store with streamed writes and keyed EC shards |
-| `block_log` | Append/replay log body — durability as a channel rather than as a syscall |
 | `ec_body_router` | Erasure-coded fan-out, reconstructing reads, scrub with re-placement |
 | `placement_router` | Owns fleet membership + broadcasts a FleetEpoch snapshot on every change; consumers cache and compute placement locally via [`common/replicated/loam_placement.rs`](common/replicated/loam_placement.rs) |
 | `body_fanout_router` | Sits between `admin_router` and the `body_store` fleet; all-must-succeed PUT, ranked GET/HEAD fallback with read repair, full-set DELETE, background scrub. A member is a local `body_store` or one on another node, reached through `remote_channel` over mutual TLS; a member that misses an answer's deadline is read last until it answers again |
 | `loam_cli` | The operator applet, run by `fluxor exec loam -- …`: files, volumes, snapshots and export over the admin wire, through a client-mode `tls` to a node |
-| `telemetry_agg` | An 11-line shim over `stub_body.rs`'s ping/noop/ticks protocol, and the one reserved name in the roster. It is held rather than dropped because the job behind it — metrics, health and readiness — is one a sustained soak cannot run without, so the name will be filled rather than retired. No other placeholder is kept: a reserved name is a cost paid by every reader, the roster, the docs and the tier guard |
 
 ### Replication topology
 
@@ -66,6 +62,12 @@ and compute per-object targets locally via
 `loam_placement::pick_targets` — rendezvous hashing over the
 object key. No per-PUT RPC into the router; placement is a pure
 function of the cached snapshot + content digest.
+
+<p align="center">
+  <img src="../docs/diagrams/body-routers.svg"
+       alt="placement_router broadcasts the fleet to both body routers. body_fanout_router writes the whole body to each of the top-ranked members. ec_body_router writes one shard to each ranked member, k data and m parity, and any k of them rebuild the body."
+       width="920">
+</p>
 
 `body_fanout_router` semantics: all-must-succeed PUT (any
 replica NAK fails the upstream PUT). GET/HEAD try the rendezvous
@@ -103,11 +105,22 @@ failure. Reads of large bodies use stateless `OP_RANGE`
 replica set with the same fallback as GET. Sessions abandoned
 mid-stream are reaped and their temp files unlinked.
 
-A cursor-0 `OP_SCAN` makes body_store sweep its root dir
-(FS_OPENDIR + FS_READDIR) and rehydrate slot-table entries for
-every on-disk body it doesn't know about (size via FS_OPEN +
-FS_STAT — no body reads), so scan is authoritative for the disk
-inventory even right after a whole-fleet restart.
+`OP_SCAN` pages through body_store's root directory
+(FS_OPENDIR + FS_READDIR): every body in it is listed, whatever its
+size, however many there are, and whether or not this boot has
+touched it. A body the slot table lacks is probed for its size
+(FS_OPEN + FS_STAT — no body reads) and takes a free slot if there
+is one.
+
+The scrub in `body_fanout_router` walks those pages member by member
+and re-replicates what a ranked member lacks: a body of one record by
+GET and PUT, a larger one by range from a holder into a streamed write
+at the member that lacks it.
+
+A DELETE says who asks (`DELETE_*`). One from an orphan sweep, once a
+fan-out or erasure-coding router has passed it on, is refused
+`ERR_UNSETTLED` for `BODY_SETTLE_MS` after the body was last written,
+because other nodes write to the same stores.
 
 `ec_body_router` is the erasure-coding sibling: a body with
 digest D is split into k data + m parity shards (systematic
@@ -167,10 +180,15 @@ byte slice on `module_new`. When set:
    the `fs` contract) → mutate the arena → ack.
 3. Empty `params` keeps the channel-only mode (no durability).
 
-The WAL format is `[len: u32 LE][crc32: u32 LE][payload]` per
-record, where the payload is the binary wire format the PIC already
-speaks on its `requests` channel. CRC + length-prefix make replay
-torn-tail tolerant: a partial trailing record is dropped on open.
+<p align="center">
+  <img src="../docs/diagrams/wal-record.svg"
+       alt="A log is a run of records with no header or index. A record is len, a u32 at byte 0, crc32, a u32 at byte 4, and a payload of 1 to 4096 bytes at byte 8. Up to 32 records share one write and one fence. A torn tail is cut at boot."
+       width="920">
+</p>
+
+Integers are little-endian. The payload is the binary wire format the
+PIC already speaks on its `requests` channel. CRC + length-prefix make
+replay torn-tail tolerant: a partial trailing record is dropped on open.
 
 Shared primitives live in
 [`common/mechanics/wal_io.rs`](common/mechanics/wal_io.rs); each
@@ -213,11 +231,11 @@ whether its cap is a ceiling:
   to evict against — and on `minimal`, where the tier is compiled
   out — the arena IS the set and a bind past it is refused, which is
   the behaviour the composed-node e2e exercises under overload.
-- **Object descriptors and block volumes** — WHOLE-SET arenas. Every
+- **Object descriptors** — a WHOLE-SET arena. Every
   live record is resident, so the cap is a true ceiling and a record
   past it is refused.
-- **Body slots** — an index over the on-disk inventory, rehydrated
-  from the root directory by a cursor-0 `OP_SCAN`. It bounds
+- **Body slots** — an index over the on-disk inventory, which an
+  `OP_SCAN` lists from the root directory itself. It bounds
   working-set lookup, not bodies held.
 
 Caps are per capacity profile. Each module builds one `[[variant]]`
@@ -268,6 +286,12 @@ compaction interleaved, then restarts onto snapshot + tail. It is a
 no-op on `minimal`, where the tier is compiled out and a full arena
 is an honest refusal.
 
+<p align="center">
+  <img src="../docs/diagrams/namespace-compaction.svg"
+       alt="The merge reads the arena and snapshot generation g in key order and writes generation g + 1 to the other file. Once that is durable the log is rotated: the new log opens with the leases and whatever the new generation does not cover."
+       width="920">
+</p>
+
 OP_REFERENCED — the orphan GC's question — is CURSOR-PAGED so it
 stays bounded per step at snapshot scale: page 0 checks the
 arena, every page scans a bounded window (128 records) of the
@@ -292,19 +316,21 @@ the GC checks is unchanged across the walk.
 A block volume is a copy-on-write map of content-addressed extent
 bodies (`common/mechanics/loam_volume_map_wire.rs`):
 
-    root  [LVMR][volume_id:16][size:u64][extent_size:u32][depth:u8][0:u8]
-          [count:u16][digest:32 × count]
-    leaf  [LVML][first_index:u64][count:u16][digest:32 × count]
+<p align="center">
+  <img src="../docs/diagrams/volume-map.svg"
+       alt="The volume's path is bound to a root page's digest. The root page lists leaf pages and each leaf lists up to 1024 extents; at depth 1 the root lists the extents itself. A flush writes the changed extent, its leaf and a new root, then moves the binding. Below the tree, the byte layouts of the two pages."
+       width="920">
+</p>
 
-`P = 1024` digests per page. Depth 1 when the volume has at most `P`
-extents (the root lists extents), depth 2 up to `P²` (the root lists
-leaves); larger is refused at creation — 32 GiB at 32 KiB extents,
-60 GiB at the 60 KiB extent ceiling. The zero digest is "never
-written" and reads as zeros, so neither an all-zero extent nor an
-all-zero leaf is stored. Decoding is strict (the count must be
-exactly what the geometry needs, the depth the smallest that covers
-it) and uses no runtime division, because `admin_router` decodes
-pages inside the GC.
+All integers are little-endian. `P = 1024` digests per page. Depth 1
+when the volume has at most `P` extents (the root lists extents),
+depth 2 up to `P²` (the root lists leaves); larger is refused at
+creation — 32 GiB at 32 KiB extents, 60 GiB at the 60 KiB extent
+ceiling. The zero digest is "never written" and reads as zeros, so
+neither an all-zero extent nor an all-zero leaf is stored. Decoding is
+strict (the count must be exactly what the geometry needs, the depth
+the smallest that covers it) and uses no runtime division, because
+`admin_router` decodes pages inside the GC.
 
 The volume's path is bound to the root digest as a `KIND_VOLUME`
 binding. `loam_volume`, the volume's one writer, holds its lease,

@@ -65,12 +65,9 @@ and handles are reclaimed at once.
 
 Every other module is internal by omission.
 
-Two nearby modules deliberately claim NOTHING. `object_index`
-holds descriptors, so it cannot answer `storage.object`, which is
-whole-blob byte access — it has no bytes to return.
-`block_allocator` does volume accounting, so it cannot answer
-`storage.block`, which is raw block I/O — in loam that is
-`loam_volume`, which serves a volume's bytes. Either claim would be one nothing could
+`object_index` deliberately claims NOTHING. It holds descriptors, so
+it cannot answer `storage.object`, which is whole-blob byte access —
+it has no bytes to return. The claim would be one nothing could
 honour, and by-contract resolution is precisely the mechanism that
 would route a real consumer to it. The `storage.object` surface is a
 composition — descriptors here, bytes from the body plane — which
@@ -100,7 +97,7 @@ rather than replicated, which it is not.
 
 The body plane and the admin front door are internal throughout —
 `body_store`, `body_fanout_router`, `ec_body_router`,
-`clustor_bridge`, `admin_router`, `block_log` and the probes
+`clustor_bridge`, `admin_router` and the probes
 advertise nothing. Of the three public modules, `namespace_router`
 is the one fluxor's loader registers as a provider: it exports
 `module_provides_contract` and `module_provider_dispatch`, so a

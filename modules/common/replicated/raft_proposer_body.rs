@@ -1,8 +1,7 @@
 // Shared step-body implementation for `raft_metadata_client`.
 //
 // Acts as the proposer-side adapter between the public-surface
-// PICs (`namespace_router`, `object_index`, `block_allocator`)
-// and a Clustor replica group. Two modes:
+// PICs (`namespace_router`, `object_index`) and a Clustor replica group. Two modes:
 //
 //   MODE_SINGLE_REPLICA (default; a single device with no Clustor
 //      peer): every Propose is durably logged, then echoed back as a
@@ -938,31 +937,33 @@ unsafe fn admit_proposal(s: &mut ModuleState, p: &super::wire::DecodedPropose<'_
     s.proposed = s.proposed.wrapping_add(1);
 }
 
-/// Resolve the proposal a staged append took off `metadata_ops`.
-/// `durable` licenses admission; without it the proposal is aborted,
-/// because a refusal the producer can see is the only honest answer to
-/// a durability failure.
-unsafe fn resolve_staged(s: &mut ModuleState, durable: bool) {
-    s.wal_staged = 0;
-    // Copy the staged frame out first: everything below borrows the
-    // local, so admitting or aborting can take `s` mutably.
-    let mut record = [0u8; READ_BUF];
-    let n = s.appender.payload().len();
-    if n == 0 || n > record.len() {
-        s.apply_errors = s.apply_errors.wrapping_add(1);
-        return;
+/// Resolve the proposals a fence has decided, in order. Durability
+/// licenses admission; without it a proposal is aborted, because a refusal
+/// the producer can see is the only honest answer to a durability failure.
+/// A refusal needs `metadata_results` to carry it, so this stops, to go on
+/// later, while that channel owes anything.
+unsafe fn resolve_staged(s: &mut ModuleState, syscalls: &super::SyscallTable) {
+    loop {
+        let Some(record) = s.appender.next_record() else {
+            s.wal_staged = super::wal::STAGE_NONE;
+            return;
+        };
+        // The frame buffer is not written until every record in it is
+        // resolved.
+        let record = &*(record as *const [u8]);
+        if !flush_results(s, syscalls) {
+            return;
+        }
+        match super::wire::decode_propose(record) {
+            Ok(p) if s.wal_staged == super::wal::STAGE_DURABLE => admit_proposal(s, &p),
+            Ok(p) => {
+                s.apply_errors = s.apply_errors.wrapping_add(1);
+                emit_aborted_for(s, p.correlation_id);
+            }
+            Err(_) => s.apply_errors = s.apply_errors.wrapping_add(1),
+        }
+        s.appender.advance();
     }
-    record[..n].copy_from_slice(s.appender.payload());
-    let Ok(p) = super::wire::decode_propose(&record[..n]) else {
-        s.apply_errors = s.apply_errors.wrapping_add(1);
-        return;
-    };
-    if !durable {
-        s.apply_errors = s.apply_errors.wrapping_add(1);
-        emit_aborted_for(s, p.correlation_id);
-        return;
-    }
-    admit_proposal(s, &p);
 }
 
 /// Pass the group's stream on: every record, in order, as it came, but
@@ -1129,17 +1130,14 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     // but never the other way round.
     pass_commits(s, syscalls);
 
-    // A staged append holds intake until it resolves: the proposal it
-    // describes has left `metadata_ops` and no other may overtake it,
-    // reuse the frame buffer, or be admitted ahead of it. A refusal
-    // needs `metadata_results` to carry it, so it resolves only when
-    // that channel owes nothing.
-    if s.wal_staged != 0 && flush_results(s, syscalls) {
-        match s.appender.poll(syscalls, s.wal_file) {
-            super::wal::AppendState::Pending => {}
-            super::wal::AppendState::Durable => resolve_staged(s, true),
-            _ => resolve_staged(s, false),
-        }
+    // Proposals in the log's hands hold intake until they resolve: they
+    // have left `metadata_ops` and no other may overtake them, reuse the
+    // frame buffer, or be admitted ahead of them.
+    if s.wal_staged == super::wal::STAGE_SENT {
+        s.wal_staged = s.appender.poll(syscalls, s.wal_file).stage();
+    }
+    if s.wal_staged > super::wal::STAGE_SENT {
+        resolve_staged(s, syscalls);
     }
     let intake = s.wal_staged == 0 && !s.rotator.busy() && draw_nonce(s, syscalls);
 
@@ -1200,6 +1198,13 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
 
         let origin = decoded.correlation_id;
 
+        // A refusal is told after the proposals ahead of it resolve.
+        let refused = decoded.partition >= s.partitions || s.wal_unavailable != 0;
+        if refused && s.appender.staged() != 0 {
+            ops_off -= rec_len;
+            break;
+        }
+
         // No log of the group's takes it.
         if decoded.partition >= s.partitions {
             s.apply_errors = s.apply_errors.wrapping_add(1);
@@ -1219,20 +1224,17 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
             continue;
         }
 
-        // Durability first: log the proposal before doing anything
-        // else. The append is staged, not completed here — a device
-        // that has accepted the frame but not finished it leaves the
-        // proposal staged and the step returns. If the append fails
-        // the proposal has not been accepted, and the producer is
-        // told so.
+        // Durability first: the proposal joins the group this step logs,
+        // and is admitted once their fence is down. One the log does not
+        // take has not been accepted, and the producer is told so.
         if s.wal_file >= 0 {
-            match s.appender.begin(syscalls, s.wal_file, bytes) {
-                super::wal::AppendState::Durable => {}
-                super::wal::AppendState::Pending => {
-                    s.wal_staged = 1;
+            match s.appender.stage(bytes) {
+                Ok(()) => continue,
+                Err(_) if s.appender.staged() != 0 => {
+                    ops_off -= rec_len;
                     break;
                 }
-                _ => {
+                Err(_) => {
                     s.apply_errors = s.apply_errors.wrapping_add(1);
                     emit_aborted_for(s, origin);
                     handled = handled.wrapping_add(1);
@@ -1254,6 +1256,12 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
             i += 1;
         }
         s.ops_asm_len = remaining;
+    }
+    if s.appender.staged() != 0 {
+        s.wal_staged = s.appender.start(syscalls, s.wal_file).stage();
+        if s.wal_staged != super::wal::STAGE_SENT {
+            resolve_staged(s, syscalls);
+        }
     }
 
     // ── 2. Send what is pending on its way, then this start's boot
