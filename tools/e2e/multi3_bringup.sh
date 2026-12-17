@@ -197,6 +197,11 @@ for i in 0 1 2; do
 done
 until_true "$WAIT_SECS" agreed || fail "the replicas stand at different positions"
 echo "[bringup] replicas agree: p0 at $(ns_field "${LOG[0]}" 0 i), p1 at $(ns_field "${LOG[0]}" 1 i)"
+for i in 0 1 2; do
+  q=$(last_field "${LOG[$i]}" bridge q)
+  [ "$q" -eq 2 ] || fail "node $i proves its commits under a quorum of $q, not 2 of 3 voters"
+done
+echo "[bringup] every node's commits are proved under 2 of 3 voters"
 until_true 10 trimmed || fail "a partition's log was not imaged and trimmed"
 echo "[bringup] both partitions imaged and trimmed on every node"
 

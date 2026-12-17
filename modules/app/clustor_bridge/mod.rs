@@ -38,6 +38,8 @@ pub mod chan_seam;
 pub mod committed_core;
 #[path = "../../../target/fluxor/clustor-common/replica_facade.rs"]
 pub mod replica_facade;
+#[path = "../../../target/fluxor/clustor-common/types.rs"]
+pub mod types;
 #[path = "../../../target/fluxor/clustor-common/wire.rs"]
 pub mod wire;
 #[path = "../../../target/fluxor/clustor-common/wire_channels.rs"]
@@ -51,10 +53,7 @@ use body::ModuleState;
 fluxor_rt::define_params! {
     ModuleState;
 
-    1, witness_quorum, u8, 1
-        => |s, d, len| { s.witness_quorum = p_u8(d, len, 1, 1); };
-
-    2, group_id, str, 0
+    1, group_id, str, 0
         => |s, d, len| { s.group_id = p_group_id(d, len); };
 }
 
@@ -108,6 +107,7 @@ pub unsafe extern "C" fn module_new(
         s.entries_in = dev_channel_port(sys, 0, 1);
         s.snapshot_ctl_in = dev_channel_port(sys, 0, 2);
         s.parts_in = dev_channel_port(sys, 0, 3);
+        s.leader_state_in = dev_channel_port(sys, 0, 4);
         s.commits_out = out_chan;
         s.clustor_out = dev_channel_port(sys, 1, 1);
         s.snapshot_export_out = dev_channel_port(sys, 1, 2);
@@ -144,12 +144,13 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
 }
 
 /// Proposals passed on, commits passed back, captures asked for, images
-/// handed over, steps held by a gap, and records this module could not
-/// place. ASCII only, since `dev_log` strips NULs, and eight digits each:
+/// handed over, steps held by a gap, records this module could not place,
+/// and the quorum the last commit was proved under. ASCII only, since `dev_log` strips NULs, and eight digits each:
 /// a counter that wraps at a hundred reads as "did nothing".
 unsafe fn heartbeat(s: &ModuleState) {
     const HEX: [u8; 16] = *b"0123456789abcdef";
-    let mut m = *b"[bridge] f=00000000 c=00000000 s=00000000 i=00000000 g=00000000 e=00000000";
+    let mut m =
+        *b"[bridge] f=00000000 c=00000000 s=00000000 i=00000000 g=00000000 e=00000000 q=00000000";
     let mut at = 11usize;
     for v in [
         s.forwarded,
@@ -158,6 +159,7 @@ unsafe fn heartbeat(s: &ModuleState) {
         s.images,
         s.gaps,
         s.errors,
+        s.last_quorum as u32,
     ] {
         let mut n = v;
         let mut i = at + 8;

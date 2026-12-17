@@ -487,6 +487,9 @@ What such a graph has to say for itself:
   Without it a follower's writes reach the log only once it leads.
 - `self_id` is distinct per node on `raft_metadata_client`, as on
   clustor's modules.
+- `consensus.leader_state → clustor_bridge.leader_state` tells the bridge
+  who votes, which is where each commit's quorum comes from. Without it no
+  commit passes.
 - The snapshot edges go together: `durability.app_snapshot_ctl`,
   `app_snapshot_body` and `app_install_ack` with the bridge's ports,
   `namespace_router.snapshot_parts` with the bridge's, and

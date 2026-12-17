@@ -91,7 +91,12 @@ quorum and a real witness. Each `Committed` record on
 carries its own proof — the log's `source`, the Raft `term` and
 `index`, the `quorum`, and a witness over the committed bytes — and
 `CommitProof::is_replicated` is the single place that decides whether
-those add up to replication. A commit backed by one voter, or
+those add up to replication. The quorum is the group's own:
+`clustor_bridge` counts it from the voters clustor states on
+`consensus.leader_state`, follows every change of them, and passes no
+commit of a partition before its voters have been stated. A group whose
+durability mode is relaxed commits from memory, so its commits prove a
+quorum of one. A commit backed by one voter, or
 carrying no witness, reports `LocalDurable`: durable, which it is,
 rather than replicated, which it is not.
 

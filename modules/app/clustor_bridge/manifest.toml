@@ -8,9 +8,6 @@ hardware_targets = ["bcm2712", "linux"]
 # hosts: each record names its own.
 #
 # Params:
-#   witness_quorum — replicas a commit required, reported in Committed
-#                    (default 1 for a single-node group; the majority
-#                    of the voters otherwise, so 2 for three).
 #   group_id       — name of this replicated log, folded into every
 #                    fence's source.
 #
@@ -57,6 +54,13 @@ direction = "input"
 content_type = "OctetStream"
 required = false
 # SnapPart and SnapDone records from namespace_router.snapshot_parts
+
+[[ports]]
+name = "leader_state"
+direction = "input"
+content_type = "OctetStream"
+# MSG_MEMBERSHIP_STATE from consensus.leader_state: the voters every
+# commit's quorum is counted from. No commit passes before it.
 
 [[ports]]
 name = "snapshot_export"
