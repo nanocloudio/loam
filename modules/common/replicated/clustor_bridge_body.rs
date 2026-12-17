@@ -21,6 +21,10 @@
 // is: only here are the group identity and the raw committed entry both in
 // hand. A consumer builds its fence from what the record carries, so
 // anything dropped here becomes a fence claim nobody can substantiate.
+//
+// The quorum in it is the group's own, from the membership Clustor states
+// on `leader_state`, and follows every change of it. A partition's commits
+// wait until it has been stated once.
 
 use super::committed_core::{self, Capture, CommittedCore, Install, Next};
 use super::wire_channels::{self, Read};
@@ -58,6 +62,9 @@ const OUT_MAX: usize = clustor_wire::PARTITIONED_HDR
 const _: () = assert!(
     decision::PROPOSE_HDR + decision::MAX_INNER == super::replica_facade::MAX_COMMAND_BYTES
 );
+// Clustor keeps commands that begin as its own entries do for itself, and
+// refuses them for good.
+const _: () = assert!(decision::OP_PROPOSE != clustor_wire::RECORD_LEAD);
 // Each buffer holds the largest frame on its stream.
 const _: () = assert!(
     FRAME_MAX
@@ -78,6 +85,15 @@ struct Owed {
     /// A capture Clustor asked for and the stream has not carried yet.
     capture: u8,
     stream: u32,
+}
+
+/// How many replicas hold a partition's commits.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Quorum {
+    partition: u16,
+    /// What its configuration requires; 0 marks an empty slot.
+    replicas: u8,
 }
 
 /// An image frame being passed on: up to `FRAME_MAX` bytes, in pieces.
@@ -105,16 +121,19 @@ pub struct ModuleState {
     pub entries_in: i32,
     pub snapshot_ctl_in: i32,
     pub parts_in: i32,
+    pub leader_state_in: i32,
     pub commits_out: i32,
     pub clustor_out: i32,
     pub snapshot_export_out: i32,
     pub install_ack_out: i32,
-    pub witness_quorum: u8,
     pub group_id: [u8; 16],
     /// Where each partition's stream stands.
     core: CommittedCore<MAX_PARTITIONS>,
     owed: [Owed; MAX_PARTITIONS],
     owed_len: u8,
+    quorums: [Quorum; MAX_PARTITIONS],
+    /// The quorum the last commit passed on was proved under.
+    pub last_quorum: u8,
     passing: Passing,
     image: [u8; FRAME_MAX],
     frame: [u8; FRAME_MAX],
@@ -158,11 +177,11 @@ pub unsafe fn init(
     s.entries_in = -1;
     s.snapshot_ctl_in = -1;
     s.parts_in = -1;
+    s.leader_state_in = -1;
     s.commits_out = -1;
     s.clustor_out = -1;
     s.snapshot_export_out = -1;
     s.install_ack_out = -1;
-    s.witness_quorum = 1;
     s.core = CommittedCore::new();
     0
 }
@@ -178,6 +197,7 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     s.ticks = s.ticks.wrapping_add(1);
     propose(s, sys);
     answer(s, sys);
+    memberships(s, sys);
     // Images first: one that closes a gap lets the commits held behind it
     // follow in this same step.
     for _ in 0..4 {
@@ -187,6 +207,51 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     }
     commits(s, sys);
     StepReturn::Continue
+}
+
+/// The replicas that have an entry on disk once `m` lets it commit: a
+/// majority of the voters and, while a change is under way, of the joint
+/// set too, so at least the larger of the two. A group that commits from
+/// memory proves nothing on any disk but this node's, which is a quorum
+/// of one.
+fn quorum_of(m: &clustor_wire::MembershipState) -> u8 {
+    if m.durability_mode == super::types::DUR_RELAXED {
+        return 1;
+    }
+    let majority = |set: u8| set.count_ones() as u8 / 2 + 1;
+    let current = majority(m.membership.current);
+    match m.membership.joint {
+        0 => current,
+        joint => current.max(majority(joint)),
+    }
+}
+
+/// `MSG_MEMBERSHIP_STATE` → each partition's quorum. The newest record
+/// stands; the other types on the port are not this module's.
+unsafe fn memberships(s: &mut ModuleState, sys: &super::SyscallTable) {
+    let mut buf = [0u8; clustor_wire::MEMBERSHIP_STATE_LEN];
+    while let Some((msg_type, n)) = wire_channels::next_msg(sys, s.leader_state_in, &mut buf) {
+        if msg_type != clustor_wire::MSG_MEMBERSHIP_STATE {
+            continue;
+        }
+        let Some(m) = clustor_wire::decode_membership_state(&buf[..n as usize]) else {
+            s.errors = s.errors.wrapping_add(1);
+            continue;
+        };
+        let at = s
+            .quorums
+            .iter()
+            .position(|q| q.replicas == 0 || q.partition == m.partition_id);
+        match at {
+            Some(i) => {
+                s.quorums[i] = Quorum {
+                    partition: m.partition_id,
+                    replicas: quorum_of(&m),
+                }
+            }
+            None => s.errors = s.errors.wrapping_add(1),
+        }
+    }
 }
 
 /// Read what `chan` has into a reassembly buffer.
@@ -553,6 +618,15 @@ unsafe fn commits(s: &mut ModuleState, sys: &super::SyscallTable) {
         if msg_type == clustor_wire::MSG_COMMITTED_ENTRY {
             match s.core.next(&s.frame[..n as usize]) {
                 Ok(Next::Apply(entry)) => {
+                    let known = s
+                        .quorums
+                        .iter()
+                        .find(|q| q.replicas != 0 && q.partition == entry.partition_id);
+                    // Left where it is: its proof cannot be written yet.
+                    let Some(quorum) = known.map(|q| q.replicas) else {
+                        return;
+                    };
+                    s.last_quorum = quorum;
                     let _ = s.core.applied(&entry);
                     // Clustor's log also carries entries of its own and of
                     // any other consumer of the group. They take their
@@ -563,7 +637,7 @@ unsafe fn commits(s: &mut ModuleState, sys: &super::SyscallTable) {
                             source,
                             term: entry.term,
                             index: entry.index,
-                            quorum: s.witness_quorum,
+                            quorum,
                             witness: proof::commit_witness(
                                 &source,
                                 entry.term,
