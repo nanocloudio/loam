@@ -39,6 +39,9 @@ use fluxor_sdk::crypto::sha256;
 #[path = "../../common/mechanics/loam_ec_wire.rs"]
 pub mod ec_wire;
 
+#[path = "../../common/mechanics/wake.rs"]
+pub mod wake;
+
 #[path = "../../common/mechanics/body_store_body.rs"]
 pub mod body;
 

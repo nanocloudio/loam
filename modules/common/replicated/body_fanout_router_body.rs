@@ -34,7 +34,7 @@
 //          Upstream response is DeleteResp(existed = OR of replica
 //          flags) if any replica responded OK; NAK only when every
 //          replica failed.
-//   - SCRUB: when `scrub_interval` is nonzero, the router
+//   - SCRUB: when `scrub_interval_ms` is nonzero, the router
 //          periodically SCANs each target's digest inventory,
 //          HEAD-probes every digest's ranked replica set, and
 //          re-replicates bodies missing from ranked replicas —
@@ -95,7 +95,7 @@ const ROUTER_STREAMS: usize = super::limits::ADMIN_STREAMED_PUTFILE;
 use super::member_io::{now_ms, read_failure, Inflight, MemberPull, Members};
 use super::placement::Fleet;
 use super::placement_wire::MAX_FLEET;
-use fluxor_rt::StepReturn;
+use fluxor_rt::{dev_wake_self, StepReturn};
 
 /// Member port pairs this router wires.
 pub const MEMBERS: usize = super::limits::ROUTER_MEMBERS;
@@ -226,7 +226,8 @@ pub struct ModuleState {
     /// every stage (open/append/commit), like single-shot PUT.
     pub streams: [RouterStream; ROUTER_STREAMS],
     pub scratch: [u8; SCRATCH],
-    pub ticks: u32,
+    /// When the next background scrub page is due (`now_ms`).
+    pub scrub_at_ms: u64,
     pub fanned_out: u32,
     pub upstream_acked: u32,
     pub upstream_naked: u32,
@@ -239,7 +240,7 @@ pub struct ModuleState {
     pub stale_answers: u32,
     /// Awaited answers that did not come by the member deadline.
     pub member_timeouts: u32,
-    /// Background scrub: every `scrub_interval` ticks (0 = scrub
+    /// Background scrub: every `scrub_interval_ms` (0 = scrub
     /// off) the router SCANs one page of one target's digest
     /// inventory, HEAD-probes each digest's ranked replica set,
     /// and re-replicates bodies that are present somewhere but
@@ -247,7 +248,7 @@ pub struct ModuleState {
     /// round-robin over ALL wired members — so bodies stranded
     /// on a member that left the fleet still get probed (and
     /// repaired onto the current fleet).
-    pub scrub_interval: u32,
+    pub scrub_interval_ms: u32,
     pub scrub_target: u8,
     pub scrub_cursor: u32,
     pub scrub_scan_inflight: u8,
@@ -283,7 +284,7 @@ pub unsafe fn module_new_impl(
     req_chans: &[i32],
     resp_chans: &[i32],
     replica_count: u8,
-    scrub_interval: u32,
+    scrub_interval_ms: u32,
     state_ptr: *mut u8,
     state_size: usize,
     syscalls: *const super::SyscallTable,
@@ -311,7 +312,7 @@ pub unsafe fn module_new_impl(
     } else {
         replica_count
     };
-    s.scrub_interval = scrub_interval;
+    s.scrub_interval_ms = scrub_interval_ms;
     let n = req_chans.len();
     for i in 0..n {
         s.fleet_members[i] = i as u8;
@@ -387,13 +388,12 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         return StepReturn::error(-1);
     }
     let s = &mut *(state_ptr as *mut ModuleState);
-    s.ticks = s.ticks.wrapping_add(1);
-
     let syscalls = match s.syscalls.as_ref() {
         Some(t) => t,
         None => return StepReturn::error(-1),
     };
     s.now_ms = now_ms(syscalls);
+    let mark = progress_mark(s);
 
     // ── 0. Offer what is owed, upstream and to members. ─────────
     s.up_tx.flush(syscalls, s.up_out_chan);
@@ -439,13 +439,8 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     }
 
     // ── 3. Background scrub: kick one SCAN when due. ────────────
-    if s.scrub_interval != 0
-        && s.members.count != 0
-        && s.scrub_scan_inflight == 0
-        && !s.copies.iter().any(|c| c.in_use != 0)
-        && s.ticks.is_multiple_of(s.scrub_interval)
-        && admits(s)
-    {
+    if scrub_due(s) && admits(s) {
+        s.scrub_at_ms = s.now_ms.saturating_add(u64::from(s.scrub_interval_ms));
         scrub_kick(s, syscalls);
     }
     if s.copying == 0 && admits(s) {
@@ -524,7 +519,89 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     }
 
     s.up_tx.flush(syscalls, s.up_out_chan);
+    arm_wake(s, syscalls, mark);
     StepReturn::Continue
+}
+
+/// The scrub is on, idle, and its next page has come due.
+fn scrub_due(s: &ModuleState) -> bool {
+    s.scrub_interval_ms != 0
+        && s.members.count != 0
+        && s.scrub_scan_inflight == 0
+        && !s.copies.iter().any(|c| c.in_use != 0)
+        && s.now_ms >= s.scrub_at_ms
+}
+
+/// What a step moves on, folded into one word: two equal marks around a
+/// step mean it changed nothing.
+fn progress_mark(s: &ModuleState) -> u64 {
+    let mut m = super::wake::Mark::new();
+    m.all(&[
+        u64::from(s.fanned_out),
+        u64::from(s.upstream_acked),
+        u64::from(s.upstream_naked),
+        u64::from(s.read_fallbacks),
+        u64::from(s.repairs_started),
+        u64::from(s.repairs_ok),
+        u64::from(s.repairs_failed),
+        u64::from(s.stale_answers),
+        u64::from(s.member_timeouts),
+        u64::from(s.scrub_scans),
+        u64::from(s.scrub_probes),
+        u64::from(s.scrub_fetches),
+        u64::from(s.scrub_fetch_failed),
+        u64::from(s.scrub_cursor),
+        u64::from(s.apply_errors),
+        u64::from(s.up_cid),
+        s.fleet_epoch,
+        s.inflight.awaited() as u64,
+        u64::from(s.copying | s.scrub_scan_inflight << 1 | u8::from(s.up_tx.is_empty()) << 2),
+    ]);
+    let mut i = 0;
+    while i < s.joins.len() {
+        m.add(u64::from(s.joins[i].in_use));
+        i += 1;
+    }
+    let mut i = 0;
+    while i < s.streams.len() {
+        m.add(u64::from(s.streams[i].in_use));
+        i += 1;
+    }
+    let mut i = 0;
+    while i < s.copies.len() {
+        m.add(u64::from(s.copies[i].in_use));
+        i += 1;
+    }
+    m.get()
+}
+
+/// Carry on next pass while the step moved anything (a per-step budget
+/// may have left work); otherwise arm the earliest deadline left: an
+/// awaited answer's, a member's owed frame's, the next scrub page. The
+/// rest waits on a channel or a drain.
+unsafe fn arm_wake(s: &ModuleState, sys: &super::SyscallTable, mark: u64) {
+    if progress_mark(s) != mark {
+        dev_wake_self(sys);
+        return;
+    }
+    let deadline = super::limits::MEMBER_DEADLINE_MS;
+    let mut at = u64::MAX;
+    if let Some(t) = s.inflight.next_expiry(deadline) {
+        at = at.min(t);
+    }
+    if let Some(t) = s.members.next_stall(deadline) {
+        at = at.min(t);
+    }
+    if s.scrub_interval_ms != 0 && s.scrub_scan_inflight == 0 {
+        at = at.min(s.scrub_at_ms);
+    }
+    // One already past was held back by `admits`: the drain that lets
+    // work in again wakes the step.
+    if at != u64::MAX && at > s.now_ms {
+        let mut w = super::wake::Wake::new(super::wake::now_ms(sys));
+        w.within((at - s.now_ms).min(u64::from(u32::MAX)) as u32);
+        w.arm(sys);
+    }
 }
 
 /// New work may be taken: the upstream queue has room for the one

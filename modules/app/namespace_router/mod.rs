@@ -42,6 +42,9 @@ pub mod state;
 #[path = "../../common/mechanics/wal_io.rs"]
 pub mod wal;
 
+#[path = "../../common/mechanics/wake.rs"]
+pub mod wake;
+
 #[path = "../../common/mechanics/loam_snapshot.rs"]
 pub mod snapshot;
 
@@ -152,14 +155,27 @@ pub unsafe extern "C" fn module_new(
 #[link_section = ".text.module_step"]
 pub unsafe extern "C" fn module_step(state_ptr: *mut u8) -> StepReturn {
     unsafe {
-        let rc = body::module_step_impl(state_ptr);
-        let s = &*(state_ptr as *const body::ModuleState);
-        if s.ticks & 0x7FF == 0 && s.replicated != 0 && !s.syscalls.is_null() {
-            heartbeat(s);
+        if state_ptr.is_null() {
+            return StepReturn::error(-1);
         }
-        rc
+        // The heartbeat first: the step arms its next line with
+        // everything else it leaves pending.
+        let s = &mut *(state_ptr as *mut body::ModuleState);
+        if s.replicated != 0 && !s.syscalls.is_null() {
+            let now = wake::now_ms(&*s.syscalls);
+            if wake::due(now, s.beat_at_ms) {
+                heartbeat(s);
+                s.beat = s.beat.wrapping_add(1);
+                s.beat_at_ms = now.wrapping_add(BEAT_MS);
+            }
+        }
+        body::module_step_impl(state_ptr)
     }
 }
+
+/// Milliseconds between heartbeat lines. The multi-node and composed-node
+/// gates read them, so they run whether or not telemetry is collected.
+const BEAT_MS: u32 = 2_000;
 
 /// Where each partition's state is in the group's log, one a beat: the
 /// partition, its position, whether it answers reads, then records applied
@@ -167,7 +183,7 @@ pub unsafe extern "C" fn module_step(state_ptr: *mut u8) -> StepReturn {
 /// position have applied the same log.
 unsafe fn heartbeat(s: &body::ModuleState) {
     const HEX: [u8; 16] = *b"0123456789abcdef";
-    let beat = (s.ticks >> 11) as usize;
+    let beat = s.beat as usize;
     let Some(p) = s
         .parts
         .iter()

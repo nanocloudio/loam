@@ -10,7 +10,7 @@
 // Arena cap = total live object descriptors per PIC instance after
 // WAL replay. See `namespace_pic_body.rs` for the rationale.
 // Capacity profile — see namespace_pic_body.rs.
-use fluxor_rt::StepReturn;
+use fluxor_rt::{dev_wake_self, StepReturn};
 
 use fluxor_abi::answer;
 
@@ -387,7 +387,39 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         Some(t) => t,
         None => return StepReturn::error(-1),
     };
+    let mark = progress_mark(s);
+    let rc = step_body(s, syscalls);
+    // A step that moved anything may have left work its bounds did not
+    // reach: records past the budget, a resolved fence's successors. One
+    // that moved nothing waits on `requests`, a drain or the `fs`
+    // provider.
+    if matches!(rc, StepReturn::Continue) && progress_mark(s) != mark {
+        dev_wake_self(syscalls);
+    }
+    rc
+}
 
+/// Folds every piece of state a step can move: two equal marks around a
+/// step mean it changed nothing.
+fn progress_mark(s: &ModuleState) -> u64 {
+    let mut m = super::wake::Mark::new();
+    m.all(&[
+        u64::from(s.ops_applied),
+        u64::from(s.apply_errors),
+        s.req_asm_len as u64,
+        u64::from(s.req_resyncing)
+            | u64::from(s.wal_staged) << 8
+            | u64::from(s.boot) << 16
+            | u64::from(s.reply.owed()) << 24,
+        s.appender.staged() as u64,
+        u64::from(s.replay.end()),
+        u64::from(s.replay_errors),
+        u64::from(s.wal_file as u32),
+    ]);
+    m.get()
+}
+
+unsafe fn step_body(s: &mut ModuleState, syscalls: &super::SyscallTable) -> StepReturn {
     // The WAL's boot owns the step until it is done: a request taken
     // before the replay finishes would be applied against an arena
     // still missing the log's state. Nothing is read meanwhile.

@@ -35,6 +35,9 @@ pub mod map_wire;
 #[path = "../../common/mechanics/admin_client.rs"]
 pub mod admin_client;
 
+#[path = "../../common/mechanics/wake.rs"]
+pub mod wake;
+
 #[path = "../../common/replicated/loam_volume_body.rs"]
 pub mod body;
 

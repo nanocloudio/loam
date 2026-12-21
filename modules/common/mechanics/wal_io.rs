@@ -666,9 +666,6 @@ impl WalAppender {
                     if rc < 0 {
                         return self.fail(WalAppendError::FsyncFailed(rc));
                     }
-                    if rc != 0 {
-                        return AppendState::Pending;
-                    }
                     return self.finish();
                 }
                 _ => {
@@ -886,6 +883,9 @@ impl WalReplay {
                 }
                 REPLAY_HDR => {
                     if handed >= budget {
+                        // Nothing waits on the provider: the next pass
+                        // takes the next records.
+                        fluxor_rt::dev_wake_self(syscalls);
                         return ReplayPoll::Pending;
                     }
                     let at = (self.filled as usize).min(self.hdr.len());

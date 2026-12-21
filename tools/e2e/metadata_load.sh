@@ -18,7 +18,7 @@
 # are reported for the record, not gated on, so this stays meaningful on
 # any machine.
 #
-# Usage: tools/e2e/metadata_load.sh [total] [inject_period] [batch]
+# Usage: tools/e2e/metadata_load.sh [total] [inject_period_ms] [batch]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 . tools/e2e/graph_run.sh
@@ -46,13 +46,13 @@ rm -rf wal raft "$PROPOSER_WAL" "$LOG"
 
 PORT=$(free_port)
 sed -e "s|total: 0 .*|total: $TOTAL|" \
-    -e "s|inject_period: .*|inject_period: $INJECT_PERIOD|" \
+    -e "s|inject_period_ms: .*|inject_period_ms: $INJECT_PERIOD|" \
     -e "s|batch_per_step: .*|batch_per_step: $BATCH|" \
     -e "s|wal_path: .*|wal_path: \"$PROPOSER_WAL\"|" \
     -e "s|listen_port: .*|listen_port: $PORT|" \
     "$GRAPH" > "$RENDERED"
 
-echo "[load] offering $TOTAL records (batch $BATCH every $INJECT_PERIOD ticks)"
+echo "[load] offering $TOTAL records (batch $BATCH every $INJECT_PERIOD ms)"
 
 hex() { printf '%d' "0x${1:-0}"; }
 # No match is a normal state, not an error: the poll loop runs before

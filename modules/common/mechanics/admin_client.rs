@@ -206,6 +206,11 @@ impl Default for ChainFileLoad {
 }
 
 impl ChainFileLoad {
+    /// How far the read has got.
+    pub fn progress(&self) -> u64 {
+        u64::from(self.phase) | u64::from(self.filled) << 8
+    }
+
     pub const fn new() -> Self {
         Self {
             phase: LOAD_IDLE,
@@ -390,6 +395,36 @@ pub fn init_net(
     c.status = ST_CONNECTING;
     c.since_ms = now_ms;
     true
+}
+
+/// When the client next has something to do with no input to prompt it:
+/// the setup timeout while it is coming up, and a dial refused for now.
+pub fn deadline_ms(c: &Client) -> Option<u64> {
+    if c.status == ST_READY || c.status == ST_FAILED {
+        return None;
+    }
+    let timeout = c.since_ms.saturating_add(SETUP_TIMEOUT_MS + 1);
+    Some(if c.redial == 2 {
+        timeout.min(c.redial_at_ms)
+    } else {
+        timeout
+    })
+}
+
+/// Folds every piece of client state an exchange moves, so a caller can
+/// tell a step that moved it from one that did not.
+pub fn progress(c: &Client) -> [u64; 4] {
+    [
+        u64::from(c.status)
+            | u64::from(c.redial) << 8
+            | u64::from(c.presenting) << 16
+            | u64::from(c.awaiting) << 24
+            | u64::from(c.connected) << 32
+            | u64::from(c.dialed) << 40,
+        u64::from(c.tx_len) | u64::from(c.tx_sent) << 32,
+        u64::from(c.rx_len) | u64::from(c.nf_len) << 32,
+        u64::from(c.held),
+    ]
 }
 
 pub fn is_ready(c: &Client) -> bool {

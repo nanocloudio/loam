@@ -238,6 +238,15 @@ impl<const N: usize> Inbox<N> {
         self.cid
     }
 
+    /// Folds how far the inbox has read, so a caller can tell a step that
+    /// took bytes from one that found none.
+    pub fn progress(&self) -> [u64; 2] {
+        [
+            u64::from(self.have) | u64::from(self.skip) << 32,
+            u64::from(self.hdr_have) | u64::from(self.ready) << 8 | u64::from(self.need) << 32,
+        ]
+    }
+
     /// A partly arrived frame is in hand.
     pub fn busy(&self) -> bool {
         self.ready != 0 || self.hdr_have != 0 || self.skip != 0
@@ -288,6 +297,11 @@ impl Sender {
             sent: 0,
             owed: 0,
         }
+    }
+
+    /// Folds how much of the owed frame the channel has taken.
+    pub fn progress(&self) -> u64 {
+        u64::from(self.sent) | u64::from(self.owed) << 32
     }
 
     /// Nothing is owed.

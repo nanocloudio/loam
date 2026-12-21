@@ -60,15 +60,15 @@ use super::admin as aw;
 use super::admin_client as ac;
 use super::manifest as mw;
 use super::map_wire as mp;
-use fluxor_rt::StepReturn;
+use fluxor_rt::{dev_wake_self, StepReturn};
 
 use fluxor_abi::answer;
 
 const MAX_BODY: usize = super::body_wire::MAX_BODY;
 pub const ARGV_MAX: usize = 8192;
 const MAX_ARGS: usize = 24;
-/// Steps to wait for the argv record before answering with help.
-const ARGV_WAIT: u32 = 2000;
+/// Milliseconds to wait for the argv record before answering with help.
+const ARGV_WAIT_MS: u64 = 2000;
 /// stdout held before it is written. A command's output past
 /// `OUT_FLUSH` goes out in whole lines before the command produces more,
 /// and nothing a command adds at once — a listing page at most — is
@@ -151,7 +151,10 @@ pub struct ModuleState {
     pub out_chan: i32,
     pub exit_chan: i32,
     pub transport: Transport,
-    pub waited: u32,
+    /// The clock when the first step found no argv record, and whether one
+    /// did.
+    pub argv_since: u64,
+    pub argv_waiting: u8,
     pub started: u8,
     pub done: u8,
     pub exit_code: i32,
@@ -1173,7 +1176,86 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         0,
     );
     s.now_ms = u64::from_le_bytes(b);
+    let mark = progress_mark(s);
+    let rc = step_body(s);
+    if matches!(rc, StepReturn::Continue) {
+        arm_wake(s, mark);
+    }
+    rc
+}
 
+/// Folds every piece of state a step can move: two equal marks around a
+/// step mean it changed nothing.
+fn progress_mark(s: &ModuleState) -> u64 {
+    let mut m = super::wake::Mark::new();
+    m.all(&[
+        u64::from(s.started)
+            | u64::from(s.done) << 8
+            | u64::from(s.exit_sent) << 16
+            | u64::from(s.nclients) << 24
+            | u64::from(s.argv_waiting) << 32
+            | u64::from(s.out_over) << 40
+            | u64::from(s.st) << 48
+            | u64::from(s.waiting) << 56,
+        u64::from(s.vb)
+            | u64::from(s.hold) << 8
+            | u64::from(s.mv) << 16
+            | u64::from(s.mf_pass) << 24
+            | u64::from(s.mf_stage) << 32
+            | u64::from(s.bind_again) << 40
+            | u64::from(s.fc) << 48,
+        u64::from(s.cid),
+        s.cap_load.progress(),
+        u64::from(s.out_len) | u64::from(s.ans_len) << 32,
+        u64::from(s.buf_len) | u64::from(s.wr_at) << 32,
+        u64::from(s.list_at) | u64::from(s.list_len) << 32,
+        u64::from(s.pend_len) | u64::from(s.bind_len) << 32,
+        u64::from(s.child_i) | u64::from(s.leaf_i) << 32,
+        u64::from(s.mf_len) | u64::from(s.mf_seen) << 32,
+        s.off,
+        s.zero_left,
+        s.count,
+        s.sent,
+        s.resume_at,
+        u64::from(s.file as u32) | u64::from(s.file2 as u32) << 32,
+    ]);
+    m.all(&super::admin_client::progress(&s.clients[0]));
+    m.all(&super::admin_client::progress(&s.clients[1]));
+    m.get()
+}
+
+/// Step again while the step moved anything; otherwise wait for the
+/// earliest deadline the command has: the argv wait, a retry, a session's
+/// setup. The rest waits on the args, the transport and the `fs` provider.
+unsafe fn arm_wake(s: &ModuleState, mark: u64) {
+    let sys = &*s.syscalls;
+    if progress_mark(s) != mark {
+        dev_wake_self(sys);
+        return;
+    }
+    let t = s.now_ms;
+    let mut at = u64::MAX;
+    if s.started == 0 && s.argv_waiting != 0 {
+        at = at.min(s.argv_since.saturating_add(ARGV_WAIT_MS));
+    }
+    if s.resume_at > t {
+        at = at.min(s.resume_at);
+    }
+    let mut k = 0;
+    while k < s.nclients as usize {
+        if let Some(d) = super::admin_client::deadline_ms(&s.clients[k]) {
+            at = at.min(d);
+        }
+        k += 1;
+    }
+    if at != u64::MAX && at > t {
+        let mut w = super::wake::Wake::new(super::wake::now_ms(sys));
+        w.within((at - t).min(u64::from(u32::MAX)) as u32);
+        w.arm(sys);
+    }
+}
+
+unsafe fn step_body(s: &mut ModuleState) -> StepReturn {
     if s.done != 0 {
         if !flush_out(s) {
             return StepReturn::Continue;
@@ -1237,8 +1319,11 @@ unsafe fn start(s: &mut ModuleState) -> bool {
         0
     };
     if n <= 0 {
-        s.waited += 1;
-        if s.waited < ARGV_WAIT {
+        if s.argv_waiting == 0 {
+            s.argv_waiting = 1;
+            s.argv_since = s.now_ms;
+        }
+        if s.now_ms.saturating_sub(s.argv_since) < ARGV_WAIT_MS {
             return false;
         }
         help(s);

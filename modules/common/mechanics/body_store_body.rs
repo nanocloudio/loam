@@ -30,7 +30,9 @@
 // requests are served in arrival order, so a parked one holds the
 // requests behind it rather than letting a later answer overtake it.
 
-use fluxor_rt::StepReturn;
+use fluxor_rt::{dev_wake_self, StepReturn};
+
+use super::wake::{self, Mark, Wake};
 
 const SCRATCH_OUT: usize = super::wire::RECORD_MAX;
 
@@ -144,9 +146,9 @@ pub use super::limits::WRITE_SESSIONS;
 const _: () = assert!(WRITE_SESSIONS <= 256, "a write id is one wire byte");
 /// Longest decimal write id a temporary name carries.
 const WIP_ID_DIGITS: usize = 3;
-/// Sessions untouched this many ticks are reaped (client died
+/// Sessions untouched this many milliseconds are reaped (client died
 /// mid-stream) — temp file unlinked, slot freed.
-const SESSION_REAP_TICKS: u32 = 120_000;
+const SESSION_REAP_MS: u32 = 120_000;
 
 #[repr(C)]
 pub struct WriteSession {
@@ -161,7 +163,8 @@ pub struct WriteSession {
     pub expect: [u8; super::wire::DIGEST_LEN],
     pub total_len: u64,
     pub written: u64,
-    pub last_tick: u32,
+    /// The step clock (`now_ms`) when a request last touched it.
+    pub last_ms: u32,
     pub hasher: super::sha256::Sha256,
 }
 
@@ -319,7 +322,10 @@ pub struct ModuleState {
     /// mechanics tier keeps no logging of its own, because it is mounted
     /// into host contexts that have none.
     pub tier_reported: u8,
-    pub ticks: u32,
+    /// The first step has run.
+    pub started: u8,
+    /// The step's clock, wrapping milliseconds.
+    pub now_ms: u32,
     pub stream_opens: u32,
     pub stream_commits: u32,
     pub stream_aborts: u32,
@@ -381,18 +387,78 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         return StepReturn::error(-1);
     }
     let s = &mut *(state_ptr as *mut ModuleState);
-    s.ticks = s.ticks.wrapping_add(1);
-    if s.ticks == 1 {
-        if let Some(sys) = s.syscalls.as_ref() {
-            s.started_at = clock_ms(sys);
-        }
-    }
-
     let syscalls = match s.syscalls.as_ref() {
         Some(t) => t,
         None => return StepReturn::error(-1),
     };
+    s.now_ms = wake::now_ms(syscalls);
+    if s.started == 0 {
+        s.started = 1;
+        s.started_at = clock_ms(syscalls);
+    }
+    let mark = progress_mark(s);
+    step_body(s, syscalls);
+    arm_wake(s, syscalls, mark);
+    StepReturn::Continue
+}
 
+/// Folds every piece of state a step can move. A step that moves any of
+/// it may have left work its bounds did not reach (a request behind the
+/// one answered, a copy that yielded), so the module steps again until a
+/// step moves nothing. A sequence parked on a pending fs answer moves
+/// nothing, and the provider's notify steps it.
+fn progress_mark(s: &ModuleState) -> u64 {
+    let j = &s.job;
+    let mut m = Mark::new();
+    m.all(&[
+        u64::from(s.stream_opens),
+        u64::from(s.stream_commits),
+        u64::from(s.stream_aborts),
+        u64::from(s.ranges),
+        u64::from(s.puts),
+        u64::from(s.gets),
+        u64::from(s.deletes),
+        u64::from(s.heads),
+        u64::from(s.scans),
+        u64::from(s.rehydrated),
+        u64::from(s.apply_errors),
+        s.out.progress(),
+        u64::from(j.phase) | u64::from(j.wf.phase) << 8 | u64::from(j.probe.phase) << 16,
+        u64::from(j.filled) | u64::from(j.wf.done) << 32,
+        u64::from(j.probe.got) | u64::from(s.caps_known) << 8,
+        j.copied,
+        u64::from(j.copy_at) | u64::from(j.copy_len) << 32,
+        j.off,
+    ]);
+    m.all(&s.inbox.progress());
+    for w in s.wsessions.iter() {
+        m.add(u64::from(w.in_use) | u64::from(w.unlink_owed) << 8);
+        m.add(w.written);
+    }
+    for w in s.walks.iter() {
+        m.add(u64::from(w.open) | u64::from(w.dir_pos) << 8 | u64::from(w.at) << 32);
+    }
+    m.get()
+}
+
+/// Step again while the step moved something; otherwise wait for the
+/// earliest session reap still pending. Channels and the fs provider wake
+/// the module for the rest.
+unsafe fn arm_wake(s: &ModuleState, syscalls: &super::SyscallTable, mark: u64) {
+    if progress_mark(s) != mark {
+        dev_wake_self(syscalls);
+        return;
+    }
+    let mut w = Wake::new(s.now_ms);
+    for (wid, sess) in s.wsessions.iter().enumerate() {
+        if sess.in_use != 0 && !session_in_job(s, wid) {
+            w.at(sess.last_ms.wrapping_add(SESSION_REAP_MS).wrapping_add(1));
+        }
+    }
+    w.arm(syscalls);
+}
+
+unsafe fn step_body(s: &mut ModuleState, syscalls: &super::SyscallTable) {
     // Owed temporary removals progress whatever else the step does:
     // they answer nobody, and they hold their session ids until done.
     retire_sessions(s, syscalls);
@@ -401,7 +467,7 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     // record lives in `scratch`, which the next request would
     // overwrite.
     if !flush_resp(s) {
-        return StepReturn::Continue;
+        return;
     }
 
     let mut handled: u32 = 0;
@@ -469,7 +535,6 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         handled = handled.wrapping_add(1);
     }
     reap_stale_sessions(s);
-    StepReturn::Continue
 }
 
 /// Forget the finished request's sequence, so the next one starts
@@ -1598,12 +1663,12 @@ unsafe fn handle_scan(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[u
         }
         let w = pick_walk(s, cursor);
         s.job.wid = w as u8;
-        let ticks = s.ticks;
+        let now = s.now_ms;
         let Some(walk) = s.walks.get_mut(w) else {
             nak(s, super::wire::ERR_IO);
             return true;
         };
-        walk.used = ticks;
+        walk.used = now;
         s.job.phase = if walk.open != 0 && cursor != 0 && walk.at == cursor {
             SCAN_ENTRY
         } else {
@@ -1743,7 +1808,7 @@ fn pick_walk(s: &ModuleState, cursor: u32) -> usize {
         let a = if w.open == 0 {
             u32::MAX
         } else {
-            s.ticks.wrapping_sub(w.used)
+            s.now_ms.wrapping_sub(w.used)
         };
         if a > age {
             age = a;
@@ -2079,7 +2144,7 @@ unsafe fn reap_stale_sessions(s: &mut ModuleState) {
     for wid in 0..WRITE_SESSIONS {
         if s.wsessions[wid].in_use != 0
             && !session_in_job(s, wid)
-            && s.ticks.wrapping_sub(s.wsessions[wid].last_tick) > SESSION_REAP_TICKS
+            && s.now_ms.wrapping_sub(s.wsessions[wid].last_ms) > SESSION_REAP_MS
         {
             session_cleanup(s, wid);
             s.stream_aborts = s.stream_aborts.wrapping_add(1);
@@ -2158,7 +2223,7 @@ unsafe fn handle_wopen(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[
         return true;
     }
     let wid = s.job.wid as usize;
-    let ticks = s.ticks;
+    let now = s.now_ms;
     let expect = s.job.digest;
     let total_len = s.job.off;
     let sess = match s.wsessions.get_mut(wid) {
@@ -2174,7 +2239,7 @@ unsafe fn handle_wopen(s: &mut ModuleState, sys: &super::SyscallTable, bytes: &[
     sess.expect = expect;
     sess.total_len = total_len;
     sess.written = 0;
-    sess.last_tick = ticks;
+    sess.last_ms = now;
     sess.hasher = super::sha256::Sha256::new();
     s.stream_opens = s.stream_opens.wrapping_add(1);
     let n = match super::wire::encode_wopen_resp(&mut s.scratch, wid as u8) {
@@ -2239,7 +2304,7 @@ unsafe fn handle_wappend(s: &mut ModuleState, sys: &super::SyscallTable, bytes: 
         );
         if pending(n) {
             // Parked mid-chunk is not idle: keep the reaper off it.
-            s.wsessions[wid].last_tick = s.ticks;
+            s.wsessions[wid].last_ms = s.now_ms;
             return false;
         }
         if n <= 0 || n as usize > rest.len() {
@@ -2251,7 +2316,7 @@ unsafe fn handle_wappend(s: &mut ModuleState, sys: &super::SyscallTable, bytes: 
     }
     s.wsessions[wid].hasher.update(chunk);
     s.wsessions[wid].written += chunk.len() as u64;
-    s.wsessions[wid].last_tick = s.ticks;
+    s.wsessions[wid].last_ms = s.now_ms;
     let n = match super::wire::encode_wappend_resp(&mut s.scratch, wid as u8) {
         Ok(n) => n,
         Err(_) => return true,
@@ -2321,7 +2386,7 @@ unsafe fn handle_wcommit(s: &mut ModuleState, sys: &super::SyscallTable, bytes: 
         return true;
     }
     // A parked commit is not an idle session.
-    s.wsessions[wid].last_tick = s.ticks;
+    s.wsessions[wid].last_ms = s.now_ms;
     let written = s.wsessions[wid].written;
     let mut rounds = COPY_ROUNDS_PER_STEP;
     loop {

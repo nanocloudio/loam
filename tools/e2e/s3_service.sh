@@ -39,7 +39,7 @@ PORT=$(free_port)
 
 params=(--param "port=$PORT" --param "credentials=$W/credentials" --param "mesh_roots=$MESH"
   --param "ns_wal=$W/ns.wal" --param "obj_wal=$W/obj.wal" --param "body_dir=$W/bodies"
-  --param "spool_dir=$W/spool" --param gc_interval=100 --param max_object_mib=64 --param part_min_kib=64)
+  --param "spool_dir=$W/spool" --param gc_interval_ms=100 --param max_object_mib=64 --param part_min_kib=64)
 
 # A required parameter left out is refused before anything runs.
 if (cd "$ROOT" && timeout 120 fluxor run "$PACKAGE" --param "port=$PORT") >"$W/refused.log" 2>&1; then

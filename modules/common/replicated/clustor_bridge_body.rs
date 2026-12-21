@@ -29,7 +29,7 @@
 use super::committed_core::{self, Capture, CommittedCore, Install, Next};
 use super::wire_channels::{self, Read};
 use super::{clustor_wire, decision, limits, proof, reply_out};
-use fluxor_rt::StepReturn;
+use fluxor_rt::{dev_wake_self, StepReturn};
 
 /// The most partitions one bridge serves: as many as one `consensus` and
 /// `durability` pair hosts.
@@ -115,8 +115,9 @@ struct Passing {
 
 #[repr(C)]
 pub struct ModuleState {
-    pub ticks: u32,
     pub syscalls: *const super::SyscallTable,
+    /// When the module's heartbeat line is next due (its step clock, ms).
+    pub beat_at_ms: u32,
     pub proposals_in: i32,
     pub entries_in: i32,
     pub snapshot_ctl_in: i32,
@@ -152,7 +153,7 @@ pub struct ModuleState {
     pub committed: u32,
     pub captures: u32,
     pub images: u32,
-    /// Steps a partition's stream waited for an image to close a gap.
+    /// Times a partition's stream stopped at a gap to wait for an image.
     pub gaps: u32,
     pub errors: u32,
 }
@@ -194,18 +195,22 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     let Some(sys) = s.syscalls.as_ref() else {
         return StepReturn::error(-1);
     };
-    s.ticks = s.ticks.wrapping_add(1);
-    propose(s, sys);
-    answer(s, sys);
+    // Each stage that stops at its per-step bound with work left asks for
+    // the next pass: bytes left unread do not wake this module again.
+    let mut more = propose(s, sys);
+    more |= answer(s, sys);
     memberships(s, sys);
     // Images first: one that closes a gap lets the commits held behind it
     // follow in this same step.
-    for _ in 0..4 {
-        if !snapshot_frame(s, sys) {
-            break;
-        }
+    let mut frames = 0;
+    while frames < 4 && snapshot_frame(s, sys) {
+        frames += 1;
     }
+    more |= frames == 4;
     commits(s, sys);
+    if more {
+        dev_wake_self(sys);
+    }
     StepReturn::Continue
 }
 
@@ -254,16 +259,18 @@ unsafe fn memberships(s: &mut ModuleState, sys: &super::SyscallTable) {
     }
 }
 
-/// Read what `chan` has into a reassembly buffer.
-unsafe fn refill(sys: &super::SyscallTable, chan: i32, asm: &mut [u8], len: &mut usize) {
+/// Read what `chan` has into a reassembly buffer. True when the buffer
+/// filled, so the channel may hold more.
+unsafe fn refill(sys: &super::SyscallTable, chan: i32, asm: &mut [u8], len: &mut usize) -> bool {
     while *len < asm.len() {
         let space = asm.len() - *len;
         let n = (sys.channel_read)(chan, asm.as_mut_ptr().add(*len), space);
         if n <= 0 {
-            return;
+            return false;
         }
         *len += (n as usize).min(space);
     }
+    true
 }
 
 /// Drop the first `n` bytes of a reassembly buffer.
@@ -293,17 +300,21 @@ fn frame_partitioned<const N: usize>(
     out.stage(&f[..total])
 }
 
-/// `Propose` records → `MSG_CLIENT_PROPOSAL`s.
-unsafe fn propose(s: &mut ModuleState, sys: &super::SyscallTable) {
+/// `Propose` records → `MSG_CLIENT_PROPOSAL`s. True when work is left for
+/// the next pass.
+unsafe fn propose(s: &mut ModuleState, sys: &super::SyscallTable) -> bool {
     if s.proposals_in < 0 || s.clustor_out < 0 {
-        return;
+        return false;
     }
     if !s.propose_owed.flush(sys.channel_write, s.clustor_out) {
-        return;
+        // The refused write wakes this module when the channel drains.
+        return false;
     }
-    refill(sys, s.proposals_in, &mut s.req_asm, &mut s.req_asm_len);
+    let mut more = refill(sys, s.proposals_in, &mut s.req_asm, &mut s.req_asm_len);
     let mut off = 0usize;
-    for _ in 0..limits::OPS_PER_STEP {
+    let mut taken = 0;
+    while taken < limits::OPS_PER_STEP {
+        taken += 1;
         let rec = match decision::record_len(&s.req_asm[off..s.req_asm_len]) {
             Ok(Some(n)) => &s.req_asm[off..off + n],
             Ok(None) => break,
@@ -330,27 +341,36 @@ unsafe fn propose(s: &mut ModuleState, sys: &super::SyscallTable) {
         }
         s.forwarded = s.forwarded.wrapping_add(1);
         if !s.propose_owed.flush(sys.channel_write, s.clustor_out) {
+            more = false;
             break;
         }
+        more |= taken == limits::OPS_PER_STEP;
     }
     consume(&mut s.req_asm, &mut s.req_asm_len, off);
+    more
 }
 
-/// The consumer's capture pieces and acknowledgements → Clustor's.
-unsafe fn answer(s: &mut ModuleState, sys: &super::SyscallTable) {
+/// The consumer's capture pieces and acknowledgements → Clustor's. True
+/// when work is left for the next pass.
+unsafe fn answer(s: &mut ModuleState, sys: &super::SyscallTable) -> bool {
     if s.parts_in < 0 {
-        return;
+        return false;
     }
     let mut off = 0usize;
-    refill(sys, s.parts_in, &mut s.parts_asm, &mut s.parts_asm_len);
-    for _ in 0..limits::OPS_PER_STEP {
+    let mut more = refill(sys, s.parts_in, &mut s.parts_asm, &mut s.parts_asm_len);
+    let mut taken = 0;
+    while taken < limits::OPS_PER_STEP {
+        taken += 1;
         if !s
             .export_owed
             .flush(sys.channel_write, s.snapshot_export_out)
             || !s.ack_owed.flush(sys.channel_write, s.install_ack_out)
         {
+            // The refused write wakes this module when the channel drains.
+            more = false;
             break;
         }
+        more |= taken == limits::OPS_PER_STEP;
         let rec = match decision::record_len(&s.parts_asm[off..s.parts_asm_len]) {
             Ok(Some(n)) => &s.parts_asm[off..off + n],
             Ok(None) => break,
@@ -412,6 +432,7 @@ unsafe fn answer(s: &mut ModuleState, sys: &super::SyscallTable) {
         .flush(sys.channel_write, s.snapshot_export_out);
     let _ = s.ack_owed.flush(sys.channel_write, s.install_ack_out);
     consume(&mut s.parts_asm, &mut s.parts_asm_len, off);
+    more
 }
 
 /// Take one frame off `snapshot_ctl`, after passing on what the last one

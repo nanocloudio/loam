@@ -36,6 +36,9 @@ pub mod placement;
 #[path = "../../common/mechanics/loam_body_wire.rs"]
 pub mod body_wire;
 
+#[path = "../../common/mechanics/wake.rs"]
+pub mod wake;
+
 #[path = "../../common/replicated/body_fanout_router_body.rs"]
 pub mod body;
 
@@ -53,15 +56,15 @@ mod params_def {
 
     pub struct Config {
         pub replicas: u8,
-        pub scrub_interval: u32,
+        pub scrub_interval_ms: u32,
     }
 
     fluxor_rt::define_params! {
         Config;
         1, replicas, u8, 0
             => |s, d, len| { s.replicas = p_u8(d, len, 0, 0); };
-        2, scrub_interval, u32, 0
-            => |s, d, len| { s.scrub_interval = p_u32(d, len, 0, 0); };
+        2, scrub_interval_ms, u32, 0
+            => |s, d, len| { s.scrub_interval_ms = p_u32(d, len, 0, 0); };
     }
 }
 
@@ -92,7 +95,7 @@ pub unsafe extern "C" fn module_new(
         let sys = &*(syscalls as *const SyscallTable);
         let mut cfg = params_def::Config {
             replicas: 0,
-            scrub_interval: 0,
+            scrub_interval_ms: 0,
         };
         if !params.is_null() && params_len >= 4 && *params == 0xFE && *params.add(1) == 0x01 {
             params_def::parse_tlv(&mut cfg, params, params_len);
@@ -153,7 +156,7 @@ pub unsafe extern "C" fn module_new(
             &req[..n],
             &resp[..n],
             replicas,
-            cfg.scrub_interval,
+            cfg.scrub_interval_ms,
             state_ptr,
             state_size,
             syscalls as *const SyscallTable,

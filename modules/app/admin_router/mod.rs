@@ -40,6 +40,9 @@ pub mod obj_wire;
 #[path = "../../common/mechanics/loam_volume_map_wire.rs"]
 pub mod map_wire;
 
+#[path = "../../common/mechanics/wake.rs"]
+pub mod wake;
+
 #[path = "../../common/mechanics/admin_router_body.rs"]
 pub mod body;
 
@@ -58,13 +61,13 @@ mod params_def {
     use super::p_u32;
 
     pub struct Config {
-        pub gc_interval: u32,
+        pub gc_interval_ms: u32,
     }
 
     fluxor_rt::define_params! {
         Config;
-        1, gc_interval, u32, 0
-            => |s, d, len| { s.gc_interval = p_u32(d, len, 0, 0); };
+        1, gc_interval_ms, u32, 0
+            => |s, d, len| { s.gc_interval_ms = p_u32(d, len, 0, 0); };
     }
 }
 
@@ -91,7 +94,7 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         let sys = &*(syscalls as *const SyscallTable);
-        let mut cfg = params_def::Config { gc_interval: 0 };
+        let mut cfg = params_def::Config { gc_interval_ms: 0 };
         if !params.is_null() && params_len >= 4 && *params == 0xFE && *params.add(1) == 0x01 {
             params_def::parse_tlv(&mut cfg, params, params_len);
         }
@@ -111,10 +114,10 @@ pub unsafe extern "C" fn module_new(
                 b"[admin_router] a downstream pair is wired in one direction only",
             );
         }
-        if cfg.gc_interval != 0 && (obj_req < 0 || body_req < 0) {
+        if cfg.gc_interval_ms != 0 && (obj_req < 0 || body_req < 0) {
             return refuse(
                 sys,
-                b"[admin_router] gc_interval needs the object and body pairs",
+                b"[admin_router] gc_interval_ms needs the object and body pairs",
             );
         }
         let rc = body::module_new_with_objects_impl(
@@ -133,7 +136,7 @@ pub unsafe extern "C" fn module_new(
         if rc != 0 {
             return rc;
         }
-        body::set_gc_interval(state_ptr, cfg.gc_interval);
+        body::set_gc_interval_ms(state_ptr, cfg.gc_interval_ms);
         0
     }
 }

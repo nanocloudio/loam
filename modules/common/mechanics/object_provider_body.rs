@@ -68,7 +68,7 @@
 use super::abi::contracts::mesh::capability as cap;
 use super::abi::contracts::storage::object as obj;
 use super::admin as aw;
-use fluxor_rt::StepReturn;
+use fluxor_rt::{dev_notify_waiters, dev_wake_self, StepReturn};
 
 use fluxor_abi::answer;
 
@@ -460,6 +460,9 @@ pub struct ModuleState {
     /// The provider selector (`provider_selector::hash` of `volume`), or 0:
     /// the graph's default `storage.object` provider.
     pub selector: u32,
+    /// A call moved something a caller told `RETRY`, `BUSY` or
+    /// `IN_PROGRESS` may be waiting on: the next step tells the waiters.
+    pub notify_owed: u8,
 }
 
 unsafe fn sys(s: &ModuleState) -> &super::SyscallTable {
@@ -1111,6 +1114,26 @@ pub unsafe fn provider_dispatch_impl(
     if s.syscalls.is_null() {
         return answer::INVALID;
     }
+    let mark = progress_mark(s);
+    let rc = dispatch(s, handle, opcode, arg, arg_len, data, data_len);
+    if progress_mark(s) != mark {
+        // What the call took or freed is the step's to carry on: a record
+        // owed to the gate, a spool to drive, a slot a waiter wants.
+        s.notify_owed = 1;
+        dev_wake_self(sys(s));
+    }
+    rc
+}
+
+unsafe fn dispatch(
+    s: &mut ModuleState,
+    handle: i32,
+    opcode: u32,
+    arg: *mut u8,
+    arg_len: usize,
+    data: *mut u8,
+    data_len: usize,
+) -> i32 {
     let a: &mut [u8] = if arg.is_null() || arg_len == 0 {
         &mut []
     } else {
@@ -2250,6 +2273,7 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         return StepReturn::error(-1);
     }
     s.now_ms = now_ms(s);
+    let mark = progress_mark(s);
     read_answers(s);
     expire(s);
     drive_spools(s);
@@ -2263,7 +2287,120 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         }
         sent += 1;
     }
+    arm_wake(s, mark);
     StepReturn::Continue
+}
+
+/// What a step or a call moves on, folded into one word: two equal marks
+/// around one mean it changed nothing. Timestamps are left out, since a
+/// caller asking again restamps them.
+fn progress_mark(s: &ModuleState) -> u64 {
+    let mut m = super::wake::Mark::new();
+    m.all(&[
+        u64::from(s.answers),
+        u64::from(s.expired),
+        u64::from(s.sent_records),
+        u64::from(s.out_len),
+        u64::from(s.chunk_len),
+        u64::from(s.chunk_holder),
+        u64::from(s.spool_faults),
+        u64::from(s.spill.off),
+        u64::from(s.spill.len),
+        u64::from(s.spill.busy),
+        u64::from(s.protocol_errors),
+        u64::from(s.stray_answers),
+    ]);
+    let mut i = 0;
+    while i < GRANTS {
+        let g = &s.grants[i];
+        m.add(u64::from(g.state) | u64::from(g.collected) << 8 | u64::from(g.close_owed) << 16);
+        i += 1;
+    }
+    let mut i = 0;
+    while i < PENDING {
+        let o = &s.ops[i];
+        m.add(u64::from(o.state) | u64::from(o.stage) << 8 | u64::from(o.spool.st) << 16);
+        m.add(o.sent);
+        m.add(u64::from(o.cid));
+        m.add(u64::from(s.aborts[i].owed));
+        i += 1;
+    }
+    let mut i = 0;
+    while i < STREAMS {
+        let st = &s.streams[i];
+        m.add(u64::from(st.in_use) | u64::from(st.decided) << 8 | u64::from(st.spool.st) << 16);
+        m.add(st.written);
+        i += 1;
+    }
+    let mut i = 0;
+    while i < READS {
+        let r = &s.reads[i];
+        m.add(u64::from(r.in_use) | u64::from(r.fetch) << 8);
+        m.add(r.win_off);
+        m.add(u64::from(r.win_len));
+        i += 1;
+    }
+    let mut i = 0;
+    while i < LISTS {
+        m.add(u64::from(s.lists[i].in_use) | u64::from(s.lists[i].len) << 8);
+        i += 1;
+    }
+    m.get()
+}
+
+/// Tell the callers this provider answered `RETRY`, `BUSY` or
+/// `IN_PROGRESS` when anything moved, carry on next pass while it does,
+/// and otherwise arm the earliest deadline left: a request's hold, an
+/// upload's restart, a grant's collection. The rest waits on the gate's
+/// answers, a drained link or the `fs` provider.
+unsafe fn arm_wake(s: &mut ModuleState, mark: u64) {
+    let sys = &*s.syscalls;
+    let moved = progress_mark(s) != mark;
+    if moved || s.notify_owed != 0 {
+        s.notify_owed = 0;
+        dev_notify_waiters(sys);
+    }
+    if moved {
+        dev_wake_self(sys);
+        return;
+    }
+    let now = s.now_ms;
+    let hold = super::limits::OBJECT_HOLD_MS;
+    let mut next = u64::MAX;
+    let mut until = |at: u64| next = next.min(at.saturating_sub(now).max(1));
+    let mut i = 0;
+    while i < PENDING {
+        let o = &s.ops[i];
+        match o.state {
+            O_DECIDED if o.stream == 0xFF => until(o.decided_ms.saturating_add(hold + 1)),
+            O_SENT => until(o.started_ms.saturating_add(hold + 1)),
+            O_SEND if o.src == SRC_MEM => until(o.started_ms.saturating_add(hold + 1)),
+            O_SEND if o.resume_ms > now => until(o.resume_ms),
+            _ => {}
+        }
+        i += 1;
+    }
+    let mut g = 0;
+    while g < GRANTS {
+        let gr = &s.grants[g];
+        if gr.state != G_FREE && !(gr.state == G_GRANTED && gr.collected != 0) {
+            until(gr.decided_ms.saturating_add(hold + 1));
+        }
+        g += 1;
+    }
+    let mut r = 0;
+    while r < READS {
+        let rd = &s.reads[r];
+        if rd.in_use != 0 && rd.fetch == 2 {
+            until(rd.started_ms.saturating_add(hold + 1));
+        }
+        r += 1;
+    }
+    if next != u64::MAX {
+        let mut w = super::wake::Wake::new(super::wake::now_ms(sys));
+        w.within(next.min(u64::from(u32::MAX)) as u32);
+        w.arm(sys);
+    }
 }
 
 /// Offer the owed record; true once the link has taken it.

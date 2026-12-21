@@ -29,6 +29,8 @@ use fluxor_rt::StepReturn;
 
 use fluxor_abi::answer;
 
+use super::wake::{self, Wake};
+
 /// The largest `Propose`.
 const READ_BUF: usize = super::wire::PROPOSE_HDR + super::wire::MAX_INNER;
 /// Reassembly capacity for `metadata_ops`. Holds one maximal record
@@ -39,9 +41,12 @@ const OPS_ASM: usize = READ_BUF * 2;
 pub const MODE_SINGLE_REPLICA: u8 = 0;
 pub const MODE_REPLICATED: u8 = 1;
 /// Re-forward a pending proposal if its commit hasn't round-tripped
-/// within this many ticks (~10 s at 20 TPS, ~2.5 s at 250 µs ticks —
-/// generously past any election + group-commit latency).
-pub const FORWARD_RETRY_TICKS: u16 = 200;
+/// within this many milliseconds: past an election and a group commit.
+pub const FORWARD_RETRY_MS: u32 = 1_000;
+
+/// How soon a refused draw of the boot nonce is asked again: the
+/// platform's entropy is not ready yet.
+const NONCE_RETRY_MS: u32 = 10;
 
 /// The most partitions one proposer writes to: as many as a replica
 /// group's one `consensus` hosts.
@@ -66,8 +71,8 @@ const RESULT_MAX: usize = if super::wire::COMMITTED_HDR + super::wire::MAX_INNER
 pub struct BootEntry {
     /// `BOOT_REC_*`.
     pub state: u8,
-    /// Ticks since it was forwarded.
-    pub age: u16,
+    /// When it was forwarded (`wake::now_ms`).
+    pub sent_ms: u32,
     pub correlation_id: u32,
 }
 
@@ -95,13 +100,13 @@ pub struct PendingEntry {
     pub seq: u32,
     /// Replicated mode: set once the proposal has been forwarded to
     /// the Clustor channel; cleared again by the catch-up if no commit
-    /// arrives within FORWARD_RETRY_TICKS (proposals sent before the
+    /// arrives within FORWARD_RETRY_MS (proposals sent before the
     /// group elects a leader are consumed and lost — at-least-once
     /// delivery is required, and consumers make duplicates idempotent
     /// via revision-gated upserts). Replayed WAL entries start at 0.
     pub forwarded: u8,
-    /// Ticks since forwarding (see `forwarded`).
-    pub forward_age: u16,
+    /// When it was forwarded (`wake::now_ms`; see `forwarded`).
+    pub forwarded_ms: u32,
     pub correlation_id: u32,
     /// The correlation id the producer chose, carried alongside the
     /// node-scoped `correlation_id` this proposer assigns. The
@@ -222,7 +227,8 @@ pub struct ModuleState {
     /// commit whose (local-counter) id collides with its own.
     pub self_id: u8,
     pub next_epoch: u64,
-    pub ticks: u32,
+    /// When the next heartbeat line is due (`wake::now_ms`).
+    pub beat_at_ms: u32,
     pub proposed: u32,
     pub committed: u32,
     pub aborted: u32,
@@ -589,7 +595,7 @@ unsafe fn reserve_pending(
         slot.replayed = replayed as u8;
         slot.seq = seq;
         slot.forwarded = 0;
-        slot.forward_age = 0;
+        slot.forwarded_ms = 0;
         slot.origin_correlation_id = p.correlation_id;
         slot.correlation_id = id;
         slot.inner_len = p.inner.len() as u16;
@@ -776,8 +782,10 @@ unsafe fn forward(
 }
 
 /// Move the pending table on, oldest proposal first: to the group, or,
-/// with no group, straight to its commit. Bounded by the step budget.
-unsafe fn drive(s: &mut ModuleState, sys: &super::SyscallTable) {
+/// with no group, straight to its commit. Bounded by the step budget: a
+/// full budget with more to send, and each resend deadline, go into `w`.
+unsafe fn drive(s: &mut ModuleState, sys: &super::SyscallTable, w: &mut Wake) {
+    let now = w.now();
     const N: usize = super::limits::OPS_PER_STEP as usize;
     // The N oldest entries still to leave, in order.
     let mut next: [(u32, usize); N] = [(0, 0); N];
@@ -788,14 +796,14 @@ unsafe fn drive(s: &mut ModuleState, sys: &super::SyscallTable) {
             continue;
         }
         if slot.forwarded != 0 {
-            slot.forward_age = slot.forward_age.saturating_add(1);
-            if slot.forward_age < FORWARD_RETRY_TICKS {
+            let resend = slot.forwarded_ms.wrapping_add(FORWARD_RETRY_MS);
+            if !wake::due(now, resend) {
+                w.at(resend);
                 continue;
             }
             // No commit came: it was proposed to a group with no leader,
             // most likely. Send it again.
             slot.forwarded = 0;
-            slot.forward_age = 0;
         }
         let seq = slot.seq;
         let mut at = count;
@@ -807,9 +815,12 @@ unsafe fn drive(s: &mut ModuleState, sys: &super::SyscallTable) {
         }
         if at < N {
             next[at] = (seq, i);
-            if count < N {
-                count += 1;
-            }
+        }
+        if count == N {
+            // More is owed than one step sends.
+            w.again();
+        } else {
+            count += 1;
         }
     }
     for &(_, at) in next.iter().take(count) {
@@ -825,7 +836,7 @@ unsafe fn drive(s: &mut ModuleState, sys: &super::SyscallTable) {
                 return;
             }
             s.pending[at].forwarded = 1;
-            s.pending[at].forward_age = 0;
+            s.pending[at].forwarded_ms = now;
         } else {
             if !flush_results(s, sys) {
                 return;
@@ -839,10 +850,11 @@ unsafe fn drive(s: &mut ModuleState, sys: &super::SyscallTable) {
 /// record in each partition. Its commit is past everything the group had
 /// committed when it was proposed, which is what lets a consumer answer
 /// reads from its own state.
-unsafe fn boot_records(s: &mut ModuleState, sys: &super::SyscallTable) {
+unsafe fn boot_records(s: &mut ModuleState, sys: &super::SyscallTable, w: &mut Wake) {
     if s.replay_outstanding != 0 || s.nonce_drawn == 0 {
         return;
     }
+    let now = w.now();
     let partitions = (s.partitions as usize).min(MAX_PARTITIONS);
     let mut sent = 0u32;
     for i in 0..partitions {
@@ -850,8 +862,9 @@ unsafe fn boot_records(s: &mut ModuleState, sys: &super::SyscallTable) {
         match b.state {
             BOOT_REC_DONE => continue,
             BOOT_REC_SENT => {
-                b.age = b.age.saturating_add(1);
-                if b.age < FORWARD_RETRY_TICKS {
+                let resend = b.sent_ms.wrapping_add(FORWARD_RETRY_MS);
+                if !wake::due(now, resend) {
+                    w.at(resend);
                     continue;
                 }
                 b.state = BOOT_REC_OWED;
@@ -859,6 +872,7 @@ unsafe fn boot_records(s: &mut ModuleState, sys: &super::SyscallTable) {
             _ => {}
         }
         if sent >= super::limits::OPS_PER_STEP {
+            w.again();
             continue;
         }
         if s.boot_records[i].correlation_id == 0 {
@@ -874,7 +888,7 @@ unsafe fn boot_records(s: &mut ModuleState, sys: &super::SyscallTable) {
                 return;
             }
             s.boot_records[i].state = BOOT_REC_SENT;
-            s.boot_records[i].age = 0;
+            s.boot_records[i].sent_ms = now;
         } else {
             if !flush_results(s, sys) {
                 return;
@@ -1103,19 +1117,19 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         return StepReturn::error(-1);
     }
     let s = &mut *(state_ptr as *mut ModuleState);
-    s.ticks = s.ticks.wrapping_add(1);
-
     let syscalls = match s.syscalls.as_ref() {
         Some(t) => t,
         None => return StepReturn::error(-1),
     };
+    let mut w = Wake::new(wake::now_ms(syscalls));
 
     // The WAL's boot owns the step until it is done. A proposal taken
     // before the open decides would have no log to land in, and one
     // taken before the replay finishes would race the replayed ones for
-    // pending slots and correlation ids. Nothing is read meanwhile.
+    // pending slots and correlation ids. Nothing is read meanwhile: the
+    // provider's answer, or the replay's next pass, steps it again.
     if !boot(state_ptr, syscalls) {
-        return StepReturn::Continue;
+        return arm(&*(state_ptr as *const ModuleState), syscalls, w);
     }
     let s = &mut *(state_ptr as *mut ModuleState);
 
@@ -1152,6 +1166,9 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         loop {
             let space = OPS_ASM - s.ops_asm_len;
             if space < READ_BUF {
+                // The channel may hold more than the buffer took, and
+                // bytes left unread do not wake this module again.
+                w.again();
                 break;
             }
             let n = (syscalls.channel_read)(
@@ -1246,6 +1263,9 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         admit_proposal(s, &decoded);
         handled = handled.wrapping_add(1);
     }
+    if handled >= super::limits::OPS_PER_STEP {
+        w.again();
+    }
     // Keep whatever the step budget did not reach. Records left here
     // are pending work, not discarded work.
     if ops_off > 0 {
@@ -1267,8 +1287,10 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     // ── 2. Send what is pending on its way, then this start's boot
     // records, which go after everything replayed.
     if draw_nonce(s, syscalls) {
-        drive(s, syscalls);
-        boot_records(s, syscalls);
+        drive(s, syscalls, &mut w);
+        boot_records(s, syscalls, &mut w);
+    } else {
+        w.within(NONCE_RETRY_MS);
     }
 
     // WAL rotation: once replay has drained AND no pending proposal
@@ -1294,5 +1316,13 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         }
     }
 
+    arm(s, syscalls, w)
+}
+
+/// Arm the earliest of what this step left pending, and the heartbeat.
+/// Everything else waits on a channel or on the provider's answer.
+unsafe fn arm(s: &ModuleState, sys: &super::SyscallTable, mut w: Wake) -> StepReturn {
+    w.at(s.beat_at_ms);
+    w.arm(sys);
     StepReturn::Continue
 }

@@ -89,7 +89,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             0 => {
                 let Ok(n) = body_wire::encode_put_req(&mut s.tx_buf, BODY) else {
                     fail(sys, s, b"[body_e2e] FAIL encode");
-                    return StepReturn::Continue;
+                    return StepReturn::Done;
                 };
                 s.tx.stage(PUT_CID, n);
                 s.tx.flush(sys, s.req_out, &s.tx_buf);
@@ -102,20 +102,20 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 let want = if s.phase == 1 { PUT_CID } else { GET_CID };
                 if s.rx.cid() != want {
                     fail(sys, s, b"[body_e2e] FAIL cid");
-                    return StepReturn::Continue;
+                    return StepReturn::Done;
                 }
                 if s.phase == 1 {
                     match body_wire::decode_put_resp(s.rx.record()) {
                         Ok(d) => s.digest.copy_from_slice(d),
                         Err(_) => {
                             fail(sys, s, b"[body_e2e] FAIL put-resp");
-                            return StepReturn::Continue;
+                            return StepReturn::Done;
                         }
                     }
                     s.rx.take();
                     let Ok(m) = body_wire::encode_get_req(&mut s.tx_buf, &s.digest) else {
                         fail(sys, s, b"[body_e2e] FAIL get-enc");
-                        return StepReturn::Continue;
+                        return StepReturn::Done;
                     };
                     s.tx.stage(GET_CID, m);
                     s.tx.flush(sys, s.req_out, &s.tx_buf);
@@ -134,6 +134,10 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 }
             }
             _ => {}
+        }
+        // The verdict is logged: the probe has nothing left to do.
+        if s.phase == 3 {
+            return StepReturn::Done;
         }
         StepReturn::Continue
     }

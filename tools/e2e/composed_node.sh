@@ -40,7 +40,7 @@
 # the linker resolved for a different mapping. Only a real graph runs
 # a module the way a module is run.
 #
-# Usage: tools/e2e/composed_node.sh [total] [inject_period] [batch]
+# Usage: tools/e2e/composed_node.sh [total] [inject_period_ms] [batch]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 . tools/e2e/graph_run.sh
@@ -64,14 +64,14 @@ rm -rf wal raft "$PROPOSER_WAL" "$LOG"
 
 PORT=$(free_port)
 sed -e "s|      total: .*|      total: $TOTAL|" \
-    -e "s|      inject_period: .*|      inject_period: $INJECT_PERIOD|" \
+    -e "s|      inject_period_ms: .*|      inject_period_ms: $INJECT_PERIOD|" \
     -e "s|      batch_per_step: .*|      batch_per_step: $BATCH|" \
     -e "s|wal_path: .*|wal_path: \"$PROPOSER_WAL\"|" \
     -e "s|listen_port: .*|listen_port: $PORT|" \
     "$GRAPH" > "$RENDERED"
 
 echo "[composed] offering $TOTAL bind requests at the namespace surface"
-echo "[composed] (batch $BATCH every $INJECT_PERIOD ticks)"
+echo "[composed] (batch $BATCH every $INJECT_PERIOD ms)"
 
 hex() { printf '%d' "0x${1:-0}"; }
 # No match is a normal state, not an error: the poll loop runs before
@@ -205,7 +205,7 @@ fi
 AGAIN="target/loam_composed_node_again.log"
 rm -f "$AGAIN"
 # Nothing is offered this time: what the router holds is what it was given.
-sed -i -e "s|      warmup_ticks: .*|      warmup_ticks: 100000000|" "$RENDERED"
+sed -i -e "s|      warmup_ms: .*|      warmup_ms: 100000000|" "$RENDERED"
 timeout "$RUN_SECONDS" fluxor run "$RENDERED" > "$AGAIN" 2>&1 &
 runner=$!
 trap reap EXIT

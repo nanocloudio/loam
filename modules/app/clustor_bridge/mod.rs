@@ -46,6 +46,9 @@ pub mod wire;
 pub mod wire_channels;
 use wire as clustor_wire;
 
+#[path = "../../common/mechanics/wake.rs"]
+pub mod wake;
+
 #[path = "../../common/replicated/clustor_bridge_body.rs"]
 pub mod body;
 use body::ModuleState;
@@ -132,19 +135,28 @@ pub unsafe extern "C" fn module_new(
 pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let rc = body::module_step_impl(state);
-        let s = &*(state as *const ModuleState);
-        // Power-of-two mask rather than a remainder: a remainder by a
-        // runtime value pulls a divide-by-zero panic path into a build
-        // that must stay panic-free.
-        if s.ticks & 0x7FF == 0 && !s.syscalls.is_null() {
-            heartbeat(s);
+        let s = &mut *(state as *mut ModuleState);
+        if !s.syscalls.is_null() && matches!(rc, StepReturn::Continue) {
+            let sys = &*s.syscalls;
+            let now = wake::now_ms(sys);
+            if wake::due(now, s.beat_at_ms) {
+                s.beat_at_ms = now.wrapping_add(BEAT_MS);
+                heartbeat(s);
+            }
+            // Armed whatever telemetry does: the rig scenarios read it.
+            let mut w = wake::Wake::new(now);
+            w.at(s.beat_at_ms);
+            w.arm(sys);
         }
         rc
     }
 }
 
+/// Milliseconds between heartbeat lines.
+const BEAT_MS: u32 = 2_000;
+
 /// Proposals passed on, commits passed back, captures asked for, images
-/// handed over, steps held by a gap, records this module could not place,
+/// handed over, gaps a stream stopped at, records this module could not place,
 /// and the quorum the last commit was proved under. ASCII only, since `dev_log` strips NULs, and eight digits each:
 /// a counter that wraps at a hundred reads as "did nothing".
 unsafe fn heartbeat(s: &ModuleState) {
@@ -170,5 +182,5 @@ unsafe fn heartbeat(s: &ModuleState) {
         }
         at += 11;
     }
-    dev_log(&*s.syscalls, 3, m.as_ptr(), m.len());
+    unsafe { dev_log(&*s.syscalls, 3, m.as_ptr(), m.len()) };
 }

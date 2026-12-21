@@ -27,6 +27,9 @@ pub mod body_wire;
 #[path = "../../common/mechanics/loam_admin_wire.rs"]
 pub mod admin;
 
+#[path = "../../common/mechanics/wake.rs"]
+pub mod wake;
+
 #[path = "../../common/mechanics/object_provider_body.rs"]
 pub mod body;
 

@@ -513,6 +513,20 @@ fn settle(s: &mut ModuleState, partition: u16, index: u64, installed: bool) {
     s.snap.mode = SNAP_SETTLE;
 }
 
+/// Where the capture or image under way stands, folded into three words:
+/// they change whenever the step moved it on.
+pub fn progress(s: &ModuleState) -> [u64; 3] {
+    let n = &s.snap;
+    [
+        u64::from(n.mode)
+            | u64::from(n.phase) << 8
+            | u64::from(n.tries) << 16
+            | u64::from(n.ended | n.failed << 1 | n.got_state << 2 | n.installed << 3) << 24,
+        u64::from(n.snap_idx) | u64::from(n.len) << 32,
+        u64::from(n.lease_at),
+    ]
+}
+
 /// Drive what is under way one step further.
 ///
 /// # Safety

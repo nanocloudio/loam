@@ -33,6 +33,9 @@ pub mod reply_out;
 #[path = "../../common/mechanics/wal_io.rs"]
 pub mod wal;
 
+#[path = "../../common/mechanics/wake.rs"]
+pub mod wake;
+
 #[path = "../../common/replicated/raft_proposer_body.rs"]
 pub mod body;
 
@@ -138,10 +141,16 @@ pub unsafe extern "C" fn module_new(
 #[no_mangle]
 #[link_section = ".text.module_step"]
 pub unsafe extern "C" fn module_step(state_ptr: *mut u8) -> StepReturn {
-    let rc = unsafe { body::module_step_impl(state_ptr) };
+    // The heartbeat first: the step arms its next line with everything
+    // else it leaves pending.
     unsafe { heartbeat(state_ptr) };
-    rc
+    unsafe { body::module_step_impl(state_ptr) }
 }
+
+/// Milliseconds between heartbeat lines. The composed-node gate and the
+/// metadata-plane rig scenarios read them, so they run whether or not
+/// telemetry is collected.
+const BEAT_MS: u32 = 2_000;
 
 /// Periodic heartbeat: what the plane has taken in and what it has
 /// resolved.
@@ -159,17 +168,16 @@ unsafe fn heartbeat(state_ptr: *mut u8) {
     if state_ptr.is_null() {
         return;
     }
-    let s = &*(state_ptr as *const body::ModuleState);
-    // Power-of-two mask rather than a remainder: a remainder by a
-    // runtime value pulls a divide-by-zero panic path into a build
-    // that must stay panic-free.
-    if s.ticks & 0x7FF != 0 {
-        return;
-    }
+    let s = &mut *(state_ptr as *mut body::ModuleState);
     let sys = match s.syscalls.as_ref() {
         Some(t) => t,
         None => return,
     };
+    let now = wake::now_ms(sys);
+    if !wake::due(now, s.beat_at_ms) {
+        return;
+    }
+    s.beat_at_ms = now.wrapping_add(BEAT_MS);
     let mut line =
         *b"[loam-mp] wal=+00000000 p=00000000 c=00000000 a=00000000 e=00000000 q=00000000 b=00000000";
     // Report the descriptor when the WAL opened, and the provider's

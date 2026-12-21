@@ -73,7 +73,7 @@ use super::ec::MAX_SHARDS;
 use super::member_io::{now_ms, Inflight, MemberPull, Members};
 use super::placement::Fleet;
 use super::placement_wire::MAX_FLEET;
-use fluxor_rt::StepReturn;
+use fluxor_rt::{dev_wake_self, StepReturn};
 
 /// Member port pairs this router wires.
 pub const MEMBERS: usize = super::limits::ROUTER_MEMBERS;
@@ -159,7 +159,7 @@ pub struct ModuleState {
     pub assembly: Assembly,
     pub blob_buf: [u8; BLOB_BUF],
     pub scratch: [u8; SCRATCH],
-    /// EC scrub (active when `scrub_interval` != 0): SCAN one page
+    /// EC scrub (active when `scrub_interval_ms` != 0): SCAN one page
     /// of one member's key inventory per interval, identify each
     /// shard blob (IDENT: the blob's header carries body digest,
     /// geometry, and index), HEAD-probe every ranked home, then
@@ -171,7 +171,9 @@ pub struct ModuleState {
     /// One body is processed at a time; a stray is only deleted in
     /// a round where nothing needed repairing, so cleanup can
     /// never race the copy it depends on.
-    pub scrub_interval: u32,
+    pub scrub_interval_ms: u32,
+    /// When the next scrub page is due (`now_ms`).
+    pub scrub_at_ms: u64,
     pub scrub_target: u8,
     pub scrub_cursor: u32,
     pub scrub_scan_inflight: u8,
@@ -201,7 +203,6 @@ pub struct ModuleState {
     pub scrub_cleanups: u32,
     pub scrub_lost: u32,
     pub scrub_skipped: u32,
-    pub ticks: u32,
     pub fanned_out: u32,
     pub upstream_acked: u32,
     pub upstream_naked: u32,
@@ -231,7 +232,7 @@ pub unsafe fn module_new_impl(
     resp_chans: &[i32],
     k: u8,
     m: u8,
-    scrub_interval: u32,
+    scrub_interval_ms: u32,
     state_ptr: *mut u8,
     state_size: usize,
     syscalls: *const super::SyscallTable,
@@ -260,7 +261,7 @@ pub unsafe fn module_new_impl(
     }
     s.ec_k = k;
     s.ec_m = m;
-    s.scrub_interval = scrub_interval;
+    s.scrub_interval_ms = scrub_interval_ms;
     let n = req_chans.len();
     for i in 0..n {
         s.fleet_members[i] = i as u8;
@@ -274,9 +275,9 @@ pub unsafe fn module_new_impl(
 ///
 /// # Safety
 /// `state_ptr` points to the `ModuleState` a `module_new_*` call initialised.
-pub unsafe fn set_scrub_interval(state_ptr: *mut u8, interval: u32) {
+pub unsafe fn set_scrub_interval_ms(state_ptr: *mut u8, interval_ms: u32) {
     let s = &mut *(state_ptr as *mut ModuleState);
-    s.scrub_interval = interval;
+    s.scrub_interval_ms = interval_ms;
 }
 
 /// Replace the cached fleet snapshot. Members are member slot indices.
@@ -383,12 +384,12 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         return StepReturn::error(-1);
     }
     let s = &mut *(state_ptr as *mut ModuleState);
-    s.ticks = s.ticks.wrapping_add(1);
     let syscalls = match s.syscalls.as_ref() {
         Some(t) => t,
         None => return StepReturn::error(-1),
     };
     s.now_ms = now_ms(syscalls);
+    let mark = progress_mark(s);
 
     // ── 0. Offer what is owed, upstream and to members. ─────────
     s.up_tx.flush(syscalls, s.up_out_chan);
@@ -432,14 +433,8 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     }
 
     // ── 3. Scrub: kick one SCAN when due and idle. ──────────────
-    if s.scrub_interval != 0
-        && s.members.count != 0
-        && s.scrub_scan_inflight == 0
-        && s.scrub_busy == 0
-        && s.scrub_q_len == 0
-        && s.ticks.is_multiple_of(s.scrub_interval)
-        && admits(s)
-    {
+    if scrub_idle(s) && s.now_ms >= s.scrub_at_ms && admits(s) {
+        s.scrub_at_ms = s.now_ms.saturating_add(u64::from(s.scrub_interval_ms));
         scrub_kick(s, syscalls);
     }
 
@@ -500,7 +495,88 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     }
 
     s.up_tx.flush(syscalls, s.up_out_chan);
+    arm_wake(s, syscalls, mark);
     StepReturn::Continue
+}
+
+/// The scrub is on and idle: the next page may start once it is due.
+fn scrub_idle(s: &ModuleState) -> bool {
+    s.scrub_interval_ms != 0
+        && s.members.count != 0
+        && s.scrub_scan_inflight == 0
+        && s.scrub_busy == 0
+        && s.scrub_q_len == 0
+}
+
+/// What a step moves on, folded into one word: two equal marks around a
+/// step mean it changed nothing.
+fn progress_mark(s: &ModuleState) -> u64 {
+    let mut m = super::wake::Mark::new();
+    m.all(&[
+        u64::from(s.fanned_out),
+        u64::from(s.upstream_acked),
+        u64::from(s.upstream_naked),
+        u64::from(s.reconstructions),
+        u64::from(s.stale_answers),
+        u64::from(s.member_timeouts),
+        u64::from(s.apply_errors),
+        u64::from(s.up_cid),
+        u64::from(s.scrub_scans),
+        u64::from(s.scrub_probes),
+        u64::from(s.scrub_replaced),
+        u64::from(s.scrub_repairs),
+        u64::from(s.scrub_repairs_ok),
+        u64::from(s.scrub_repairs_failed),
+        u64::from(s.scrub_cleanups),
+        u64::from(s.scrub_lost),
+        u64::from(s.scrub_skipped),
+        u64::from(s.scrub_cursor),
+        s.fleet_epoch,
+        s.inflight.awaited() as u64,
+        u64::from(
+            s.scrub_scan_inflight
+                | s.scrub_busy << 1
+                | u8::from(s.up_tx.is_empty()) << 2
+                | u8::from(s.up_rx.busy()) << 3,
+        ),
+        u64::from(s.scrub_q_len) | u64::from(s.scrub_q_pos) << 8,
+        u64::from(s.join_gen),
+    ]);
+    let mut i = 0;
+    while i < s.joins.len() {
+        m.add(u64::from(s.joins[i].in_use));
+        i += 1;
+    }
+    m.get()
+}
+
+/// Carry on next pass while the step moved anything (a per-step budget
+/// may have left work); otherwise arm the earliest deadline left: an
+/// awaited answer's, a member's owed frame's, the next scrub page. The
+/// rest waits on a channel or a drain.
+unsafe fn arm_wake(s: &ModuleState, sys: &super::SyscallTable, mark: u64) {
+    if progress_mark(s) != mark {
+        dev_wake_self(sys);
+        return;
+    }
+    let deadline = super::limits::MEMBER_DEADLINE_MS;
+    let mut at = u64::MAX;
+    if let Some(t) = s.inflight.next_expiry(deadline) {
+        at = at.min(t);
+    }
+    if let Some(t) = s.members.next_stall(deadline) {
+        at = at.min(t);
+    }
+    if scrub_idle(s) {
+        at = at.min(s.scrub_at_ms);
+    }
+    // One already past was held back by `admits`: the drain that lets
+    // work in again wakes the step.
+    if at != u64::MAX && at > s.now_ms {
+        let mut w = super::wake::Wake::new(super::wake::now_ms(sys));
+        w.within((at - s.now_ms).min(u64::from(u32::MAX)) as u32);
+        w.arm(sys);
+    }
 }
 
 /// New work may be taken: the upstream queue has room for the one

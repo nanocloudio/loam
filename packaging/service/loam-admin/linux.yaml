@@ -48,12 +48,12 @@ params:
     required: true
     example: /var/lib/loam/bodies
     description: "Directory holding the bodies, one file per content digest"
-  gc_interval:
+  gc_interval_ms:
     type: integer
     default: 0
     min: 0
     max: 4294967295
-    description: Steps between orphan-sweep pages; 0 leaves the sweep off
+    description: Milliseconds between orphan-sweep pages; 0 leaves the sweep off
   ca:
     type: file
     required: true
@@ -87,7 +87,7 @@ modules:
 
   - name: admin_router
     variant: node
-    gc_interval: ${param:gc_interval}
+    gc_interval_ms: ${param:gc_interval_ms}
 
   - name: namespace_router
     variant: node

@@ -2,11 +2,12 @@
 // Namespace surface e2e probe: BIND, RENAME and DELETE through the
 // `storage.namespace` contract, each read back with LOOKUP and STAT.
 //
-// A write the provider has not decided (`IN_PROGRESS`) is asked again next
-// step with the same bytes, as the contract has it, so on a replicated
-// namespace every step here is a commit. Once its own are done the probe
-// waits for each other node's, which it can only read if this node applies
-// what it did not propose, or was sent it in an image.
+// A write the provider has not decided (`IN_PROGRESS`) is asked again with
+// the same bytes when the provider says it may be, as the contract has it,
+// so on a replicated namespace every step here is a commit. Once its own
+// are done the probe looks every `PEER_POLL_MS` for each other node's,
+// which it can only read if this node applies what it did not propose, or
+// was sent it in an image.
 //
 // Every write may be repeated against a namespace that already holds its
 // result, so a node that comes back runs the probe again.
@@ -33,8 +34,11 @@ fluxor_rt::define_params! {
         => |s, d, len| { s.nodes = p_u32(d, len, 0, 1); };
 }
 
-/// Steps between two log lines.
-const REPORT: u32 = 0x1FF;
+/// Milliseconds between two log lines. The composed-node and multi-node
+/// gates read them, so they run whether or not telemetry is collected.
+const REPORT_MS: u32 = 1_000;
+/// Milliseconds between two looks for another node's key.
+const PEER_POLL_MS: u32 = 50;
 /// The first step that is not a write of this node's.
 const PEERS: u8 = 10;
 const PASSED: u8 = 0xFE;
@@ -45,7 +49,8 @@ pub struct ModuleState {
     syscalls: *const SyscallTable,
     self_id: u32,
     nodes: u32,
-    ticks: u32,
+    /// When the next log line is due (`dev_millis`, wrapping).
+    report_at_ms: u32,
     step: u8,
     /// The peer whose key is being waited for.
     peer: u32,
@@ -81,7 +86,7 @@ pub unsafe extern "C" fn module_new(
         }
         let s = &mut *(state_ptr as *mut ModuleState);
         s.syscalls = syscalls as *const SyscallTable;
-        s.ticks = 0;
+        s.report_at_ms = 0;
         s.step = 0;
         s.peer = 0;
         set_defaults(s);
@@ -185,9 +190,10 @@ pub unsafe extern "C" fn module_step(state_ptr: *mut u8) -> StepReturn {
         let Some(sys) = s.syscalls.as_ref() else {
             return StepReturn::error(-1);
         };
-        s.ticks = s.ticks.wrapping_add(1);
-        if s.ticks & REPORT == 0 {
+        let now = dev_millis(sys) as u32;
+        if due(now, s.report_at_ms) {
             report(s, sys);
+            s.report_at_ms = now.wrapping_add(REPORT_MS);
         }
         let me = s.self_id;
         let (a, b, c) = (key(me, b'a'), key(me, b'b'), key(me, b'c'));
@@ -214,19 +220,27 @@ pub unsafe extern "C" fn module_step(state_ptr: *mut u8) -> StepReturn {
             8 => delete(sys, &c),
             9 => absent(bound(sys, &c)),
             PEERS => {
+                while s.peer < s.nodes && bound(sys, &key(s.peer, b'b')) == 0 {
+                    s.peer += 1;
+                }
                 if s.peer >= s.nodes {
                     s.step = PASSED;
                     report(s, sys);
-                } else if bound(sys, &key(s.peer, b'b')) == 0 {
-                    s.peer += 1;
+                    return arm(s, sys, now, 0);
                 }
-                return StepReturn::Continue;
+                // A key not bound yet is decided, not pending: nothing
+                // wakes the probe for it, so it looks again later.
+                return arm(s, sys, now, PEER_POLL_MS);
             }
-            _ => return StepReturn::Continue,
+            _ => return arm(s, sys, now, 0),
         };
         match said {
+            // The provider steps the probe when it may be decided.
             WriteAnswer::Pending | WriteAnswer::Decided(answer::RETRY) => {}
-            WriteAnswer::Decided(0) => s.step += 1,
+            WriteAnswer::Decided(0) => {
+                s.step += 1;
+                dev_wake_self(sys);
+            }
             WriteAnswer::Decided(rc) => {
                 s.failed_at = s.step;
                 s.failed_rc = rc;
@@ -234,8 +248,26 @@ pub unsafe extern "C" fn module_step(state_ptr: *mut u8) -> StepReturn {
                 report(s, sys);
             }
         }
-        StepReturn::Continue
+        arm(s, sys, now, 0)
     }
+}
+
+/// `at` has come, across the clock's wrap.
+fn due(now: u32, at: u32) -> bool {
+    now.wrapping_sub(at) as i32 >= 0
+}
+
+/// Arm the next log line, or `poll_ms` from now when that is sooner.
+unsafe fn arm(s: &ModuleState, sys: &SyscallTable, now: u32, poll_ms: u32) -> StepReturn {
+    let mut ms = s.report_at_ms.wrapping_sub(now);
+    if due(now, s.report_at_ms) {
+        ms = 1;
+    }
+    if poll_ms != 0 && poll_ms < ms {
+        ms = poll_ms;
+    }
+    dev_wake_in(sys, ms.min(REPORT_MS) * 1000);
+    StepReturn::Continue
 }
 
 /// Say how far the probe is. The verdict repeats for the same reason the

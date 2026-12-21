@@ -137,7 +137,7 @@ larger than one record streams: `object_provider` spools it under
 `spool_dir` and writes it as one `PUT_FILE` stream, and reads come
 back in ranges pinned to the object they started on. State is in the
 WALs and the body directory, so a restart replays to the same
-contents. `gc_interval` (steps between sweep pages; 10000 here, 0 is
+contents. `gc_interval_ms` (milliseconds between sweep pages; 1000 here, 0 is
 off) sets the node's orphan sweep, which collects bodies no binding
 names and unbound object descriptors, so a `DELETE` frees its bytes and
 a body left by an interrupted write goes too — see
@@ -183,7 +183,7 @@ wiring:
 | `body_dir` | string | required | The bodies, one file per content digest |
 | `spool_dir` | string | required | Where streamed writes spool until they commit; at most 192 bytes |
 | `mesh_roots` | string | required | One or two 64-hex Ed25519 mesh roots every capability verifies against |
-| `gc_interval` | integer | 0 | Steps between orphan-sweep pages; 0 is off |
+| `gc_interval_ms` | integer | 0 | Milliseconds between orphan-sweep pages; 0 is off |
 | `front_scope` | string | `""` | The key prefix the front's capability grants and the root every request names objects under, ending `/`; at most 255 bytes |
 | `front_capability` | string | `""` | The chain the front presents, in text form (`fxcap1.…`), naming `front_scope`; at most 1375 bytes, 1 to 8 links |
 
@@ -264,7 +264,7 @@ without a restart):
 
 ```sh
 fluxor run loam-admin \
-  --param port=7443 --param mesh_roots=$(cat /etc/loam/mesh_root) --param gc_interval=0 \
+  --param port=7443 --param mesh_roots=$(cat /etc/loam/mesh_root) --param gc_interval_ms=0 \
   --param ns_wal=/var/lib/loam/ns.wal --param obj_wal=/var/lib/loam/obj.wal \
   --param body_dir=/var/lib/loam/bodies \
   --param ca=/etc/loam/ca.pem --param cert=/etc/loam/server.der --param key=/etc/loam/server.key.der
@@ -453,7 +453,7 @@ answer it fails instead. A mounted volume waits longer than a router
 can take to fall back through every replica, and renews its lease
 meanwhile, so losing a replica does not close it.
 Writes are refused while a replica is missing, and land on both once
-its member has redialled. `scrub_interval` heals under-replication in
+its member has redialled. `scrub_interval_ms` heals under-replication in
 the background once the fleet is whole.
 
 ## Replicated metadata

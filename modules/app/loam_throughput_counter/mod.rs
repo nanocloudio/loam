@@ -7,7 +7,7 @@
 //
 //   [loam-tp] w=NNNNNNNN c=NNNNNNNN a=NNNNNNNN C=NNNNNNNN A=NNNNNNNN
 //
-//   w  ticks in the window        c/a  committed/aborted this window
+//   w  ms in the window           c/a  committed/aborted this window
 //   C/A  committed/aborted since boot          (all values hex)
 //
 // Counting RECORDS, not bytes, is the whole point: a Committed carries
@@ -41,6 +41,9 @@ use load_helpers::{copy_tag, write_hex_u32};
 #[path = "../../common/mechanics/loam_decision_wire.rs"]
 pub mod wire;
 
+#[path = "../../common/mechanics/wake.rs"]
+pub mod wake;
+
 #[path = "../../common/mechanics/loam_limits.rs"]
 pub mod limits;
 
@@ -58,8 +61,8 @@ const MAX_DRAIN_PER_STEP: u32 = 32;
 fluxor_rt::define_params! {
     ModuleState;
 
-    1, report_ticks, u32, 1000
-        => |s, d, len| { s.report_ticks = p_u32(d, len, 0, 1000); };
+    1, report_ms, u32, 1000
+        => |s, d, len| { s.report_ms = p_u32(d, len, 0, 1000); };
 
     2, stream, u32, STREAM_DECISIONS
         => |s, d, len| { s.stream = p_u32(d, len, 0, STREAM_DECISIONS); };
@@ -74,9 +77,10 @@ const STREAM_ACKS: u32 = 1;
 pub struct ModuleState {
     syscalls: *const SyscallTable,
     in_chan: i32,
-    ticks: u32,
-    last_report_tick: u32,
-    report_ticks: u32,
+    /// The first step has set `last_report_ms`.
+    started: u8,
+    last_report_ms: u32,
+    report_ms: u32,
     stream: u32,
     window_committed: u32,
     window_aborted: u32,
@@ -118,8 +122,8 @@ pub unsafe extern "C" fn module_new(
         let s = &mut *(state_ptr as *mut ModuleState);
         s.syscalls = syscalls as *const SyscallTable;
         s.in_chan = in_chan;
-        s.ticks = 0;
-        s.last_report_tick = 0;
+        s.started = 0;
+        s.last_report_ms = 0;
         s.window_committed = 0;
         s.window_aborted = 0;
         s.total_committed = 0;
@@ -131,8 +135,8 @@ pub unsafe extern "C" fn module_new(
         if !params.is_null() && params_len >= 4 {
             parse_tlv(s, params, params_len);
         }
-        if s.report_ticks == 0 {
-            s.report_ticks = 1000;
+        if s.report_ms == 0 {
+            s.report_ms = 1000;
         }
         0
     }
@@ -149,12 +153,16 @@ pub unsafe extern "C" fn module_step(state_ptr: *mut u8) -> StepReturn {
             return StepReturn::error(-1);
         }
         let s = &mut *(state_ptr as *mut ModuleState);
-        s.ticks = s.ticks.wrapping_add(1);
-
         let syscalls = match s.syscalls.as_ref() {
             Some(t) => t,
             None => return StepReturn::error(-1),
         };
+        let now = wake::now_ms(syscalls);
+        if s.started == 0 {
+            s.started = 1;
+            s.last_report_ms = now;
+        }
+        let mut w = wake::Wake::new(now);
 
         if s.in_chan >= 0 {
             let mut drained: u32 = 0;
@@ -170,6 +178,10 @@ pub unsafe extern "C" fn module_step(state_ptr: *mut u8) -> StepReturn {
                 }
                 s.asm_len += n as usize;
                 drained = drained.wrapping_add(1);
+                if drained == MAX_DRAIN_PER_STEP || ASM - s.asm_len < READ_BUF {
+                    // Bytes left unread do not wake this module again.
+                    w.again();
+                }
             }
 
             let mut off = 0usize;
@@ -241,12 +253,16 @@ pub unsafe extern "C" fn module_step(state_ptr: *mut u8) -> StepReturn {
             }
         }
 
-        if s.ticks.wrapping_sub(s.last_report_tick) >= s.report_ticks {
-            emit_report(s, syscalls);
-            s.last_report_tick = s.ticks;
+        if wake::due(now, s.last_report_ms.wrapping_add(s.report_ms)) {
+            emit_report(s, syscalls, now);
+            s.last_report_ms = now;
             s.window_committed = 0;
             s.window_aborted = 0;
         }
+        // The report line is read by the load gates: it runs whether or
+        // not telemetry is collected.
+        w.at(s.last_report_ms.wrapping_add(s.report_ms));
+        w.arm(syscalls);
         StepReturn::Continue
     }
 }
@@ -257,11 +273,11 @@ fn answers(rec: &[u8]) -> bool {
     wire::decode_committed(rec).is_ok_and(|c| c.head.own() && c.head.plane != wire::PLANE_BOOT)
 }
 
-unsafe fn emit_report(s: &ModuleState, syscalls: &SyscallTable) {
+unsafe fn emit_report(s: &ModuleState, syscalls: &SyscallTable, now: u32) {
     let mut line = [0u8; 96];
     let mut pos = 0usize;
     pos += copy_tag(&mut line[pos..], b"[loam-tp] w=");
-    pos += write_hex_u32(&mut line[pos..], s.ticks.wrapping_sub(s.last_report_tick));
+    pos += write_hex_u32(&mut line[pos..], now.wrapping_sub(s.last_report_ms));
     pos += copy_tag(&mut line[pos..], b" c=");
     pos += write_hex_u32(&mut line[pos..], s.window_committed);
     pos += copy_tag(&mut line[pos..], b" a=");

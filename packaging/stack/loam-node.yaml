@@ -58,12 +58,12 @@ params:
     required: true
     example: "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
     description: Mesh root keys every capability verifies against, one or two 64-hex Ed25519 keys, comma-separated
-  gc_interval:
+  gc_interval_ms:
     type: integer
     default: 0
     min: 0
     max: 4294967295
-    description: Steps between orphan-sweep pages; 0 leaves the sweep off
+    description: Milliseconds between orphan-sweep pages; 0 leaves the sweep off
   front_scope:
     type: string
     default: ""
@@ -104,7 +104,7 @@ modules:
   - name: router
     type: admin_router
     variant: node
-    gc_interval: ${param:gc_interval}
+    gc_interval_ms: ${param:gc_interval_ms}
 
   - name: namespace
     type: namespace_router

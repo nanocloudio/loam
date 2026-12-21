@@ -29,6 +29,9 @@ pub mod map_wire;
 #[path = "../../common/mechanics/loam_manifest_wire.rs"]
 pub mod manifest;
 
+#[path = "../../common/mechanics/wake.rs"]
+pub mod wake;
+
 #[path = "../../common/mechanics/admin_client.rs"]
 pub mod admin_client;
 

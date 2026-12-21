@@ -80,7 +80,7 @@ DELETE fans out to the full ranked replica set — existed is the
 OR of the replica flags, and only all-replicas-failed NAKs
 upstream.
 
-Background scrub (active when the router's `scrub_interval` is
+Background scrub (active when the router's `scrub_interval_ms` is
 nonzero): each interval the router SCANs one page of one
 target's digest inventory (`OP_SCAN`, cursor-paged over
 body_store's slot table), HEAD-probes each digest's ranked
@@ -139,7 +139,7 @@ served. One reassembly is in flight at a time (the shard buffer
 is the arena's big allocation) — a client GET and a scrub fetch
 share it, whichever comes second retries.
 
-EC scrub (active when the router's `scrub_interval` is nonzero)
+EC scrub (active when the router's `scrub_interval_ms` is nonzero)
 heals shard-level damage without client traffic: SCAN one page
 of one member's key inventory per interval (round-robin), GET
 each discovered blob from that member (its header identifies
@@ -159,7 +159,7 @@ bodies (< k sources) are counted and retried on later rounds.
 
 | Module | Purpose |
 |---|---|
-| `loam_load_gen` | Offers Propose records at a controlled rate (`inject_period`, `batch_per_step`, `total`, `warmup_ticks`) and reports offered against emitted, so a shortfall downstream is attributable |
+| `loam_load_gen` | Offers Propose records at a controlled rate (`inject_period_ms`, `batch_per_step`, `total`, `warmup_ms`, `report_ms`) and reports offered against emitted, so a shortfall downstream is attributable |
 | `loam_throughput_counter` | Counts resolved operations per window and since boot, split committed from refused. Reads either the plane's decision records or a surface's one-byte acks (`stream`) |
 | `metadata_e2e_probe` / `namespace_e2e_probe` / `body_e2e_probe` | Single-shot runtime probes; success is their PASS log |
 

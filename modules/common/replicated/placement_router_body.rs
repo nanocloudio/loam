@@ -20,7 +20,7 @@
 // a legal state (epoch advances; consumers cache count=0 and
 // answer "no targets" to upstream PUT attempts).
 
-use fluxor_rt::StepReturn;
+use fluxor_rt::{dev_wake_self, StepReturn};
 
 const READ_BUF: usize = 64;
 const EMIT_BUF: usize = 64;
@@ -228,6 +228,11 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         }
         handled = handled.wrapping_add(1);
     }
+    // The budget ran out with updates perhaps still unread; they do not
+    // wake the module again.
+    if handled >= super::limits::OPS_PER_STEP {
+        dev_wake_self(syscalls);
+    }
 
     // ── 2. Broadcast current snapshot if not yet emitted at this
     //      epoch. Bounded by EMIT_BUF + a single channel_write. ─
@@ -251,8 +256,8 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
             s.emitted_current = 1;
             s.broadcasts = s.broadcasts.wrapping_add(1);
         }
-        // If the write was rejected (backpressure), leave
-        // emitted_current=0 and retry next step.
+        // A refused write (backpressure) leaves emitted_current=0; the
+        // drain steps the module to offer it again.
     }
 
     StepReturn::Continue

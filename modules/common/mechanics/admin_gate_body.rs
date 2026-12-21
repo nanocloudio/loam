@@ -61,7 +61,7 @@ use super::abi::contracts::mesh::capability as cap;
 use super::abi::contracts::net::{net_proto, peer_identity};
 use super::abi::contracts::storage::object::grant;
 use super::admin as aw;
-use fluxor_rt::StepReturn;
+use fluxor_rt::{dev_wake_self, StepReturn};
 
 /// In-graph link port pairs the manifest declares.
 pub const LINKS: usize = 4;
@@ -94,8 +94,8 @@ const CMD_FRAME_MAX: usize = net_proto::FRAME_HDR
 const SEND_MAX: usize = net_proto::data_capacity(crate::NET_OUT_MAX_RECORD);
 /// Identity bytes kept per session: a key fingerprint, or a link's tag.
 const ID_MAX: usize = peer_identity::MAX_FINGERPRINT;
-/// Steps between `CMD_BIND` attempts until the transport answers.
-const BIND_RETRY_STEPS: u16 = 256;
+/// Milliseconds between `CMD_BIND` attempts until the transport answers.
+const BIND_RETRY_MS: u32 = 250;
 
 const KIND_NET: u8 = 1;
 const KIND_LINK: u8 = 2;
@@ -217,7 +217,9 @@ pub struct ModuleState {
     pub link_out: [i32; LINKS],
     pub port: u16,
     pub bound: u8,
-    pub bind_wait: u16,
+    /// When the next `CMD_BIND` may go (`wake::now_ms`), once one has.
+    pub bind_at_ms: u32,
+    pub bind_sent: u8,
     pub roots: [[u8; cap::KEY_LEN]; cap::MAX_ROOTS],
     pub roots_len: u8,
     /// The body plane's capability object (`BODY_PLANE_DOMAIN`).
@@ -239,7 +241,6 @@ pub struct ModuleState {
     pub nf: [u8; NET_FRAME_MAX],
     /// One link record being read.
     pub rec: [u8; RECORD_MAX],
-    pub ticks: u32,
     pub forwarded: u32,
     pub answered: u32,
     pub refused: u32,
@@ -339,7 +340,7 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         return StepReturn::error(-1);
     }
     let s = &mut *(state_ptr as *mut ModuleState);
-    s.ticks = s.ticks.wrapping_add(1);
+    let mark = progress_mark(s);
 
     bind_listener(s);
     flush_request(s);
@@ -354,7 +355,69 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     }
     flush_request(s);
     flush_answer(s);
+    arm_wake(s, mark);
     StepReturn::Continue
+}
+
+/// What a step moves on, folded into one word: two equal marks around a
+/// step mean it changed nothing.
+fn progress_mark(s: &ModuleState) -> u64 {
+    let mut m = super::wake::Mark::new();
+    m.all(&[
+        u64::from(s.forwarded),
+        u64::from(s.answered),
+        u64::from(s.refused),
+        u64::from(s.presented),
+        u64::from(s.presentations_refused),
+        u64::from(s.sessions_refused),
+        u64::from(s.dropped_answers),
+        u64::from(s.protocol_errors),
+        u64::from(s.req_len),
+        u64::from(s.out.len),
+        u64::from(s.nf_len),
+        u64::from(s.next_cid),
+        u64::from(s.next_incarnation),
+        u64::from(s.bound | s.bind_sent << 1),
+    ]);
+    let mut i = 0;
+    while i < NET_SESSIONS {
+        let n = &s.net[i];
+        m.add(u64::from(n.rx_len) << 8 | u64::from(n.in_use | n.accepted << 1 | n.closing << 2));
+        i += 1;
+    }
+    let mut j = 0;
+    while j < LINK_SESSIONS {
+        m.add(u64::from(s.links[j].in_use));
+        j += 1;
+    }
+    let mut p = 0;
+    while p < PENDING {
+        m.add(u64::from(s.pending[p].in_use));
+        p += 1;
+    }
+    let mut a = 0;
+    while a < s.aborts.len() {
+        m.add(s.aborts[a]);
+        a += 1;
+    }
+    m.get()
+}
+
+/// Carry on next pass while the step moved anything: a per-step budget
+/// may have stopped a reader, and frames read after `serve_all` are
+/// served then. Otherwise only an unanswered `CMD_BIND` has a deadline;
+/// the rest waits on a channel or a drain.
+unsafe fn arm_wake(s: &ModuleState, mark: u64) {
+    let sys = sys(s);
+    if progress_mark(s) != mark {
+        dev_wake_self(sys);
+        return;
+    }
+    if s.bound == 0 && s.net_out >= 0 && s.bind_sent != 0 {
+        let mut w = super::wake::Wake::new(super::wake::now_ms(sys));
+        w.at(s.bind_at_ms);
+        w.arm(sys);
+    }
 }
 
 /// Serve every network session with whole frames waiting, while the
@@ -391,12 +454,14 @@ unsafe fn bind_listener(s: &mut ModuleState) {
     if s.bound != 0 || s.net_out < 0 {
         return;
     }
-    if s.bind_wait > 0 {
-        s.bind_wait -= 1;
+    let now = super::wake::now_ms(sys(s));
+    if s.bind_sent != 0 && !super::wake::due(now, s.bind_at_ms) {
         return;
     }
+    // A refused write wakes the gate when the channel drains.
     if net_cmd(s, net_proto::CMD_BIND, &net_proto::bind(s.port, 0)) {
-        s.bind_wait = BIND_RETRY_STEPS;
+        s.bind_sent = 1;
+        s.bind_at_ms = now.wrapping_add(BIND_RETRY_MS);
     }
 }
 

@@ -15,17 +15,20 @@
 // never paces itself off the consumer's progress.
 //
 // Params (TLV):
-//   1  inject_period   ticks between batches (default 1 = every tick)
-//   2  batch_per_step  records per batch, capped by
-//                     LOAD_GEN_OPS_PER_STEP
-//   3  total           records to offer, 0 = unbounded (default 0)
-//   4  warmup_ticks    ticks to wait before the first batch
-//   5  report_ticks    ticks between report lines (default 1000)
+//   1  inject_period_ms  milliseconds between batches (default 1)
+//   2  batch_per_step    records per batch, capped by
+//                        LOAD_GEN_OPS_PER_STEP
+//   3  total             records to offer, 0 = unbounded (default 0)
+//   4  warmup_ms         milliseconds to wait before the first batch
+//   5  report_ms         milliseconds between report lines (default 1000)
 //   6  plane           0 = metadata plane (Propose records, default)
-//                      1 = namespace surface (bare bind requests)
-//   7  roots           namespace roots the records are spread over, in
-//                      turn (default 1). A root is in one partition, so
-//                      load for several needs several roots.
+//                        1 = namespace surface (bare bind requests)
+//   7  roots             namespace roots the records are spread over, in
+//                        turn (default 1). A root is in one partition, so
+//                        load for several needs several roots.
+//
+// A bounded run (`total` != 0) reports once more when its last record is
+// on the channel and returns `Done`: its output then ends.
 
 use core::ffi::c_void;
 
@@ -47,6 +50,9 @@ pub mod wire;
 #[path = "../../common/mechanics/loam_decision_wire.rs"]
 pub mod decision;
 
+#[path = "../../common/mechanics/wake.rs"]
+pub mod wake;
+
 /// Ceiling on records emitted in one step, whatever `batch_per_step`
 /// asks for. The step stays bounded so the scheduler keeps its budget.
 ///
@@ -63,16 +69,16 @@ const NAMESPACE_ROOT: [u8; 6] = *b"acme00";
 fluxor_rt::define_params! {
     ModuleState;
 
-    1, inject_period, u32, 1
-        => |s, d, len| { s.inject_period = p_u32(d, len, 0, 1); };
+    1, inject_period_ms, u32, 1
+        => |s, d, len| { s.inject_period_ms = p_u32(d, len, 0, 1); };
     2, batch_per_step, u32, 4
         => |s, d, len| { s.batch_per_step = p_u32(d, len, 0, 4); };
     3, total, u32, 0
         => |s, d, len| { s.total = p_u32(d, len, 0, 0); };
-    4, warmup_ticks, u32, 0
-        => |s, d, len| { s.warmup_ticks = p_u32(d, len, 0, 0); };
-    5, report_ticks, u32, 1000
-        => |s, d, len| { s.report_ticks = p_u32(d, len, 0, 1000); };
+    4, warmup_ms, u32, 0
+        => |s, d, len| { s.warmup_ms = p_u32(d, len, 0, 0); };
+    5, report_ms, u32, 1000
+        => |s, d, len| { s.report_ms = p_u32(d, len, 0, 1000); };
     6, plane, u32, PLANE_METADATA
         => |s, d, len| { s.plane = p_u32(d, len, 0, PLANE_METADATA); };
     7, roots, u32, 1
@@ -91,11 +97,10 @@ pub const PLANE_NAMESPACE: u32 = 1;
 pub struct ModuleState {
     syscalls: *const SyscallTable,
     out_chan: i32,
-    ticks: u32,
-    /// Ticks left before the next batch. Counting down avoids a
-    /// remainder by a runtime value, which a bare-metal build cannot
-    /// take (it pulls in a division-by-zero panic path).
-    period_left: u32,
+    /// The first step has set the clocks below.
+    started: u8,
+    /// When the next batch is due (`wake::now_ms`).
+    batch_at_ms: u32,
     /// Sequence behind both the bind path and the correlation id, so
     /// every offered record is distinguishable from every other.
     seq: u32,
@@ -104,16 +109,16 @@ pub struct ModuleState {
     /// generator's own backpressure, distinct from the plane refusing a
     /// proposal it accepted off the channel.
     refused: u32,
-    inject_period: u32,
+    inject_period_ms: u32,
     batch_per_step: u32,
     total: u32,
-    warmup_ticks: u32,
-    report_ticks: u32,
+    warmup_ms: u32,
+    report_ms: u32,
     plane: u32,
     roots: u32,
     /// Which root the next record is for.
     root_at: u32,
-    last_report_tick: u32,
+    last_report_ms: u32,
     window_offered: u32,
     window_emitted: u32,
 }
@@ -146,7 +151,7 @@ pub unsafe extern "C" fn module_new(
         let s = &mut *(state_ptr as *mut ModuleState);
         s.syscalls = syscalls as *const SyscallTable;
         s.out_chan = out_chan;
-        s.ticks = 0;
+        s.started = 0;
         s.seq = 0;
         s.emitted = 0;
         s.refused = 0;
@@ -154,14 +159,12 @@ pub unsafe extern "C" fn module_new(
         if !params.is_null() && params_len >= 4 {
             parse_tlv(s, params, params_len);
         }
-        if s.inject_period == 0 {
-            s.inject_period = 1;
+        if s.inject_period_ms == 0 {
+            s.inject_period_ms = 1;
         }
-        if s.report_ticks == 0 {
-            s.report_ticks = 1000;
+        if s.report_ms == 0 {
+            s.report_ms = 1000;
         }
-        s.period_left = s.warmup_ticks;
-        s.last_report_tick = 0;
         s.window_offered = 0;
         s.window_emitted = 0;
         0
@@ -177,15 +180,17 @@ pub unsafe extern "C" fn module_new(
 ///
 /// `o` counts write attempts and `e` counts records the channel took,
 /// so `o - e` is this module's own backpressure. A refused write is
-/// retried with the same sequence next tick rather than skipped — the
+/// retried with the same sequence once the channel drains rather than
+/// skipped — the
 /// generator is lossless by construction — which is why a retried
 /// record shows up in `o` more than once. `E` and `R` are the same
 /// two quantities since boot.
-unsafe fn emit_report(s: &ModuleState, syscalls: &SyscallTable) {
+/// `w` is the window's length in milliseconds.
+unsafe fn emit_report(s: &mut ModuleState, syscalls: &SyscallTable, now: u32) {
     let mut line = [0u8; 96];
     let mut pos = 0usize;
     pos += copy_tag(&mut line[pos..], b"[loam-lg] w=");
-    pos += write_hex_u32(&mut line[pos..], s.ticks.wrapping_sub(s.last_report_tick));
+    pos += write_hex_u32(&mut line[pos..], now.wrapping_sub(s.last_report_ms));
     pos += copy_tag(&mut line[pos..], b" o=");
     pos += write_hex_u32(&mut line[pos..], s.window_offered);
     pos += copy_tag(&mut line[pos..], b" e=");
@@ -195,6 +200,14 @@ unsafe fn emit_report(s: &ModuleState, syscalls: &SyscallTable) {
     pos += copy_tag(&mut line[pos..], b" R=");
     pos += write_hex_u32(&mut line[pos..], s.refused);
     dev_log(syscalls, 3, line.as_ptr(), pos);
+    s.last_report_ms = now;
+    s.window_offered = 0;
+    s.window_emitted = 0;
+}
+
+/// A bounded run has offered every record it was asked for.
+fn finished(s: &ModuleState) -> bool {
+    s.total != 0 && s.emitted >= s.total
 }
 
 /// Write `value` as `width` lowercase hex digits ending at `end`.
@@ -221,30 +234,26 @@ pub unsafe extern "C" fn module_step(state_ptr: *mut u8) -> StepReturn {
             return StepReturn::error(-1);
         }
         let s = &mut *(state_ptr as *mut ModuleState);
-        s.ticks = s.ticks.wrapping_add(1);
-
         let syscalls = match s.syscalls.as_ref() {
             Some(t) => t,
             None => return StepReturn::error(-1),
         };
-
-        if s.ticks.wrapping_sub(s.last_report_tick) >= s.report_ticks {
-            emit_report(s, syscalls);
-            s.last_report_tick = s.ticks;
-            s.window_offered = 0;
-            s.window_emitted = 0;
+        if s.out_chan < 0 {
+            return StepReturn::Done;
+        }
+        let now = wake::now_ms(syscalls);
+        if s.started == 0 {
+            s.started = 1;
+            s.batch_at_ms = now.wrapping_add(s.warmup_ms);
+            s.last_report_ms = now;
         }
 
-        if s.period_left > 0 {
-            s.period_left -= 1;
-            return StepReturn::Continue;
+        if wake::due(now, s.last_report_ms.wrapping_add(s.report_ms)) {
+            emit_report(s, syscalls, now);
         }
-        s.period_left = s.inject_period - 1;
 
-        // `total == 0` runs until the graph stops, which is what a soak
-        // wants; a bounded run is what a repeatable measurement wants.
-        if s.total != 0 && s.emitted >= s.total {
-            return StepReturn::Continue;
+        if !wake::due(now, s.batch_at_ms) {
+            return arm(s, syscalls, now, false);
         }
 
         let mut budget = s.batch_per_step;
@@ -311,10 +320,11 @@ pub unsafe extern "C" fn module_step(state_ptr: *mut u8) -> StepReturn {
             let wrote = (syscalls.channel_write)(s.out_chan, buf.as_ptr(), n);
             if wrote != n as i32 {
                 // The channel is full: the plane is not draining as fast
-                // as this batch offers. Stop here and retry next tick
-                // rather than spinning against a full ring.
+                // as this batch offers. The refused write wakes this
+                // module once the channel drains, and the batch goes on
+                // from this record then.
                 s.refused = s.refused.wrapping_add(1);
-                break;
+                return arm(s, syscalls, now, true);
             }
             s.seq = s.seq.wrapping_add(1);
             s.root_at += 1;
@@ -325,8 +335,25 @@ pub unsafe extern "C" fn module_step(state_ptr: *mut u8) -> StepReturn {
             s.window_emitted = s.window_emitted.wrapping_add(1);
             done += 1;
         }
-        StepReturn::Continue
+        if finished(s) {
+            emit_report(s, syscalls, now);
+            return StepReturn::Done;
+        }
+        s.batch_at_ms = now.wrapping_add(s.inject_period_ms);
+        arm(s, syscalls, now, false)
     }
+}
+
+/// Arm the next report and, unless a refused write waits on the channel,
+/// the next batch.
+unsafe fn arm(s: &ModuleState, syscalls: &SyscallTable, now: u32, blocked: bool) -> StepReturn {
+    let mut w = wake::Wake::new(now);
+    w.at(s.last_report_ms.wrapping_add(s.report_ms));
+    if !blocked {
+        w.at(s.batch_at_ms);
+    }
+    w.arm(syscalls);
+    StepReturn::Continue
 }
 
 const HEX: [u8; 16] = *b"0123456789abcdef";

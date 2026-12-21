@@ -42,7 +42,7 @@ node() { # <name> <port> — a loam-admin node with its own state
   mkdir -p "$W/$1/bodies"
   graph_start "$W/$1.log" loam-admin --param port="$2" --param mesh_roots="$MESH" \
     --param ns_wal="$W/$1/ns.wal" --param obj_wal="$W/$1/obj.wal" \
-    --param body_dir="$W/$1/bodies" --param gc_interval=0 \
+    --param body_dir="$W/$1/bodies" --param gc_interval_ms=0 \
     --param ca="$W/pki/ca.pem" --param cert="$W/pki/server.der" --param key="$W/pki/server.key.der"
   wait_log "$W/$1.log" "listening on port $2"
 }

@@ -47,7 +47,7 @@
 // Which cap applies is the capacity profile, chosen once in
 // `loam_limits.rs`: a bcm2712 module image is `embedded`, a cargo
 // build takes `--cfg loam_profile` or defaults to `node`.
-use fluxor_rt::StepReturn;
+use fluxor_rt::{dev_notify_waiters, dev_wake_self, StepReturn};
 
 use fluxor_abi::answer;
 
@@ -285,7 +285,15 @@ pub struct ModuleState {
     /// lands.
     pub reply: Reply,
     pub bindings: super::state::PicNamespaceState<ARENA_CAPACITY>,
+    /// Steps taken: a count, not a clock.
     pub ticks: u32,
+    /// A call freed or decided something a caller told `RETRY` may be
+    /// waiting on: the next step tells the waiters.
+    pub notify_owed: u8,
+    /// When the next heartbeat line is due (`wake::now_ms`), and how many
+    /// have gone: each reports the next partition in turn.
+    pub beat_at_ms: u32,
+    pub beat: u32,
     pub ops_applied: u32,
     pub apply_errors: u32,
     /// `fs`-contract file for the WAL, or -1 in channel-only mode. When
@@ -1056,6 +1064,7 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     if state_ptr.is_null() {
         return StepReturn::error(-1);
     }
+    let mark = progress_mark(&*(state_ptr as *const ModuleState));
     let rc = step_body(state_ptr);
     // Whatever the step applied — a request, a committed record, a
     // replayed one — rings the subscriptions watching it; and a read
@@ -1065,7 +1074,83 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         ring_changes(s);
         ring_deferred(s);
     }
+    if rc == StepReturn::Continue {
+        arm_wake(s, mark);
+    }
     rc
+}
+
+/// What the step moves on, folded into one word: two equal marks around
+/// a step mean it found nothing it could do. Counters of steps or of
+/// rings are left out, since they move on a step that did nothing.
+fn progress_mark(s: &ModuleState) -> u64 {
+    let mut m = super::wake::Mark::new();
+    m.all(&[
+        u64::from(s.ops_applied),
+        u64::from(s.apply_errors),
+        s.req_asm_len as u64,
+        s.cmt_asm_len as u64,
+        u64::from(s.wal_stage),
+        u64::from(s.stage_fence),
+        u64::from(s.stage_next),
+        u64::from(s.stage_requests),
+        u64::from(s.boot),
+        u64::from(s.read_ready),
+        u64::from(s.cmp_running),
+        u64::from(s.cmp_phase),
+        u64::from(s.outstanding),
+        u64::from(s.asked_head),
+        u64::from(s.cmp_snap_idx),
+        u64::from(s.snapshots_written),
+        u64::from(s.captures),
+        u64::from(s.images),
+        u64::from(s.log_records),
+        u64::from(s.replay.end()),
+        s.writes_taken,
+        u64::from(s.reply.owed()),
+    ]);
+    m.all(&image::progress(s));
+    let mut i = 0;
+    while i < NS_WRITE_SLOTS {
+        m.add(u64::from(s.writes[i].state));
+        i += 1;
+    }
+    m.get()
+}
+
+/// Tell the callers this provider answered `RETRY` or `IN_PROGRESS` when
+/// the step moved anything on, carry on next pass while it does, and arm
+/// the earliest deadline it left: a surface write's hold, the heartbeat.
+/// Everything else waits on a channel, a drain or the `fs` provider.
+unsafe fn arm_wake(s: &mut ModuleState, mark: u64) {
+    let sys = &*s.syscalls;
+    let moved = progress_mark(s) != mark;
+    if moved || s.notify_owed != 0 {
+        s.notify_owed = 0;
+        dev_notify_waiters(sys);
+    }
+    if moved {
+        dev_wake_self(sys);
+        return;
+    }
+    let mut w = super::wake::Wake::new(super::wake::now_ms(sys));
+    if s.replicated != 0 {
+        w.at(s.beat_at_ms);
+    }
+    let now = clock_ms(s, TIMER_MILLIS);
+    let mut i = 0;
+    while i < NS_WRITE_SLOTS {
+        let wr = &s.writes[i];
+        if wr.state != W_FREE {
+            let left = wr
+                .since_ms
+                .saturating_add(WRITE_HOLD_MS + 1)
+                .saturating_sub(now);
+            w.within(left.min(u64::from(u32::MAX)) as u32);
+        }
+        i += 1;
+    }
+    w.arm(sys);
 }
 
 unsafe fn step_body(state_ptr: *mut u8) -> StepReturn {
@@ -5215,11 +5300,28 @@ pub unsafe fn provider_dispatch_impl(
     } else {
         core::slice::from_raw_parts_mut(data, data_len)
     };
+    let free_before = free_writes(s);
     let rc = dispatch_op(s, handle, opcode, a, d);
     // A write through this surface rings its subscribers before the
     // call returns, so the wake is as prompt as the change.
     ring_changes(s);
+    if let Some(sys) = s.syscalls.as_ref() {
+        // A write taken here is logged or proposed by the step; a slot
+        // freed here may be what a caller told `RETRY` waits for.
+        let freed = free_writes(s) > free_before;
+        if freed {
+            s.notify_owed = 1;
+        }
+        if freed || s.writes.iter().any(|w| w.state == W_QUEUED) {
+            dev_wake_self(sys);
+        }
+    }
     rc
+}
+
+/// Write slots free to take a write.
+fn free_writes(s: &ModuleState) -> usize {
+    s.writes.iter().filter(|w| w.state == W_FREE).count()
 }
 
 unsafe fn dispatch_op(

@@ -34,6 +34,9 @@ pub mod state;
 #[path = "../../common/mechanics/wal_io.rs"]
 pub mod wal;
 
+#[path = "../../common/mechanics/wake.rs"]
+pub mod wake;
+
 #[path = "../../common/mechanics/object_pic_body.rs"]
 pub mod body;
 

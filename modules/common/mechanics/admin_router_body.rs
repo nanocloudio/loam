@@ -28,7 +28,9 @@
 // Buffers derive from the wires' ceilings so nothing the admin surface
 // accepts can truncate on the way through: a read holds the largest
 // request, and `scratch` the largest answer.
-use fluxor_rt::StepReturn;
+use fluxor_rt::{dev_wake_self, StepReturn};
+
+use super::wake::{self, Wake};
 
 const READ_BUF: usize = super::admin::REQUEST_MAX;
 const SCRATCH: usize = super::admin::RESPONSE_MAX + 128;
@@ -122,10 +124,11 @@ const SPF_COMMITTED: u8 = 4;
 /// be owed. Free once neither is so.
 const SPF_ENDING: u8 = 5;
 
-/// Steps a stream may go untouched before it is taken for abandoned. Half
-/// the body store's own limit, so the router gives a session up before the
-/// store does and never holds an id the store has handed to another.
-const SPF_REAP_TICKS: u32 = 60_000;
+/// Milliseconds a stream may go untouched before it is taken for
+/// abandoned. Half the body store's own limit, so the router gives a
+/// session up before the store does and never holds an id the store has
+/// handed to another.
+const SPF_REAP_MS: u32 = 60_000;
 
 /// A streamed put-file between OPEN and its composed write.
 #[derive(Clone, Copy)]
@@ -139,7 +142,7 @@ pub struct StreamedPutFile {
     pub wid_valid: u8,
     /// Body answers still owed to this stream.
     pub inflight: u16,
-    /// `ticks` when a request was last forwarded for it.
+    /// The step clock (`now_ms`) when a request was last forwarded for it.
     pub touched: u32,
     /// The commit's correlation id, from `SPF_COMMITTED` on.
     pub correlation_id: u32,
@@ -338,7 +341,7 @@ pub struct ModuleState {
     pub spf: [StreamedPutFile; super::limits::ADMIN_STREAMED_PUTFILE],
     /// Streams ended for having gone untouched.
     pub spf_reaped: u32,
-    /// Lifecycle GC (active when `gc_interval` != 0). Alternating
+    /// Lifecycle GC (active when `gc_interval_ms` != 0). Alternating
     /// sweeps over the two things a composed PUT_FILE leaves behind:
     /// body blobs and object descriptors. Each interval takes one
     /// bounded inventory page — body_store's digests, or
@@ -349,7 +352,9 @@ pub struct ModuleState {
     /// is in flight: the window between a body landing and its bind
     /// committing must not be collectable. Raw PutBody users must bind
     /// before the next GC pass or their blob is fair game.
-    pub gc_interval: u32,
+    pub gc_interval_ms: u32,
+    /// When the next inventory page is due.
+    pub gc_at_ms: u32,
     pub gc_cursor: u32,
     /// Which inventory the current pass is walking: `GC_PHASE_BODY` or
     /// `GC_PHASE_OBJECT`.
@@ -401,7 +406,8 @@ pub struct ModuleState {
     pub gc_leaves_pos: u16,
     /// Map pages the walk has read.
     pub gc_map_reads: u32,
-    pub ticks: u32,
+    /// The step's clock, wrapping milliseconds.
+    pub now_ms: u32,
     pub forwarded: u32,
     /// Answers the channel has ACCEPTED, counted where they land
     /// rather than where they are built. A response staged and then
@@ -481,9 +487,9 @@ pub const GC_PHASE_OBJECT: u8 = 1;
 ///
 /// # Safety
 /// `state_ptr` points to the `ModuleState` a `module_new_*` call initialised.
-pub unsafe fn set_gc_interval(state_ptr: *mut u8, interval: u32) {
+pub unsafe fn set_gc_interval_ms(state_ptr: *mut u8, interval_ms: u32) {
     let s = &mut *(state_ptr as *mut ModuleState);
-    s.gc_interval = interval;
+    s.gc_interval_ms = interval_ms;
 }
 
 /// Namespace-only constructor: wires the admin pair and the
@@ -868,18 +874,103 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
         return StepReturn::error(-1);
     }
     let s = &mut *(state_ptr as *mut ModuleState);
-    s.ticks = s.ticks.wrapping_add(1);
-
     let syscalls = match s.syscalls.as_ref() {
         Some(t) => t,
         None => return StepReturn::error(-1),
     };
+    s.now_ms = wake::now_ms(syscalls);
+    let mark = progress_mark(s);
+    step_body(s, syscalls);
+    arm_wake(s, syscalls, mark);
+    StepReturn::Continue
+}
 
+/// Folds every piece of state a step can move. A step that moves any of
+/// it may have left work its bounds did not reach, so the module steps
+/// again until a step moves nothing.
+fn progress_mark(s: &ModuleState) -> u64 {
+    let mut m = super::wake::Mark::new();
+    m.all(&[
+        u64::from(s.forwarded),
+        u64::from(s.replied),
+        u64::from(s.apply_errors),
+        u64::from(s.spf_reaped),
+        u64::from(s.resp_len) | u64::from(s.resp_sent) << 32,
+        s.ns_asm_len as u64,
+        u64::from(s.ns_head) | u64::from(s.ns_tail) << 32,
+        u64::from(s.obj_head) | u64::from(s.obj_tail) << 32,
+        u64::from(s.body_cid_next),
+        s.body_tx.free() as u64,
+        s.ns_tx.free() as u64,
+        s.obj_tx.free() as u64,
+        u64::from(s.raw.stage),
+        u64::from(s.gc_scans),
+        u64::from(s.gc_checked),
+        u64::from(s.gc_deleted),
+        u64::from(s.gc_kept),
+        u64::from(s.gc_obj_deleted),
+        u64::from(s.gc_map_reads),
+        u64::from(s.gc_cursor),
+        u64::from(s.gc_obj_cursor),
+        u64::from(s.gc_inflight)
+            | u64::from(s.gc_q_len) << 8
+            | u64::from(s.gc_q_pos) << 16
+            | u64::from(s.gc_phase) << 24
+            | u64::from(s.gc_reserved) << 32,
+        u64::from(s.gc_roots_pos) | u64::from(s.gc_leaves_pos) << 8,
+        u64::from(s.gc_walk_next),
+    ]);
+    m.all(&s.body_rx.progress());
+    for p in s.putfiles.iter() {
+        m.add(u64::from(p.in_use) | u64::from(p.stage) << 8 | u64::from(p.attempts) << 16);
+    }
+    for e in s.spf.iter() {
+        m.add(u64::from(e.state) | u64::from(e.inflight) << 8 | u64::from(e.wid_valid) << 24);
+    }
+    m.get()
+}
+
+/// The GC may kick its next page: on, wired, idle, and with room to ask.
+fn gc_idle(s: &ModuleState) -> bool {
+    s.gc_interval_ms != 0
+        && s.body_req_chan >= 0
+        && s.body_tx.has_room_for_frame()
+        && s.gc_inflight == 0
+        && s.gc_q_len == 0
+        && s.putfiles.iter().all(|p| p.in_use == 0)
+        && s.raw.stage == RAW_IDLE
+}
+
+/// Step again while the step moved something; otherwise wait for the
+/// earliest deadline still pending. Channels wake the module for the rest:
+/// an input written, or an output that refused a write draining.
+unsafe fn arm_wake(s: &ModuleState, syscalls: &super::SyscallTable, mark: u64) {
+    if progress_mark(s) != mark {
+        dev_wake_self(syscalls);
+        return;
+    }
+    let mut w = Wake::new(s.now_ms);
+    if gc_idle(s) {
+        w.at(s.gc_at_ms);
+    }
+    // The reaper runs while no answer is owed and a frame fits; otherwise
+    // the drain that clears them steps the module.
+    if s.resp_len == 0 && s.body_tx.has_room_for_frame() {
+        for e in s.spf.iter() {
+            if e.state == SPF_OPEN && e.inflight == 0 {
+                w.at(e.touched.wrapping_add(SPF_REAP_MS).wrapping_add(1));
+            }
+        }
+    }
+    w.arm(syscalls);
+}
+
+unsafe fn step_body(s: &mut ModuleState, syscalls: &super::SyscallTable) {
     // An owed answer owns the step until the channel takes it. It
     // lives in `scratch`, which the next request or downstream
     // response would overwrite.
     if !flush_reply(s, syscalls) {
-        return StepReturn::Continue;
+        return;
     }
     // Body frames owed to the body plane go out as its channel takes
     // them; work that could forward another is admitted only while a
@@ -891,15 +982,8 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
 
     // ── 0. Orphan GC: kick one inventory SCAN when due, idle,
     //      and no composed write is mid-flight. ──
-    if s.gc_interval != 0
-        && s.body_req_chan >= 0
-        && s.body_tx.has_room_for_frame()
-        && s.gc_inflight == 0
-        && s.gc_q_len == 0
-        && s.ticks.is_multiple_of(s.gc_interval)
-        && s.putfiles.iter().all(|p| p.in_use == 0)
-        && s.raw.stage == RAW_IDLE
-    {
+    if gc_idle(s) && wake::due(s.now_ms, s.gc_at_ms) {
+        s.gc_at_ms = s.now_ms.wrapping_add(s.gc_interval_ms);
         gc_kick(s, syscalls);
     }
 
@@ -1221,8 +1305,6 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
             drained = drained.wrapping_add(1);
         }
     }
-
-    StepReturn::Continue
 }
 
 unsafe fn handle_admin_bind(s: &mut ModuleState, syscalls: &super::SyscallTable, bytes: &[u8]) {
@@ -3004,10 +3086,10 @@ unsafe fn forward_spf(
     if !forward_body(s, syscalls, cid, op, idx as u16, n) {
         return false;
     }
-    let ticks = s.ticks;
+    let now = s.now_ms;
     if let Some(e) = s.spf.get_mut(idx) {
         e.inflight = e.inflight.wrapping_add(1);
-        e.touched = ticks;
+        e.touched = now;
     }
     s.forwarded = s.forwarded.wrapping_add(1);
     true
@@ -3035,9 +3117,7 @@ unsafe fn drive_spf(s: &mut ModuleState, syscalls: &super::SyscallTable) {
             return;
         }
         let e = &s.spf[idx];
-        if e.state == SPF_OPEN
-            && e.inflight == 0
-            && s.ticks.wrapping_sub(e.touched) > SPF_REAP_TICKS
+        if e.state == SPF_OPEN && e.inflight == 0 && s.now_ms.wrapping_sub(e.touched) > SPF_REAP_MS
         {
             s.spf_reaped = s.spf_reaped.wrapping_add(1);
             end_spf(s, idx, true);
@@ -3144,12 +3224,12 @@ unsafe fn handle_spf_open_response(
     let idx = entry.putfile_idx as usize;
     let status = match super::body_wire::decode_wopen_resp(body_resp) {
         Ok(wid) => {
-            let ticks = s.ticks;
+            let now = s.now_ms;
             if let Some(e) = s.spf.get_mut(idx) {
                 e.wid = wid;
                 e.wid_valid = 1;
                 e.state = SPF_OPEN;
-                e.touched = ticks;
+                e.touched = now;
             }
             super::admin::STATUS_OK
         }

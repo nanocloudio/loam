@@ -190,6 +190,31 @@ impl<const CAP: usize> Inflight<CAP> {
         None
     }
 
+    /// When the oldest awaited answer runs out of `deadline_ms`, if any
+    /// is awaited.
+    pub fn next_expiry(&self, deadline_ms: u64) -> Option<u64> {
+        let mut at = None;
+        for i in 0..CAP {
+            let e = self.slots[i];
+            if e.in_use != 0 {
+                let due = e.at_ms.saturating_add(deadline_ms);
+                at = Some(at.map_or(due, |a: u64| a.min(due)));
+            }
+        }
+        at
+    }
+
+    /// Answers awaited in all.
+    pub fn awaited(&self) -> usize {
+        let mut n = 0;
+        for i in 0..CAP {
+            if self.slots[i].in_use != 0 {
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// Answers awaited from `target`.
     pub fn depth(&self, target: u8) -> usize {
         let mut n = 0;
@@ -390,6 +415,23 @@ impl<const M: usize> Members<M> {
                 self.stalled[i] = 1;
             }
         }
+    }
+
+    /// When the oldest frame still owed to a member that is not yet
+    /// stalled runs out of `deadline_ms`, if any is owed.
+    pub fn next_stall(&self, deadline_ms: u64) -> Option<u64> {
+        let mut at = None;
+        for i in 0..self.count as usize {
+            if self.req[i] >= 0
+                && !self.tx[i].is_idle()
+                && self.stalled[i] == 0
+                && self.broken[i] == 0
+            {
+                let due = self.tx_since[i].saturating_add(deadline_ms);
+                at = Some(at.map_or(due, |a: u64| a.min(due)));
+            }
+        }
+        at
     }
 
     /// Assemble the next answer. Finishes the frame in hand before

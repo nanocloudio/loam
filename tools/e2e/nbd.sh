@@ -112,7 +112,7 @@ ADMIN=$(free_port)
 mkdir -p "$W/node/bodies"
 graph_start "$W/node.log" loam-admin --param port="$ADMIN" --param mesh_roots="$MESH" \
   --param ns_wal="$W/node/ns.wal" --param obj_wal="$W/node/obj.wal" \
-  --param body_dir="$W/node/bodies" --param gc_interval=0 \
+  --param body_dir="$W/node/bodies" --param gc_interval_ms=0 \
   --param ca="$W/pki/ca.pem" --param cert="$W/pki/server.der" --param key="$W/pki/server.key.der"
 wait_log "$W/node.log" "listening on port $ADMIN"
 

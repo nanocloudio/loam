@@ -51,7 +51,7 @@
 // without a bound check, and per-step work bounded by the tables below.
 
 use core::convert::TryInto;
-use fluxor_rt::StepReturn;
+use fluxor_rt::{dev_notify_waiters, dev_wake_self, StepReturn};
 
 use super::abi::contracts::storage::block::{self as blk, Cpl, Description, Req};
 use super::abi::fence::Fence;
@@ -331,7 +331,10 @@ pub struct ModuleState {
     pub pipe_len: u8,
     /// A PUT was refused: send no more, collect what is owed, then abort.
     pub pipe_refused: u8,
-    pub _pad6: [u8; 2],
+    /// A provider call moved state its waiters may be waiting on; the next
+    /// step notifies them.
+    pub notify_owed: u8,
+    pub _pad6: u8,
 }
 
 /// Longest capability-file path: a string parameter's ceiling.
@@ -2294,6 +2297,112 @@ pub unsafe fn module_step_impl(state_ptr: *mut u8) -> StepReturn {
     if s.syscalls.is_null() {
         return StepReturn::error(-1);
     }
+    let mark = progress_mark(s);
+    let rc = step_body(s);
+    if matches!(rc, StepReturn::Continue | StepReturn::Ready) {
+        arm_wake(s, mark);
+    }
+    rc
+}
+
+/// Folds every piece of state a step or a provider call can move: two
+/// equal marks around one mean it changed nothing.
+fn progress_mark(s: &ModuleState) -> u64 {
+    let mut m = super::wake::Mark::new();
+    m.all(&[
+        u64::from(s.phase)
+            | u64::from(s.job) << 8
+            | u64::from(s.commit) << 16
+            | u64::from(s.flush_wanted) << 24
+            | u64::from(s.draining) << 32
+            | u64::from(s.drained) << 40
+            | u64::from(s.ready_reported) << 48
+            | u64::from(s.fail_reported) << 56,
+        u64::from(s.cap_loaded) | u64::from(s.pipe_len) << 8 | u64::from(s.pipe_refused) << 16,
+        u64::from(s.refused) | (s.fail as u32 as u64) << 32,
+        s.cap_load.progress(),
+        u64::from(s.job_cid),
+        u64::from(s.io_len) | u64::from(s.io_sent) << 32,
+        u64::from(s.renew_cid) | u64::from(s.renew_len) << 32,
+        s.lease_at,
+        s.lease_fence,
+        s.revision,
+        u64::from(s.staged) | u64::from(s.wants_len) << 32,
+        u64::from(s.commit_cursor) | u64::from(s.leaf_new_len) << 32,
+        s.write_gen,
+        s.durable_gen,
+        s.commit_gen,
+        u64::from(s.done_head) | u64::from(s.done_count) << 32,
+        u64::from(s.commits) | u64::from(s.fetches) << 32,
+        u64::from(s.abandoned),
+        s.refetch_at,
+        s.retry_at,
+    ]);
+    m.all(&super::admin_client::progress(&s.client));
+    for p in s.pending.iter() {
+        m.add(u64::from(p.used) | u64::from(p.stage) << 8);
+    }
+    m.get()
+}
+
+/// Notify the waiters when anything moved, and step again while it did;
+/// otherwise wait for the earliest deadline the device has: the admin
+/// client's setup, an exchange's ack timeout, a retry, the lease's renewal
+/// and its guard. The rest waits on the admin channels and on calls.
+unsafe fn arm_wake(s: &mut ModuleState, mark: u64) {
+    let sys = &*s.syscalls;
+    let moved = progress_mark(s) != mark;
+    if moved || s.notify_owed != 0 {
+        s.notify_owed = 0;
+        dev_notify_waiters(sys);
+    }
+    if moved {
+        dev_wake_self(sys);
+        return;
+    }
+    if s.drained != 0 {
+        return;
+    }
+    let t = now_ms(s);
+    let mut at = u64::MAX;
+    if let Some(d) = super::admin_client::deadline_ms(&s.client) {
+        at = at.min(d);
+    }
+    if s.phase != P_FAILED {
+        if s.job != J_NONE {
+            at = at.min(s.job_at.saturating_add(ACK_TIMEOUT_MS + 1));
+        }
+        if s.commit == C_BEGIN {
+            at = at.min(s.begin_since.saturating_add(BEGIN_PATIENCE_MS + 1));
+        }
+        for d in [s.refetch_at, s.retry_at] {
+            if d > t {
+                at = at.min(d);
+            }
+        }
+        if leased(s) {
+            let ttl = u64::from(s.ttl_ms);
+            if s.renew_cid == 0 && s.job != J_RELEASE {
+                let due = s.lease_at.saturating_add(ttl / 3);
+                at = at.min(if s.renew_retry_at > due {
+                    s.renew_retry_at
+                } else {
+                    due
+                });
+            }
+            at = at.min(s.lease_at + ttl - (ttl >> 2));
+        }
+    }
+    // A deadline already past was acted on this step, or waits on a
+    // channel that steps the module when it moves.
+    if at != u64::MAX && at > t {
+        let mut w = super::wake::Wake::new(super::wake::now_ms(sys));
+        w.within((at - t).min(u64::from(u32::MAX)) as u32);
+        w.arm(sys);
+    }
+}
+
+unsafe fn step_body(s: &mut ModuleState) -> StepReturn {
     if s.phase == P_LEASE && s.job == J_NONE && s.fail == 0 {
         let e = open_error(s);
         if e != 0 {
@@ -2388,12 +2497,41 @@ pub unsafe fn provider_dispatch(
     data: *mut u8,
     data_len: usize,
 ) -> i32 {
-    use super::abi::registry::storage_block as SB;
     if state.is_null() || arg.is_null() {
         return answer::INVALID;
     }
     let s = &mut *(state as *mut ModuleState);
-    let arg = core::slice::from_raw_parts_mut(arg, arg_len);
+    if s.syscalls.is_null() {
+        return answer::INVALID;
+    }
+    let mark = progress_mark(s);
+    let rc = dispatch(
+        s,
+        handle,
+        op,
+        core::slice::from_raw_parts_mut(arg, arg_len),
+        data,
+        data_len,
+    );
+    // A call that queued work, arranged a fetch or commit, or took a
+    // completion leaves the step something to do and other waiters
+    // something to retry.
+    if progress_mark(s) != mark {
+        s.notify_owed = 1;
+        dev_wake_self(&*s.syscalls);
+    }
+    rc
+}
+
+unsafe fn dispatch(
+    s: &mut ModuleState,
+    handle: i32,
+    op: u32,
+    arg: &mut [u8],
+    data: *mut u8,
+    data_len: usize,
+) -> i32 {
+    use super::abi::registry::storage_block as SB;
     match op {
         SB::DESCRIBE => match s.phase {
             P_READY => {
@@ -2475,7 +2613,9 @@ pub unsafe fn provider_dispatch(
         }
         SB::REAP => {
             if s.done_count == 0 {
-                return 0;
+                // Requests in flight: the caller waits for their
+                // completions, and the step that queues one notifies it.
+                return if queued(s) != 0 { answer::RETRY } else { 0 };
             }
             let c = s.done[s.done_head as usize & (QUEUE_DEPTH - 1)];
             if !c.encode(arg) {
